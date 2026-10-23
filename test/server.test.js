@@ -39,7 +39,7 @@ test ('Express 5 serves the backup UI, authenticated trees, and restores', async
 const fs = require ('node:fs');
 const args = process.argv.slice (2);
 const patterns = fs.readFileSync (args[args.indexOf ('--patterns-from') + 1], 'utf8');
-fs.writeFileSync (process.env.BORG_TEST_RECORD, JSON.stringify ({ args, patterns, cwd: process.cwd() }));
+fs.writeFileSync (process.env.BORG_TEST_RECORD, JSON.stringify ({ args, patterns, cwd: process.cwd(), patternMode: fs.statSync (args[args.indexOf ('--patterns-from') + 1]).mode & 0o777, directoryMode: fs.statSync (require ('node:path').dirname (args[args.indexOf ('--patterns-from') + 1])).mode & 0o777 }));
 console.log ('docs/hello.txt');
 console.error ('restore completed');
 `, { mode: 0o755 });
@@ -229,7 +229,7 @@ console.error ('restore completed');
             });
             assert.equal (response.status, 200);
             const handle = await response.json();
-            assert.match (handle, /^[a-f0-9]{8}$/);
+            assert.match (handle, /^[a-f0-9]{32}$/);
             const completed = await waitFor (async () => {
                 const status = await (await request ('/api/status')).json();
                 return status.state.find (entry => entry.handle === handle && entry.tfinish);
@@ -237,14 +237,17 @@ console.error ('restore completed');
             assert.equal (completed.state, 'done', output);
             const call = JSON.parse (await fs.readFile (path.join (dir, 'borg-call.json'), 'utf8'));
             assert.deepEqual (call.args, ['extract', '--list', '--sparse', '--patterns-from',
-                              `/tmp/borg-restore-${handle}.patterns`, `/test/repository::backup-${archive}`]);
+                              call.args[4], `/test/repository::backup-${archive}`]);
             assert.equal (call.patterns, '+pf:docs\n+pf:docs/hello.txt\n!*\n');
             assert.equal (call.cwd, path.join (dir, 'restored', archive));
             const log = await (await authenticated (`/log/${handle}.log`)).text();
             assert.match (log, /docs\/hello.txt/);
             assert.match (log, /restore completed/);
             assert.match (log, /Exit code 0, signal null, lines 2/);
-            await assert.rejects (fs.access (`/tmp/borg-restore-${handle}.patterns`), { code: 'ENOENT' });
+            assert.equal (call.patternMode, 0o600);
+            assert.equal (call.directoryMode, 0o700);
+            assert.equal ((await fs.stat (path.join (dir, 'log', handle+'.log'))).mode & 0o777, 0o600);
+            await assert.rejects (fs.access (path.dirname (call.args[4])), { code: 'ENOENT' });
         }
     });
 });
