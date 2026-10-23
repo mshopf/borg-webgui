@@ -110,6 +110,9 @@ Server log is printed to stdout. See [the script section below](#Server-startup)
 Restore API clients must send JSON with `Content-Type: application/json` and
 `X-Borg-WebGUI: 1`. Browser restore requests are restricted to the application's
 own origin; cross-origin access and HTML form submissions are not supported.
+Restore paths must be relative, cannot contain `.` or `..` components, and cannot
+contain CR, LF, or NUL. Files with these control characters require a separate Borg
+workflow because the web interface uses line-based pattern files.
 
 Authentication uses HTTP Basic headers. The application does not create session
 cookies, so there is no application cookie `Secure` flag to configure. TLS must

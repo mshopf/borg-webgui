@@ -304,6 +304,7 @@ app.post ('/api/restore/:backup', function (req, res, next) {
         ! Array.isArray (list) || list.length === 0 || list.length > 10000 ||
         ! list.every (entry => typeof entry === 'string' && entry.length > 0 &&
             entry.length <= 4096 && ! entry.startsWith ('/') &&
+            ! /[\r\n\0]/.test (entry) &&
             ! entry.split ('/').some (part => part === '.' || part === '..'))) {
         return res.status (400).send ('Invalid restore request.');
     }

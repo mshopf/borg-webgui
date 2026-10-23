@@ -163,6 +163,9 @@ console.error ('restore completed');
             { archive: null, list: ['docs/hello.txt'] },
             { archive, list: ['../file'] },
             { archive, list: ['/file'] },
+            { archive, list: ['docs/hello.txt\n+pp:docs'] },
+            { archive, list: ['docs/hello.txt\rignored'] },
+            { archive, list: ['docs/hello.txt\0ignored'] },
             { archive, list: ['x'.repeat (4097)] },
             { archive, list: Array (10001).fill ('x') },
         ]) {
