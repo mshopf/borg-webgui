@@ -224,6 +224,10 @@ Bug tracking is not set up yet.
 
 ## Limitations and TODOs
 
+- Startup validation of the local configuration (`config.js`, the executable
+  configuration file) still needs to reject default, absent, or empty passwords
+  and halt startup. This safeguard is not implemented yet; administrators must
+  configure non-default passwords before deployment.
 - At the moment, there is no handling of the backup side of borg. That may change in the future.
 - At the moment, borg backups have to be strictly named `BACKUPNAME-YYYY-MM-DD-hhmmss` (e.g. `server-2023-12-31-011505`). That may change in the future.
 - At the moment there is only trivial all-or-nothing access restriction in place. A role based authentication model and finer granular access controls are planed.
