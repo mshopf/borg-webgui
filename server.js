@@ -17,6 +17,9 @@ const trees    = {};
 
 var   config   = eval ('('+fs.readFileSync ('./config.js', 'utf8')+')');
 
+// Only the configured proxy may supply client/protocol forwarding headers.
+app.set ('trust proxy', config.trustProxy ?? 'loopback');
+
 var watching_config = false, watcher_config;
 function setup_watch_config () {
     watcher_config?.close ();
@@ -470,11 +473,11 @@ if (config.httpPort) {
         }) .on  ('error', function (err) {
             console.error (err.stack);
             process.exit  (1);
-        }) .listen (config.httpPort, function () {
+        }) .listen (config.httpPort, config.httpHost ?? '127.0.0.1', function () {
             console.log ('Redirecting express http server listening on port ' + config.httpPort);
         });
     } else {
-        server = http .createServer (app) .listen (config.httpPort, function () {
+        server = http .createServer (app) .listen (config.httpPort, config.httpHost ?? '127.0.0.1', function () {
             console.log ('Express http server listening on port ' + config.httpPort);
             config.hook_poststartup?. (app, server);
         });

@@ -35,6 +35,15 @@ Basic configuration is contained in `config.js`. An example configuration `confi
 
 - `httpPort`, `httpsPort`:\
   If both are available, http will be a redirector only. https requires a [proper certificate](#Certificates) in `ssl/server.key` and `ssl/server.crt`
+- `httpHost`:\
+  HTTP binds to `127.0.0.1` by default. HTTP-only service is a backend for a TLS
+  reverse proxy; restrict it to that proxy. Set an explicit private bind address
+  and firewall it when the proxy runs on another host.
+- `trustProxy`:\
+  Express proxy addresses/subnets to trust, default `loopback`. The proxy must
+  overwrite `X-Forwarded-For`, `X-Forwarded-Host`, and `X-Forwarded-Proto`, preserving
+  the external `Host`. Set this to the actual proxy addresses; avoid unrestricted
+  trust. See [Express proxy configuration](https://expressjs.com/en/guide/behind-proxies/).
 - `borg_backup_log`:\
   Log is used for displaying when the last backups have been performed. Lines should contain `ERR` to be detected as errors.
 - `borg_repo`:\
@@ -101,6 +110,13 @@ Server log is printed to stdout. See [the script section below](#Server-startup)
 Restore API clients must send JSON with `Content-Type: application/json` and
 `X-Borg-WebGUI: 1`. Browser restore requests are restricted to the application's
 own origin; cross-origin access and HTML form submissions are not supported.
+
+Authentication uses HTTP Basic headers. The application does not create session
+cookies, so there is no application cookie `Secure` flag to configure. TLS must
+protect the browser-to-proxy connection even if the proxy-to-application hop is
+HTTP. Cookies added by an authentication proxy must be configured there with
+`Secure`, `HttpOnly`, and an appropriate `SameSite` policy. For intranet TLS, install
+the private CA or self-signed certificate as trusted on operator devices.
 
 The server only requires a restart, if configuration options `http_port`, `https_port`, `borg_backup_log`, the `data` configurations, the hooks, or the server code change. All other changes in the configuration and the data trees are detected and acted upon by watchers.
 
