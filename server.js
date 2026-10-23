@@ -12,6 +12,7 @@ const os       = require ('node:os');
 const byline   = require ('byline');
 const argon2   = require ('argon2');
 const DBuffer  = require ('./dbuffer');
+const create_restore_directory = require ('./restore-directory');
 
 const app      = express ();
 const trees    = {};
@@ -448,9 +449,8 @@ async function execute_borg_extract (q) {
         await pat.close();
         pat = null;
 
-        const cwd = trees[q.backup].restore + '/' + q.archive
+        const cwd = await create_restore_directory (trees[q.backup].restore, q.archive, q.handle);
         log.write (`\n***********\n\nrestore path: ${cwd}\n`);
-        await fs_p.mkdir (cwd, { recursive: true });
 
         const repo = trees[q.backup].borg_repo ?? config.borg_repo;
         const args = [ 'extract', '--list',

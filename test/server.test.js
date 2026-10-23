@@ -239,7 +239,7 @@ console.error ('restore completed');
             assert.deepEqual (call.args, ['extract', '--list', '--sparse', '--patterns-from',
                               call.args[4], `/test/repository::backup-${archive}`]);
             assert.equal (call.patterns, '+pf:docs\n+pf:docs/hello.txt\n!*\n');
-            assert.equal (call.cwd, path.join (dir, 'restored', archive));
+            assert.equal (call.cwd, path.join (dir, 'restored', archive+'-'+handle));
             const log = await (await authenticated (`/log/${handle}.log`)).text();
             assert.match (log, /docs\/hello.txt/);
             assert.match (log, /restore completed/);

@@ -14,7 +14,7 @@ const legacy_hash = '$argon2id$v=19$m=65536,t=3,p=4$pxZKX/+NxOaln4c8Z7xzXg$OhJ+P
 async function sandbox (t) {
     const dir = await fs.mkdtemp (path.join (os.tmpdir(), 'borg-webgui-test-'));
     t.after (() => fs.rm (dir, { recursive: true, force: true }));
-    for (const file of ['server.js', 'tree.js', 'dbuffer.js']) {
+    for (const file of ['server.js', 'tree.js', 'dbuffer.js', 'restore-directory.js']) {
         await fs.copyFile (path.join (project, file), path.join (dir, file));
     }
     await fs.symlink (path.join (project, 'node_modules'), path.join (dir, 'node_modules'));

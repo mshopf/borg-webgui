@@ -107,6 +107,12 @@ For larger backup sets, it requires much less RAM when doing this out-of-core, i
 
 Server log is printed to stdout. See [the script section below](#Server-startup) for a typical startup script.
 
+Each restore extracts into a new private directory named `ARCHIVE-JOB_HANDLE`
+inside the configured `restore` root. Existing directories and links are never
+reused for a job. Keep the restore root and its parents owned by the service
+administrator and unwritable by recipients; publish or move completed output
+separately when other users need access. The job log contains the resulting path.
+
 Restore API clients must send JSON with `Content-Type: application/json` and
 `X-Borg-WebGUI: 1`. Browser restore requests are restricted to the application's
 own origin; cross-origin access and HTML form submissions are not supported.
