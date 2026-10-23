@@ -14,6 +14,21 @@ const DBuffer  = require ('./dbuffer');
 
 const app      = express ();
 const trees    = {};
+const tree_locks = new Map ();
+
+async function lock_tree (name) {
+    const previous = tree_locks.get (name);
+    let release;
+    const current = new Promise (resolve => { release = resolve; });
+    tree_locks.set (name, current);
+    await previous;
+    return () => {
+        release ();
+        if (tree_locks.get (name) === current) {
+            tree_locks.delete (name);
+        }
+    };
+}
 
 var   config   = eval ('('+fs.readFileSync ('./config.js', 'utf8')+')');
 
@@ -115,25 +130,30 @@ async function openTree (conf) {
         throw Error (conf.file+' does not match file pattern');
     }
 
-    if (conf.db) {
-        await conf.db.close();
-    }
+    const unlock = await lock_tree (name[2]);
+    try {
+        if (conf.db) {
+            await conf.db.close();
+        }
 
-    console.error ('Opening data '+name[2]+': '+conf.file);
-    const fh = await fs_p.open (conf.file, 'r');
-    const db = new DBuffer (fh);
-    await db.read_at (0);
-    if (DBuffer.INIT_TAG_BUF.compare (db.cache_buf, db.cache_buf_pos_read, db.cache_buf_pos_read+4) != 0) {
-        throw Error ('not a bOt0 file');
-    }
-    db.advance (4);
-    const offset   = db.read_uvs ();
-    const archives = await db.read_archives (0x20);
-    const tree     = await db.read_tree     (offset);
+        console.error ('Opening data '+name[2]+': '+conf.file);
+        const fh = await fs_p.open (conf.file, 'r');
+        const db = new DBuffer (fh);
+        await db.read_at (0);
+        if (DBuffer.INIT_TAG_BUF.compare (db.cache_buf, db.cache_buf_pos_read, db.cache_buf_pos_read+4) != 0) {
+            throw Error ('not a bOt0 file');
+        }
+        db.advance (4);
+        const offset   = db.read_uvs ();
+        const archives = await db.read_archives (0x20);
+        const tree     = await db.read_tree     (offset);
 
-    console.error ('Done reading '+name[2]+': '+JSON.stringify (archives));
-    trees[name[2]] = { ...conf, archives, db, offset, tree, cache: {} };
-    return name[2];
+        console.error ('Done reading '+name[2]+': '+JSON.stringify (archives));
+        trees[name[2]] = { ...conf, archives, db, offset, tree, cache: {} };
+        return name[2];
+    } finally {
+        unlock ();
+    }
 }
 
 async function openAll () {
@@ -215,73 +235,79 @@ app.get ('/api/data/:backup/{*path}', async function (req, res) {
     // Express 5 wildcards are arrays; the optional group also matches the root.
     const tree_path = req.params.path?.join ('/') ?? '';
     console.log (`* api/data ${req.params.backup} ${tree_path}`);
-    const entry = trees[req.params.backup];
-    if (entry === undefined) {
-        return res .status (404) .send (null);
-    }
-    var t;
-    // check if dir is in cache
-    if (entry.cache[tree_path]) {
-        console.log ('cache: '+tree_path);
-        t = entry.cache[tree_path];
-    } else {
-        // Start searching at root
-        t = entry.tree;
+    // One logical directory expansion owns the shared database buffer at a time.
+    const unlock = await lock_tree (req.params.backup);
+    try {
+        const entry = trees[req.params.backup];
+        if (entry === undefined) {
+            return res .status (404) .send (null);
+        }
+        var t;
+        // check if dir is in cache
+        if (entry.cache[tree_path]) {
+            console.log ('cache: '+tree_path);
+            t = entry.cache[tree_path];
+        } else {
+            // Start searching at root
+            t = entry.tree;
 
-        var p = '';
-        if (tree_path !== '') {
-            const elems = tree_path.split ('/');
-            for (const e of elems) {
-                p += e + '/';
-                if (entry.cache[p]) {
-                    console.log ('cached /'+p);
-                    t = entry.cache[p];
-                    continue;
+            var p = '';
+            if (tree_path !== '') {
+                const elems = tree_path.split ('/');
+                for (const e of elems) {
+                    p += e + '/';
+                    if (entry.cache[p]) {
+                        console.log ('cached /'+p);
+                        t = entry.cache[p];
+                        continue;
+                    }
+                    t = t.c['/'+e];
+                    if (t === undefined || (t.c === undefined && t.o === undefined)) {
+                        res .status (404) .send (null);
+                        return;
+                    }
+                    if (t.o > 0) {
+                        t = await entry.db.read_tree (t.o);
+                        console.log ('loaded /'+p);
+                        entry.cache[p] = t;
+                        if (Object.keys (entry.cache) .length > config.max_cache_entries) {
+                            console.log ('Memory Usage: '+ process.memoryUsage().heapUsed/(1024*1024) + ' MB');
+                            console.log (`purging cache ${config.max_cache_entries} entries`);
+                            entry.cache = {};
+                        }
+                    }
                 }
-                t = t.c['/'+e];
-                if (t === undefined || (t.c === undefined && t.o === undefined)) {
-                    res .status (404) .send (null);
-                    return;
-                }
-                if (t.o > 0) {
-                    t = await entry.db.read_tree (t.o);
-                    console.log ('loaded /'+p);
-                    entry.cache[p] = t;
-                    if (Object.keys (entry.cache) .length > config.max_cache_entries) {
-                        console.log ('Memory Usage: '+ process.memoryUsage().heapUsed/(1024*1024) + ' MB');
-                        console.log (`purging cache ${config.max_cache_entries} entries`);
-                        entry.cache = {};
+            }
+            var logging = true;
+            for (const i in t.c) {
+                if (t.c[i].a === undefined) {
+                    var offset = t.c[i].o;
+                    t.c[i] = await entry.db.read_tree (offset);
+                    t.c[i].o = offset;
+                    if (logging) {
+                        console.log (`fillin /${p}`);
+                        logging = false;
+                    }
+                    if (t.c[i].c !== undefined) {
+                        t.c[i].c = null;
                     }
                 }
             }
         }
-        var logging = true;
-        for (const i in t.c) {
-            if (t.c[i].a === undefined) {
-                var offset = t.c[i].o;
-                t.c[i] = await entry.db.read_tree (offset);
-                t.c[i].o = offset;
-                if (logging) {
-                    console.log (`fillin /${p}`);
-                    logging = false;
-                }
-                if (t.c[i].c !== undefined) {
-                    t.c[i].c = null;
-                }
-            }
+
+        // delete references to .o - it's used differently in frontend
+        // also a security measurement
+        const copy = Object.assign ({}, t);
+        copy.c     = Object.assign ({}, copy.c);
+        for (const i in copy.c) {
+            copy.c[i] = Object.assign ({}, copy.c[i]);
+            delete copy.c[i].o;
         }
-    }
 
-    // delete references to .o - it's used differently in frontend
-    // also a security measurement
-    const copy = Object.assign ({}, t);
-    copy.c     = Object.assign ({}, copy.c);
-    for (const i in copy.c) {
-        copy.c[i] = Object.assign ({}, copy.c[i]);
-        delete copy.c[i].o;
+        res.json (copy);
+    } finally {
+        unlock ();
     }
-
-    res.json (copy);
 });
 
 app.post ('/api/restore/:backup', function (req, res, next) {

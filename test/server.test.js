@@ -22,6 +22,15 @@ test ('Argon2 verifies existing passwords and new hashes on Node 24', async () =
 test ('Express 5 serves the backup UI, authenticated trees, and restores', async t => {
     const dir = await sandbox (t);
     await tree (dir, '-c', '-m', 'backup-data-tree.bin', `+backup-${archive}.json.bz2`);
+    const entries = [];
+    for (let i = 0; i < 24; i++) {
+        entries.push ({ type: 'd', path: 'dir'+i });
+        for (let j = 0; j < 12; j++) {
+            entries.push ({ type: '-', path: 'dir'+i+'/file'+i+'-'+j, size: i*100+j, isomtime: '2026-10-22T12:00:00' });
+        }
+    }
+    await fs.writeFile (path.join (dir, 'bulk-'+archive+'.json'), entries.map (e => JSON.stringify(e)).join ('\n')+'\n');
+    await tree (dir, '-c', '-m', 'bulk-data-tree.bin', '+bulk-'+archive+'.json');
     await fs.writeFile (path.join (dir, 'log', 'sample.log'), 'restore log\n');
 
     // Stub borg so restores exercise the queue, patterns, and streams without a real repository.
@@ -43,7 +52,7 @@ console.error ('restore completed');
     await fs.writeFile (path.join (dir, 'config.js'), `{
         httpPort: ${port},
         borg_repo: '/test/repository',
-        data: [{ file: 'backup-data-tree.bin', enable: true, restore: 'restored', borg_args: ['--sparse'] }],
+        data: [{ file: 'backup-data-tree.bin', enable: true, restore: 'restored', borg_args: ['--sparse'] }, { file: 'bulk-data-tree.bin', enable: true }],
         auth: { admin: { pwd: '${legacy_hash}' }, broken: { pwd: 'invalid hash' } },
         max_cache_entries: 5000,
         max_status_entries: 30,
@@ -77,7 +86,7 @@ console.error ('restore completed');
     const authenticated = (url, options = {}) => request (url, {
         ...options, headers: { Authorization: auth, ...(options.method === 'POST' ? { 'X-Borg-WebGUI': '1' } : {}), ...options.headers },
     });
-    await waitFor (async () => (await (await request ('/api/status')).json()).backups.backup === 1);
+    await waitFor (async () => (await (await request ('/api/status')).json()).backups.bulk === 1);
 
     await t.test ('static UI and status remain public', async () => {
         for (const url of ['/', '/listing.html', '/index.js', '/listing.js', '/borg.png']) {
@@ -86,7 +95,7 @@ console.error ('restore completed');
             assert.ok ((await response.arrayBuffer()).byteLength > 0, url);
         }
         const status = await (await request ('/api/status')).json();
-        assert.deepEqual (status.backups, { backup: 1 });
+        assert.deepEqual (status.backups, { backup: 1, bulk: 1 });
         assert.equal (status.config.max_restore_entries_trivial, 1000);
     });
 
@@ -100,6 +109,17 @@ console.error ('restore completed');
             }
         }
         assert.deepEqual (await (await authenticated ('/api/archives/backup')).json(), [null, archive]);
+    });
+
+    await t.test ('parallel directory reads preserve each directory and its metadata', async () => {
+        await Promise.all (Array.from ({ length: 24 }, async (_, i) => {
+            const response = await authenticated ('/api/data/bulk/dir'+i);
+            assert.equal (response.status, 200);
+            const data = await response.json ();
+            assert.equal (Object.keys (data.c).length, 12);
+            assert.equal (data.c['file'+i+'-0'].s, i*100);
+            assert.equal (data.c['file'+i+'-11'].s, i*100+11);
+        }));
     });
 
     await t.test ('wildcard routes handle root, nested, encoded, and cached paths', async () => {
