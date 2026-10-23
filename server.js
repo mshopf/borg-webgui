@@ -297,8 +297,12 @@ app.post ('/api/restore/:backup', function (req, res, next) {
     console.log (`* api/restore ${req.params.backup}`);
     const ar   = req.body?.archive;
     const list = req.body?.list;
-    if (list === undefined || list.length == 0) {
-        return res .status (500) .send (null);
+    if (typeof ar !== 'string' || ! /^\d{4}-\d{2}-\d{2}-\d{6}$/.test (ar) ||
+        ! Array.isArray (list) || list.length === 0 || list.length > 10000 ||
+        ! list.every (entry => typeof entry === 'string' && entry.length > 0 &&
+            entry.length <= 4096 && ! entry.startsWith ('/') &&
+            ! entry.split ('/').some (part => part === '.' || part === '..'))) {
+        return res.status (400).send ('Invalid restore request.');
     }
 
     const entry = trees[req.params.backup];
@@ -341,18 +345,24 @@ async function run_queue () {
                 q.info     = 'running';
                 q.texecute = Date.now();
 
-                const result = await execute_borg_extract (q);
-
-                if (result.error !== undefined) {
+                try {
+                    const result = await execute_borg_extract (q);
+                    if (result.error !== undefined) {
+                        q.state = 'err';
+                        q.info  = 'error '+result.error;
+                    } else {
+                        q.state = 'done';
+                        q.info  = 'finished restoring '+result.lines+' entries';
+                    }
+                } catch (error) {
                     q.state = 'err';
-                    q.info  = 'error '+result.error;
-                } else {
-                    q.state = 'done';
-                    q.info  = 'finished restoring '+result.lines+' entries';
+                    q.info = 'Restore failed.';
+                    console.error ('Restore failed '+q.handle+': '+error.message);
+                } finally {
+                    q.tfinish = Date.now();
+                    queue_active--;
                 }
-                q.tfinish  = Date.now();
-                queue_active--;
-                console.log ('Finished restore process '+q.handle+' - '+JSON.stringify (result));
+                console.log ('Finished restore process '+q.handle+' - '+q.state);
             }
         }
     }

@@ -141,10 +141,10 @@ console.error ('restore completed');
         for (const options of [{}, { headers: { 'Content-Type': 'text/plain' }, body: 'unparsed' },
                                { headers: { 'Content-Type': 'application/json' }, body: '{}' }]) {
             const response = await authenticated ('/api/restore/backup', { method: 'POST', ...options });
-            assert.equal (response.status, options.headers?.['Content-Type'] === 'application/json' ? 500 : 415);
+            assert.equal (response.status, options.headers?.['Content-Type'] === 'application/json' ? 400 : 415);
             await response.text();
         }
-        for (const [backup, name, status] of [['missing', archive, 403], ['backup', 'missing', 404]]) {
+        for (const [backup, name, status] of [['missing', archive, 403], ['backup', '2026-01-01-000000', 404]]) {
             const response = await authenticated ('/api/restore/' + backup, {
                 method: 'POST', headers: { 'Content-Type': 'application/json' },
                 body: JSON.stringify ({ archive: name, list: ['docs/hello.txt'] }),
@@ -152,6 +152,27 @@ console.error ('restore completed');
             assert.equal (response.status, status);
             await response.text();
         }
+    });
+
+    await t.test ('restore input is validated before scheduling', async () => {
+        for (const body of [
+            { archive, list: ['docs/hello.txt', null] },
+            { archive, list: ['docs/hello.txt', 1] },
+            { archive, list: 'docs/hello.txt' },
+            { archive, list: null },
+            { archive: null, list: ['docs/hello.txt'] },
+            { archive, list: ['../file'] },
+            { archive, list: ['/file'] },
+            { archive, list: ['x'.repeat (4097)] },
+            { archive, list: Array (10001).fill ('x') },
+        ]) {
+            const response = await authenticated ('/api/restore/backup', {
+                method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify (body),
+            });
+            assert.equal (response.status, 400);
+            await response.text();
+        }
+        assert.deepEqual ((await (await request ('/api/status')).json()).state, []);
     });
 
     await t.test ('restore API rejects forms and requests from other origins', async () => {
