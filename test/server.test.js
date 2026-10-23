@@ -139,7 +139,8 @@ setTimeout (() => process.exit (control.code ?? 0), control.delay ?? 0);
             const nested = await (await authenticated ('/api/data/backup/docs/sub%20dir')).json();
             assert.equal (nested.c['résumé.txt'].s, 7);
         }
-        for (const url of ['/api/data/missing/', '/api/data/backup/missing', '/api/archives/missing']) {
+        for (const url of ['/api/data/missing/', '/api/data/backup/missing', '/api/archives/missing',
+                           '/api/data/backup/__proto__', '/api/archives/toString', '/api/archives/__proto__']) {
             const response = await authenticated (url);
             assert.equal (response.status, 404, url);
             await response.text();

@@ -429,7 +429,7 @@ class DBuffer {
         if (len > 0) {
             t.C = this.read_uvs();
             t.S = this.read_uvs();
-            t.c = {};
+            t.c = Object.create (null);
             for (var i = 1; i < len; i++) {
                 await this.check_avail (2 * DBuffer.VS_LENGTH_MAX + DBuffer.FILE_LENGTH_MAX);
                 var str = this.read_string();

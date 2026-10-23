@@ -14,7 +14,7 @@ const create_restore_directory = require ('./restore-directory');
 const AuthLimiter = require ('./auth-limiter');
 
 const app      = express ();
-const trees    = {};
+const trees    = Object.create (null);
 const tree_locks = new Map ();
 
 async function lock_tree (name) {
@@ -122,7 +122,7 @@ async function continue_read_borg_log () {
 }
 
 
-var watching_tree = {}, watcher_tree = {};
+var watching_tree = Object.create (null), watcher_tree = Object.create (null);
 const tree_retry = new Map ();
 function retry_tree (name) {
     clearTimeout (tree_retry.get (name));
@@ -185,7 +185,7 @@ async function openTree (conf) {
 
             console.error ('Done reading '+name[2]+': '+JSON.stringify (archives));
             const previous = trees[name[2]];
-            trees[name[2]] = { ...conf, archives, db, offset, tree, cache: {} };
+            trees[name[2]] = { ...conf, archives, db, offset, tree, cache: Object.create (null) };
             await previous?.db.close ().catch (error => console.error ('Closing previous index: '+error.code));
             return name[2];
         } catch (error) {
@@ -256,7 +256,7 @@ app.use ('/log/', express.static (path.join (__dirname, 'log'), {
 
 app.get ('/api/status', function (req, res) {
     console.log (`* api/status`);
-    var response = { backups: {}, state: [], config: config.client_config };
+    var response = { backups: Object.create (null), state: [], config: config.client_config };
     for (const e in trees) {
         response.backups[e] = trees[e].archives.length -1;
     }
@@ -319,7 +319,7 @@ app.get ('/api/data/:backup/{*path}', async function (req, res) {
                         if (Object.keys (entry.cache) .length > config.max_cache_entries) {
                             console.log ('Memory Usage: '+ process.memoryUsage().heapUsed/(1024*1024) + ' MB');
                             console.log (`purging cache ${config.max_cache_entries} entries`);
-                            entry.cache = {};
+                            entry.cache = Object.create (null);
                         }
                     }
                 }
@@ -344,7 +344,7 @@ app.get ('/api/data/:backup/{*path}', async function (req, res) {
         // delete references to .o - it's used differently in frontend
         // also a security measurement
         const copy = Object.assign ({}, t);
-        copy.c     = Object.assign ({}, copy.c);
+        copy.c     = Object.assign (Object.create (null), copy.c);
         for (const i in copy.c) {
             copy.c[i] = Object.assign ({}, copy.c[i]);
             delete copy.c[i].o;

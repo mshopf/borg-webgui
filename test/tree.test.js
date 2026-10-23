@@ -47,3 +47,18 @@ test ('Node 24 reads compressed listings and preserves full/incremental tree res
                       await dump (dir, 'full-data-tree.bin'));
     assert.deepEqual ((await dump (dir, 'full-data-tree.bin')).archives, [null, archive]);
 });
+
+test ('full and incremental indexes preserve filenames matching object properties', async t => {
+    const dir = await sandbox (t);
+    const names = ['__proto__', 'constructor', 'toString', 'hasOwnProperty'];
+    const entries = names.map ((name, i) => ({ type: '-', path: name, size: i+1, isomtime: '2026-10-22T12:00:00' }));
+    await fs.writeFile (path.join (dir, 'special-'+archive+'.json'), entries.map (e => JSON.stringify (e)).join ('\n')+'\n');
+    await tree (dir, '-c', '-m', 'full-data-tree.bin', '+special-'+archive+'.json');
+    await tree (dir, '-c', '-i', 'incremental-data-tree.bin', '+special-'+archive+'.json');
+    for (const mode of ['full', 'incremental']) {
+        const data = await dump (dir, mode+'-data-tree.bin');
+        assert.deepEqual (Object.keys (data.root.c).sort (), names.sort ());
+        for (const entry of entries) assert.equal (data.root.c[entry.path].s, entry.size);
+        await tree (dir, '-'+(mode === 'full' ? 'm' : 'i'), mode+'-data-tree.bin', '-'+archive);
+    }
+});
