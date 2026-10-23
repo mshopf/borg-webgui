@@ -42,6 +42,8 @@ const patterns = fs.readFileSync (args[args.indexOf ('--patterns-from') + 1], 'u
 fs.writeFileSync (process.env.BORG_TEST_RECORD, JSON.stringify ({ args, patterns, cwd: process.cwd(), patternMode: fs.statSync (args[args.indexOf ('--patterns-from') + 1]).mode & 0o777, directoryMode: fs.statSync (require ('node:path').dirname (args[args.indexOf ('--patterns-from') + 1])).mode & 0o777 }));
 console.log ('docs/hello.txt');
 console.error ('restore completed');
+const control = fs.existsSync (process.env.BORG_TEST_CONTROL) ? JSON.parse (fs.readFileSync (process.env.BORG_TEST_CONTROL)) : {};
+setTimeout (() => process.exit (control.code ?? 0), control.delay ?? 0);
 `, { mode: 0o755 });
 
     const probe = http.createServer();
@@ -55,6 +57,9 @@ console.error ('restore completed');
         data: [{ file: 'backup-data-tree.bin', enable: true, restore: 'restored', borg_args: ['--sparse'] }, { file: 'bulk-data-tree.bin', enable: true }],
         auth: { admin: { pwd: '${legacy_hash}' }, broken: { pwd: 'invalid hash' } },
         max_cache_entries: 5000,
+        max_restore_jobs: 2,
+        restore_queue_timeout_ms: 100,
+        restore_timeout_ms: 2000,
         max_status_entries: 30,
         client_config: { max_restore_entries_trivial: 1000 },
         hook_poststartup (app, server) { process.send ({ port: server.address().port }); },
@@ -63,7 +68,7 @@ console.error ('restore completed');
         cwd: dir,
         stdio: ['ignore', 'pipe', 'pipe', 'ipc'],
         env: { ...process.env, PATH: path.join (dir, 'bin') + path.delimiter + process.env.PATH,
-               BORG_TEST_RECORD: path.join (dir, 'borg-call.json') },
+               BORG_TEST_RECORD: path.join (dir, 'borg-call.json'), BORG_TEST_CONTROL: path.join (dir, 'borg-control.json') },
     });
     let output = '';
     child.stdout.on ('data', chunk => { output += chunk; });
@@ -250,4 +255,44 @@ console.error ('restore completed');
             await assert.rejects (fs.access (path.dirname (call.args[4])), { code: 'ENOENT' });
         }
     });
+    await t.test ('restore admission and failed jobs recover without losing queued state', async () => {
+        const post = () => authenticated ('/api/restore/backup', {
+            method: 'POST', headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify ({ archive, list: ['docs/hello.txt'] }),
+        });
+        await fs.writeFile (path.join (dir, 'borg-control.json'), JSON.stringify ({ delay: 700 }));
+        const first = await (await post ()).json ();
+        const second = await (await post ()).json ();
+        const full = await post ();
+        assert.equal (full.status, 429);
+        assert.ok (full.headers.get ('retry-after'));
+        await full.text ();
+        await waitFor (async () => (await (await request ('/api/status')).json ()).state.find (q => q.handle === first && q.tfinish));
+        const expired = await waitFor (async () => (await (await request ('/api/status')).json ()).state.find (q => q.handle === second && q.tfinish));
+        assert.equal (expired.state, 'err');
+        await fs.writeFile (path.join (dir, 'borg-control.json'), JSON.stringify ({ code: 2 }));
+        const failing = await (await post ()).json ();
+        const failed = await waitFor (async () => (await (await request ('/api/status')).json ()).state.find (q => q.handle === failing && q.tfinish));
+        assert.equal (failed.state, 'err');
+        await fs.unlink (path.join (dir, 'borg-control.json'));
+        const succeeding = await (await post ()).json ();
+        const succeeded = await waitFor (async () => (await (await request ('/api/status')).json ()).state.find (q => q.handle === succeeding && q.tfinish));
+        assert.equal (succeeded.state, 'done');
+    });
+
+    await t.test ('invalid index replacements preserve the previous loaded index', async () => {
+        const original = await fs.readFile (path.join (dir, 'backup-data-tree.bin'));
+        await fs.writeFile (path.join (dir, 'backup-data-tree.bin.new'), 'invalid');
+        await fs.rename (path.join (dir, 'backup-data-tree.bin.new'), path.join (dir, 'backup-data-tree.bin'));
+        await waitFor (() => output.includes ('Unable to reload backup backup:'));
+        assert.deepEqual (await (await authenticated ('/api/archives/backup')).json (), [null, archive]);
+        await fs.writeFile (path.join (dir, 'backup-data-tree.bin.new'), original);
+        await fs.rename (path.join (dir, 'backup-data-tree.bin.new'), path.join (dir, 'backup-data-tree.bin'));
+        await waitFor (async () => {
+            const response = await authenticated ('/api/data/backup/docs');
+            const data = await response.json ();
+            return response.status === 200 && data.c['hello.txt'].s === 12;
+        });
+    });
+
 });

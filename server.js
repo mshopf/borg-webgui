@@ -5,11 +5,9 @@ const path     = require ('node:path');
 const fs       = require ('fs');
 const fs_p     = fs.promises;
 const stream_p = require ('stream').promises;
-const cp       = require ('child_process');
-const readline = require ('node:readline');
 const crypto   = require ('crypto');
 const os       = require ('node:os');
-const byline   = require ('byline');
+const { run_borg, positive } = require ('./run-borg');
 const argon2   = require ('argon2');
 const DBuffer  = require ('./dbuffer');
 const create_restore_directory = require ('./restore-directory');
@@ -39,36 +37,45 @@ var   config   = eval ('('+fs.readFileSync ('./config.js', 'utf8')+')');
 app.set ('trust proxy', config.trustProxy ?? 'loopback');
 const auth_limiter = new AuthLimiter (config.auth_limits);
 
-var watching_config = false, watcher_config;
+var watching_config = false, watcher_config, config_retry;
 function setup_watch_config () {
     watcher_config?.close ();
-    watcher_config = fs.watch ('./config.js', { persistant: false }, load_config);
+    try {
+        watcher_config = fs.watch ('./config.js', { persistent: false }, schedule_config);
+        watcher_config.on ('error', schedule_config);
+    } catch (error) {
+        schedule_config ();
+    }
+}
+function schedule_config () {
+    clearTimeout (config_retry);
+    config_retry = setTimeout (load_config, 5000).unref ();
 }
 async function load_config () {
-    if (watching_borg_log) {
-        return;
-    }
-    watching_borg_log = true;
+    if (watching_config) return schedule_config ();
+    watching_config = true;
     try {
         const str = await fs_p.readFile ('./config.js', 'utf8');
         config = eval ('('+str+')');
         console.log ('re-loaded config ', config);
+    } catch (error) {
+        schedule_config ();
+    } finally {
+        watching_config = false;
         setup_watch_config ();
-    } catch (e) {
-        setTimeout (load_config, 5000);
     }
-    watching_borg_log = false;
 }
 setup_watch_config ();
 
-var last_borg_log_position = 0, watching_borg_log = 1, watcher_borg_log;
+var last_borg_log_position = 0, watching_borg_log = 1, watcher_borg_log, borg_watch_retry;
 if (config.borg_backup_log) {
     setup_read_borg_log ();
     continue_read_borg_log ();
 }
 function setup_read_borg_log () {
     watcher_borg_log?.close ();
-    watcher_borg_log = fs.watch (config.borg_backup_log, { persistant: false }, (evt) => {
+    try {
+    watcher_borg_log = fs.watch (config.borg_backup_log, { persistent: false }, (evt) => {
         console.log ('borg_backup_log watch @'+evt);
         // file renamed / overwritten, read from start, restart watcher
         if (evt === 'rename') {
@@ -80,6 +87,14 @@ function setup_read_borg_log () {
             continue_read_borg_log ();
         }
     });
+    watcher_borg_log.on ('error', retry_borg_watch);
+    } catch (error) {
+        retry_borg_watch ();
+    }
+}
+function retry_borg_watch () {
+    clearTimeout (borg_watch_retry);
+    borg_watch_retry = setTimeout (setup_read_borg_log, 5000).unref ();
 }
 async function continue_read_borg_log () {
     console.log ('* continue_read_borg_log');
@@ -95,6 +110,7 @@ async function continue_read_borg_log () {
                     obj.short = 'backup error';
                 }
                 queue.push (obj);
+                trim_history ();
             }
             await rl.close ();
             await fh.close ();
@@ -102,30 +118,48 @@ async function continue_read_borg_log () {
     } catch (e) {
         setTimeout (continue_read_borg_log, 5000);
     }
-    // This *might* grow to large for a short moment, but who cares...
-    if (queue.length > config.max_status_entries) {
-        queue.splice (0, queue.length-config.max_status_entries);
-    }
+    trim_history ();
 }
 
 
 var watching_tree = {}, watcher_tree = {};
+const tree_retry = new Map ();
+function retry_tree (name) {
+    clearTimeout (tree_retry.get (name));
+    tree_retry.set (name, setTimeout (() => {
+        tree_retry.delete (name);
+        reload_tree (name);
+    }, 5000).unref ());
+}
 function setup_watch_tree (name) {
-    watching_tree[name] ??= 0;
     watcher_tree[name]?.close ();
-    watcher_tree[name] = fs.watch (trees[name].file, { persistant: false }, async function (evt) {
-        console.log ('borg_backup_tree watch @'+evt);
-        // file renamed / overwritten, restart watcher
-        if (evt === 'rename') {
-            setup_watch_tree (name);
-        }
-        // we can get multiple events for one change. due to promises these might run in "parallel"
-        if (++watching_tree[name] === 1) {
-            do {
-                await openTree (trees[name]);
-            } while (watching_tree[name] = watching_tree[name] > 1 ? 1 : 0);    // if (at least) another one in flight, start again
-        }
-    });
+    try {
+        watcher_tree[name] = fs.watch (trees[name].file, { persistent: false }, () => reload_tree (name));
+        watcher_tree[name].on ('error', () => retry_tree (name));
+    } catch (error) {
+        retry_tree (name);
+    }
+}
+async function reload_tree (name) {
+    if (watching_tree[name]) {
+        watching_tree[name] = 2;
+        return;
+    }
+    watching_tree[name] = 1;
+    try {
+        do {
+            watching_tree[name] = 1;
+            await openTree (trees[name]);
+        } while (watching_tree[name] === 2);
+        clearTimeout (tree_retry.get (name));
+        tree_retry.delete (name);
+    } catch (error) {
+        console.error ('Unable to reload backup '+name+': '+error.message);
+        retry_tree (name);
+    } finally {
+        watching_tree[name] = 0;
+        setup_watch_tree (name);
+    }
 }
 
 async function openTree (conf) {
@@ -136,25 +170,28 @@ async function openTree (conf) {
 
     const unlock = await lock_tree (name[2]);
     try {
-        if (conf.db) {
-            await conf.db.close();
-        }
-
         console.error ('Opening data '+name[2]+': '+conf.file);
         const fh = await fs_p.open (conf.file, 'r');
         const db = new DBuffer (fh);
-        await db.read_at (0);
-        if (DBuffer.INIT_TAG_BUF.compare (db.cache_buf, db.cache_buf_pos_read, db.cache_buf_pos_read+4) != 0) {
-            throw Error ('not a bOt0 file');
-        }
-        db.advance (4);
-        const offset   = db.read_uvs ();
-        const archives = await db.read_archives (0x20);
-        const tree     = await db.read_tree     (offset);
+        try {
+            await db.read_at (0);
+            if (DBuffer.INIT_TAG_BUF.compare (db.cache_buf, db.cache_buf_pos_read, db.cache_buf_pos_read+4) != 0) {
+                throw Error ('not a bOt0 file');
+            }
+            db.advance (4);
+            const offset   = db.read_uvs ();
+            const archives = await db.read_archives (0x20);
+            const tree     = await db.read_tree     (offset);
 
-        console.error ('Done reading '+name[2]+': '+JSON.stringify (archives));
-        trees[name[2]] = { ...conf, archives, db, offset, tree, cache: {} };
-        return name[2];
+            console.error ('Done reading '+name[2]+': '+JSON.stringify (archives));
+            const previous = trees[name[2]];
+            trees[name[2]] = { ...conf, archives, db, offset, tree, cache: {} };
+            await previous?.db.close ().catch (error => console.error ('Closing previous index: '+error.code));
+            return name[2];
+        } catch (error) {
+            await db.close ().catch (() => {});
+            throw error;
+        }
     } finally {
         unlock ();
     }
@@ -352,6 +389,7 @@ app.post ('/api/restore/:backup', function (req, res, next) {
     for (const e of entry.archives) {
         if (e === ar) {
             const handle = queue_request ({ backup: req.params.backup, archive: ar, list, short: list[0].substring(0,20)+'...' });
+            if (handle === null) return res.set ('Retry-After', '60').status (429).send ('Restore queue is full.');
             return res .json (handle);
         }
     }
@@ -362,7 +400,14 @@ app.post ('/api/restore/:backup', function (req, res, next) {
 var queue = [];
 var queue_active = 0;
 
+function trim_history () {
+    let completed = queue.filter (q => q.state !== 'wait' && q.state !== 'run').length;
+    const maximum = positive (config.max_status_entries, 30);
+    queue = queue.filter (q => q.state === 'wait' || q.state === 'run' || completed-- <= maximum);
+}
+
 function queue_request (obj) {
+    if (queue_active >= positive (config.max_restore_jobs, 100, 10000)) return null;
     obj.handle = crypto .randomBytes (16) .toString ('hex');
     obj.tschedule = Date.now();
     obj.state  = 'wait';
@@ -377,9 +422,16 @@ function queue_request (obj) {
 
 async function run_queue () {
     while (queue_active > 0) {
-        for (const q of queue) {
+        for (const q of [...queue]) {
             if (q.state === 'wait') {
                 console.log ('Starting restore process '+q.handle);
+                if (Date.now () - q.tschedule > positive (config.restore_queue_timeout_ms, 7 * 24 * 60 * 60 * 1000)) {
+                    q.state = 'err';
+                    q.info = 'Restore expired while waiting in the queue.';
+                    q.tfinish = Date.now ();
+                    queue_active--;
+                    continue;
+                }
                 q.state  = 'run';
                 q.info     = 'running';
                 q.texecute = Date.now();
@@ -402,12 +454,11 @@ async function run_queue () {
                     queue_active--;
                 }
                 console.log ('Finished restore process '+q.handle+' - '+q.state);
+                trim_history ();
             }
         }
     }
-    if (queue.length > config.max_status_entries) {
-        queue.splice (0, queue.length-config.max_status_entries);
-    }
+    trim_history ();
     console.log ('Memory Usage: '+ process.memoryUsage().heapUsed/(1024*1024) + ' MB');
 }
 
@@ -467,21 +518,11 @@ async function execute_borg_extract (q) {
         log.write ('borg '+args.join(' ')+'\n');
         log.write ('\n***********\n\n');
 
-        const borg         = cp.spawn ('borg', args, {stdio: ['ignore', 'pipe', 'pipe'], cwd });
-        const borg_promise = new Promise ((resolve, reject) => borg.on ('close', (code, signal) => resolve({code, signal}) ));
-
-        // pipe stdout and stderr of borg to log
-        var lines = 0;
-        async function* countit (source) {
-            for await (const chunk of source) {
-                lines++;
-                yield chunk+'\n';
-            }
-        }
-        stream_p.pipeline (borg.stdout, new byline.LineStream(), countit, log, { end: false });
-        stream_p.pipeline (borg.stderr, new byline.LineStream(), countit, log, { end: false });
-
-        const [ { code, signal } ] = await Promise.all ( [ borg_promise, stream_p.finished (borg.stdout), stream_p.finished (borg.stderr) ] );
+        const { code, signal, lines } = await run_borg (args, cwd, log, {
+            timeout_ms: config.restore_timeout_ms,
+            kill_grace_ms: config.restore_kill_grace_ms,
+            log_bytes: config.max_job_log_bytes,
+        });
 
         log.write ('\n\n***********\n');
         log.write (`Exit code ${code}, signal ${signal}, lines ${lines}\n`);

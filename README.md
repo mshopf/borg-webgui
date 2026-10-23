@@ -66,6 +66,15 @@ Basic configuration is contained in `config.js`. An example configuration `confi
   in-process limits reset on restart; multiple instances need shared proxy limits.
 - `max_status_entries`:\
   Number of status entries from log and restoring process kept before truncating
+- Restore execution limits (optional):\
+  `max_restore_jobs` defaults to 100 running/pending jobs. `restore_timeout_ms`
+  defaults to 72 hours per extraction; `restore_kill_grace_ms` allows 60 seconds
+  after termination before forced termination. Timer values may be increased up
+  to 2,147,483,647 ms (about 24 days). `restore_queue_timeout_ms` defaults to seven
+  days before a waiting job expires. `max_job_log_bytes` defaults to 256 MiB of
+  Borg output per job; after that output is drained without further listing lines
+  while extraction continues. Manage filesystem quotas and completed output/log
+  retention separately; extracted data is not limited by the log budget.
 - `client_config`: Information sent to client for UI behavior
   - `max_restore_entries_trivial`: User has to explicitly confirm restoration when more files are to be restored
   - `max_restore_size_trivial`: User has to explicitly confirm restoration when larger data is to be restored
