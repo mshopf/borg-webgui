@@ -34,3 +34,13 @@ test ('Borg output is bounded while the extraction continues', async () => {
     assert.equal ((log.text ().match (/limit reached/g) ?? []).length, 1);
     assert.ok (Buffer.byteLength (log.text ()) < 100);
 });
+
+test ('unterminated Borg output is streamed without collecting a complete line', async () => {
+    const log = output ();
+    const result = await run_borg (['-e', 'process.stdout.write(Buffer.alloc(8*1024*1024, 120))'], process.cwd (), log.stream,
+        { command: process.execPath, log_bytes: 32 });
+    assert.equal (result.code, 0);
+    assert.equal (result.lines, 1);
+    assert.ok (Buffer.byteLength (log.text ()) < 100);
+    assert.match (log.text (), /limit reached/);
+});

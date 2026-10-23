@@ -5,7 +5,6 @@
   "main": "index.js",
   "dependencies": {
     "argon2": "^0.45.1",
-    "byline": "^5.0.0",
     "express": "^5.3.0",
     "unbzip2-stream": "^1.4.3"
   },

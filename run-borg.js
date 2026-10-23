@@ -1,6 +1,4 @@
 const cp = require ('node:child_process');
-const stream_p = require ('node:stream/promises');
-const byline = require ('byline');
 
 const DEFAULT_TIMEOUT_MS = 72 * 60 * 60 * 1000;
 function positive (value, fallback, maximum = Number.MAX_SAFE_INTEGER) {
@@ -39,21 +37,30 @@ async function run_borg (args, cwd, log, options = {}) {
         log.write (text, error => error ? reject (error) : resolve ());
     });
     async function consume (source) {
-        for await (const line of source) {
-            lines++;
-            const text = line+'\n';
-            const length = Buffer.byteLength (text);
-            if (bytes + length <= max_bytes && ! truncated) {
-                bytes += length;
-                await write (text);
-            } else if (! truncated) {
-                truncated = true;
-                await write ('\n[Borg output log limit reached; extraction continues.]\n');
+        let has_content = false;
+        // Consume bounded stream chunks rather than accumulating entire lines.
+        for await (const chunk of source) {
+            for (const byte of chunk) {
+                if (byte === 10 || byte === 13) {
+                    if (has_content) lines++;
+                    has_content = false;
+                } else {
+                    has_content = true;
+                }
+            }
+            if (! truncated) {
+                const part = chunk.subarray (0, Math.min (chunk.length, max_bytes - bytes));
+                bytes += part.length;
+                const notify = part.length < chunk.length;
+                if (notify) truncated = true;
+                if (part.length) await write (part);
+                if (notify) await write ('\n[Borg output log limit reached; extraction continues.]\n');
             }
         }
+        if (has_content) lines++;
     }
-    const stdout = stream_p.pipeline (child.stdout, new byline.LineStream (), consume);
-    const stderr = stream_p.pipeline (child.stderr, new byline.LineStream (), consume);
+    const stdout = consume (child.stdout);
+    const stderr = consume (child.stderr);
     try {
         const [result] = await Promise.all ([closed, stdout, stderr]);
         if (timed_out) throw Error ('Borg extraction exceeded its configured timeout.');
