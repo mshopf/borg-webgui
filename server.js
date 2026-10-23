@@ -281,7 +281,19 @@ app.get ('/api/data/:backup/{*path}', async function (req, res) {
     res.json (copy);
 });
 
-app.post ('/api/restore/:backup', function (req, res) {
+app.post ('/api/restore/:backup', function (req, res, next) {
+    // Browsers cannot send this header across origins without a successful CORS
+    // preflight. This application deliberately does not grant cross-origin access.
+    const site = req.get ('Sec-Fetch-Site');
+    if (req.get ('X-Borg-WebGUI') !== '1' ||
+        (site && site !== 'same-origin' && site !== 'none')) {
+        return res.status (403).send ('Cross-origin restore requests are not allowed.');
+    }
+    if (! req.is ('application/json')) {
+        return res.status (415).send ('Restore requests require application/json.');
+    }
+    next ();
+}, function (req, res) {
     console.log (`* api/restore ${req.params.backup}`);
     const ar   = req.body?.archive;
     const list = req.body?.list;

@@ -98,6 +98,10 @@ For larger backup sets, it requires much less RAM when doing this out-of-core, i
 
 Server log is printed to stdout. See [the script section below](#Server-startup) for a typical startup script.
 
+Restore API clients must send JSON with `Content-Type: application/json` and
+`X-Borg-WebGUI: 1`. Browser restore requests are restricted to the application's
+own origin; cross-origin access and HTML form submissions are not supported.
+
 The server only requires a restart, if configuration options `http_port`, `https_port`, `borg_backup_log`, the `data` configurations, the hooks, or the server code change. All other changes in the configuration and the data trees are detected and acted upon by watchers.
 
 

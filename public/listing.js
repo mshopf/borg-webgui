@@ -415,7 +415,7 @@ async function initiate_restore () {
             html_body.className = 'wait';
             const response = await fetch ('/api/restore/' + backupurl,
                                           {   method: 'POST',
-                                              headers : { 'Content-Type': 'application/json', 'Accept': 'application/json' },
+                                              headers : { 'Content-Type': 'application/json', 'Accept': 'application/json', 'X-Borg-WebGUI': '1' },
                                               body: JSON.stringify (obj)
                                           });
             await response.json();

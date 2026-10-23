@@ -75,7 +75,7 @@ console.error ('restore completed');
     const base = `http://127.0.0.1:${port}`;
     const request = (url, options = {}) => fetch (base + url, { ...options, signal: AbortSignal.timeout (5000) });
     const authenticated = (url, options = {}) => request (url, {
-        ...options, headers: { Authorization: auth, ...options.headers },
+        ...options, headers: { Authorization: auth, ...(options.method === 'POST' ? { 'X-Borg-WebGUI': '1' } : {}), ...options.headers },
     });
     await waitFor (async () => (await (await request ('/api/status')).json()).backups.backup === 1);
 
@@ -141,8 +141,8 @@ console.error ('restore completed');
         for (const options of [{}, { headers: { 'Content-Type': 'text/plain' }, body: 'unparsed' },
                                { headers: { 'Content-Type': 'application/json' }, body: '{}' }]) {
             const response = await authenticated ('/api/restore/backup', { method: 'POST', ...options });
-            assert.equal (response.status, 500);
-            assert.equal (await response.text(), '');
+            assert.equal (response.status, options.headers?.['Content-Type'] === 'application/json' ? 500 : 415);
+            await response.text();
         }
         for (const [backup, name, status] of [['missing', archive, 403], ['backup', 'missing', 404]]) {
             const response = await authenticated ('/api/restore/' + backup, {
@@ -154,8 +154,29 @@ console.error ('restore completed');
         }
     });
 
-    await t.test ('JSON and form restores pass patterns to borg and finish logging', async () => {
-        for (const form of [false, true]) {
+    await t.test ('restore API rejects forms and requests from other origins', async () => {
+        for (const headers of [
+            {},
+            { 'X-Borg-WebGUI': '1', 'Sec-Fetch-Site': 'same-site' },
+            { 'X-Borg-WebGUI': '1', 'Sec-Fetch-Site': 'cross-site' },
+        ]) {
+            const response = await request ('/api/restore/backup', {
+                method: 'POST', headers: { Authorization: auth, 'Content-Type': 'application/json', ...headers },
+                body: JSON.stringify ({ archive, list: ['docs/hello.txt'] }),
+            });
+            assert.equal (response.status, 403);
+            await response.text();
+        }
+        const form = await authenticated ('/api/restore/backup', {
+            method: 'POST', headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+            body: new URLSearchParams ({ archive, 'list[]': 'docs/hello.txt' }).toString(),
+        });
+        assert.equal (form.status, 415);
+        await form.text();
+    });
+
+    await t.test ('JSON restores pass patterns to borg and finish logging', async () => {
+        for (const form of [false]) {
             const response = await authenticated ('/api/restore/backup', {
                 method: 'POST',
                 headers: { 'Content-Type': form ? 'application/x-www-form-urlencoded' : 'application/json' },
