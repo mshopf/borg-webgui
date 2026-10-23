@@ -44,6 +44,15 @@ Basic configuration is contained in `config.js`. An example configuration `confi
   overwrite `X-Forwarded-For`, `X-Forwarded-Host`, and `X-Forwarded-Proto`, preserving
   the external `Host`. Set this to the actual proxy addresses; avoid unrestricted
   trust. See [Express proxy configuration](https://expressjs.com/en/guide/behind-proxies/).
+- `hsts_max_age`:\
+  HTTPS responses, including HTTPS reported by a trusted proxy, advertise HSTS for
+  31,536,000 seconds by default, without subdomain or preload directives. HSTS
+  requires a certificate trusted by operator devices: browsers cannot bypass
+  certificate errors for a host with active HSTS. Install the intranet CA or
+  self-signed certificate in their trust stores. Setting this to `0` suppresses
+  the application header for deliberately unmanaged certificate testing; the
+  reverse proxy's HSTS policy is independent. See the
+  [HSTS reference](https://developer.mozilla.org/en-US/docs/Web/HTTP/Reference/Headers/Strict-Transport-Security).
 - `borg_backup_log`:\
   Log is used for displaying when the last backups have been performed. Lines should contain `ERR` to be detected as errors.
 - `borg_repo`:\
@@ -122,6 +131,12 @@ For larger backup sets, it requires much less RAM when doing this out-of-core, i
 > ```
 
 Server log is printed to stdout. See [the script section below](#Server-startup) for a typical startup script.
+Only regular files named after a job handle are downloadable through `/log/`.
+Server logs belong in a separate private directory. Configuration is not dumped
+on reload, and downloadable job logs omit configured repository/command options.
+API responses and logs are not cached; status remains publicly visible by design.
+The response policy permits scripts and styles from this origin only and blocks
+framing. Configuration hooks that add assets must account for this policy.
 
 Each restore extracts into a new private directory named `ARCHIVE-JOB_HANDLE`
 inside the configured `restore` root. Existing directories and links are never
@@ -174,7 +189,7 @@ If too many entries are selected (e.g. all but one in a large directory), chance
 
 After selecting the wanted items, one should select the backup date that should be used for restoration and start the process. Back on the entry page the restoration process will show up in the event log.
 
-When the process is finished, the restored entries will show up within the configured restore path in a directory with the backup date and time as name. It is up to the administrator to [remove leftover restoration directories](#Cleanup-restore-directories).
+When the process is finished, the restored entries will show up within the configured restore path in a directory named `ARCHIVE-JOB_HANDLE` (backup timestamp plus job handle). It is up to the administrator to [remove leftover restoration directories](#Cleanup-restore-directories).
 
 
 # Bugs, Testing, Limitations, Contributions
@@ -252,11 +267,12 @@ be aware, that this does kill all servers started with `node ./server.js`!
 ```Shell
 #!/bin/sh
 cd /local/srv/borg-webgui || exit 1
-mkdir -p log
-log=log/server-`date +'%Y%m%d-%H%M%S'`.log
+umask 077
+mkdir -p private/log log
+log=private/log/server-`date +'%Y%m%d-%H%M%S'`.log
 exec >$log 2>&1 </dev/null
 pkill -f 'node ./server.js'
-nohup node ./server.js &
+NODE_ENV=production nohup node ./server.js &
 ```
 
 ## Cleanup restore directories

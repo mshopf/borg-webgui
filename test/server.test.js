@@ -31,7 +31,7 @@ test ('Express 5 serves the backup UI, authenticated trees, and restores', async
     }
     await fs.writeFile (path.join (dir, 'bulk-'+archive+'.json'), entries.map (e => JSON.stringify(e)).join ('\n')+'\n');
     await tree (dir, '-c', '-m', 'bulk-data-tree.bin', '+bulk-'+archive+'.json');
-    await fs.writeFile (path.join (dir, 'log', 'sample.log'), 'restore log\n');
+    await fs.writeFile (path.join (dir, 'log', '11111111111111111111111111111111.log'), 'restore log\n');
 
     // Stub borg so restores exercise the queue, patterns, and streams without a real repository.
     await fs.mkdir (path.join (dir, 'bin'));
@@ -94,7 +94,7 @@ setTimeout (() => process.exit (control.code ?? 0), control.delay ?? 0);
     await waitFor (async () => (await (await request ('/api/status')).json()).backups.bulk === 1);
 
     await t.test ('static UI and status remain public', async () => {
-        for (const url of ['/', '/listing.html', '/index.js', '/listing.js', '/borg.png']) {
+        for (const url of ['/', '/listing.html', '/index.js', '/listing.js', '/index.css', '/listing.css', '/borg.png']) {
             const response = await request (url);
             assert.equal (response.status, 200, url);
             assert.ok ((await response.arrayBuffer()).byteLength > 0, url);
@@ -105,7 +105,7 @@ setTimeout (() => process.exit (control.code ?? 0), control.delay ?? 0);
     });
 
     await t.test ('API and logs reject missing or incorrect passwords', async () => {
-        for (const url of ['/api/archives/backup', '/api/data/backup/', '/log/sample.log']) {
+        for (const url of ['/api/archives/backup', '/api/data/backup/', '/log/11111111111111111111111111111111.log']) {
             for (const headers of [{}, { Authorization: 'Basic ' + Buffer.from ('admin:wrong').toString ('base64') }]) {
                 const response = await request (url, { headers });
                 assert.equal (response.status, 401);
@@ -148,10 +148,48 @@ setTimeout (() => process.exit (control.code ?? 0), control.delay ?? 0);
     });
 
     await t.test ('authenticated logs keep their plain text MIME type', async () => {
-        const response = await authenticated ('/log/sample.log');
+        const response = await authenticated ('/log/11111111111111111111111111111111.log');
         assert.equal (response.status, 200);
         assert.match (response.headers.get ('content-type'), /^text\/plain; charset=utf-8$/);
         assert.equal (await response.text(), 'restore log\n');
+    });
+
+    await t.test ('response policies work behind TLS proxies without creating cookies', async () => {
+        const plain = await request ('/');
+        assert.equal (plain.headers.get ('strict-transport-security'), null);
+        assert.equal (plain.headers.get ('set-cookie'), null);
+        assert.equal (plain.headers.get ('x-powered-by'), null);
+        assert.equal (plain.headers.get ('x-frame-options'), 'DENY');
+        assert.equal (plain.headers.get ('x-content-type-options'), 'nosniff');
+        const policy = plain.headers.get ('content-security-policy');
+        assert.match (policy, /script-src 'self'/);
+        assert.match (policy, /style-src 'self'/);
+        assert.equal (policy.includes ('unsafe-inline'), false);
+        assert.equal (policy.includes ('unsafe-eval'), false);
+        assert.equal ((await plain.text ()).includes ('<style>'), false);
+        const secure = await request ('/api/status', { headers: { 'X-Forwarded-Proto': 'https' } });
+        assert.equal (secure.headers.get ('strict-transport-security'), 'max-age=31536000');
+        assert.equal (secure.headers.get ('cache-control'), 'private, no-store');
+        assert.equal (secure.headers.get ('set-cookie'), null);
+        await secure.text ();
+        const malformed = await request ('/api/restore/backup', {
+            method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{',
+        });
+        assert.equal (malformed.status, 400);
+        assert.deepEqual (await malformed.json (), { error: 'Invalid request.' });
+    });
+
+    await t.test ('only regular job logs can be downloaded', async () => {
+        await fs.writeFile (path.join (dir, 'log', 'server.log'), 'private configuration');
+        await fs.symlink (path.join (dir, 'config.js'), path.join (dir, 'log', '22222222222222222222222222222222.log'));
+        for (const filename of ['server.log', '22222222222222222222222222222222.log']) {
+            const response = await authenticated ('/log/'+filename);
+            assert.equal (response.status, 404);
+            await response.text ();
+        }
+        const response = await authenticated ('/log/11111111111111111111111111111111.log');
+        assert.equal (response.headers.get ('cache-control'), 'private, no-store');
+        await response.text ();
     });
 
     await t.test ('rejected async authentication is handled and the server remains available', async () => {
@@ -159,7 +197,7 @@ setTimeout (() => process.exit (control.code ?? 0), control.delay ?? 0);
             headers: { Authorization: 'Basic ' + Buffer.from ('broken:anything').toString ('base64') },
         });
         assert.equal (response.status, 500);
-        await response.text();
+        assert.deepEqual (await response.json (), { error: 'Internal server error.' });
         assert.equal ((await request ('/api/status')).status, 200);
     });
 
@@ -294,6 +332,37 @@ setTimeout (() => process.exit (control.code ?? 0), control.delay ?? 0);
             const data = await response.json ();
             return response.status === 200 && data.c['hello.txt'].s === 12;
         });
+    });
+
+    await t.test ('configuration reload logs do not contain password hashes', async () => {
+        const filename = path.join (dir, 'config.js');
+        await fs.writeFile (filename, await fs.readFile (filename, 'utf8')+'\n');
+        await waitFor (() => output.includes ('Configuration reloaded.'));
+        assert.equal (output.includes (legacy_hash), false);
+        assert.equal (output.includes ('re-loaded config'), false);
+    });
+
+    await t.test ('HTTP authentication enforces failure budgets and the Basic scheme', async () => {
+        for (let i = 0; i < 20; i++) {
+            const response = await request ('/api/archives/backup', {
+                headers: { Authorization: 'Basic '+Buffer.from ('admin:wrong').toString ('base64'),
+                           'X-Forwarded-For': '192.0.2.10' },
+            });
+            assert.equal (response.status, 401);
+            await response.text ();
+        }
+        const limited = await request ('/api/archives/backup', {
+            headers: { Authorization: auth, 'X-Forwarded-For': '192.0.2.10' },
+        });
+        assert.equal (limited.status, 429);
+        assert.ok (Number (limited.headers.get ('retry-after')) > 0);
+        await limited.text ();
+        const scheme = await request ('/api/archives/backup', {
+            headers: { Authorization: 'Bearer '+Buffer.from ('admin:admin').toString ('base64'),
+                       'X-Forwarded-For': '192.0.2.11' },
+        });
+        assert.equal (scheme.status, 401);
+        await scheme.text ();
     });
 
 });

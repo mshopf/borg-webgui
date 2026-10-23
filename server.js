@@ -57,7 +57,7 @@ async function load_config () {
     try {
         const str = await fs_p.readFile ('./config.js', 'utf8');
         config = eval ('('+str+')');
-        console.log ('re-loaded config ', config);
+        console.log ('Configuration reloaded.');
     } catch (error) {
         schedule_config ();
     } finally {
@@ -238,21 +238,59 @@ async function check_passwd (req, res, next) {
 }
 
 
+app.disable ('x-powered-by');
+app.use ((req, res, next) => {
+    res.set ({
+        'Content-Security-Policy': "default-src 'none'; script-src 'self'; script-src-attr 'none'; style-src 'self'; img-src 'self'; connect-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'",
+        'X-Content-Type-Options': 'nosniff',
+        'X-Frame-Options': 'DENY',
+        'Referrer-Policy': 'no-referrer',
+        'Permissions-Policy': 'camera=(), microphone=(), geolocation=()',
+        'Cross-Origin-Resource-Policy': 'same-origin',
+        'Cross-Origin-Opener-Policy': 'same-origin',
+    });
+    const hsts_age = config.hsts_max_age === 0 ? 0 : positive (config.hsts_max_age, 31536000);
+    if (req.secure && hsts_age) res.set ('Strict-Transport-Security', 'max-age='+hsts_age);
+    if (/^\/(?:api|log)(?:\/|$)/.test (req.path)) {
+        res.set ('Cache-Control', 'private, no-store');
+        res.vary ('Authorization');
+    }
+    next ();
+});
+
 config.hook_preroutes?. (app);
 
 app.use (express.json ());
 app.use (express.urlencoded ({ extended: true }));
 
-app.use (express.static (path.join (__dirname, 'public')));
-
-app.use ('/log/', check_passwd);
-app.use ('/log/', express.static (path.join (__dirname, 'log'), {
+app.use (express.static (path.join (__dirname, 'public'), {
     setHeaders (res, file) {
-        if (path.extname (file) === '.log') {
-            res.setHeader ('Content-Type', 'text/plain; charset=utf-8');
-        }
+        if (path.extname (file) === '.html') res.setHeader ('Cache-Control', 'private, no-store');
     },
 }));
+
+app.use ('/log/', check_passwd);
+app.get ('/log/:file', async function (req, res) {
+    const filename = req.params.file;
+    if (! /^(?:[a-f0-9]{8}|[a-f0-9]{32})\.log$/.test (filename)) {
+        return res.status (404).end ();
+    }
+    let file;
+    try {
+        file = await fs_p.open (path.join (__dirname, 'log', filename), fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW);
+        const info = await file.stat ();
+        if (! info.isFile () || info.nlink !== 1) return res.status (404).end ();
+        res.set ('Content-Type', 'text/plain; charset=utf-8');
+        await stream_p.pipeline (file.createReadStream (), res);
+    } catch (error) {
+        if (['ENOENT', 'ELOOP', 'ENOTDIR'].includes (error.code) && ! res.headersSent) {
+            return res.status (404).end ();
+        }
+        throw error;
+    } finally {
+        await file?.close ().catch (() => {});
+    }
+});
 
 app.get ('/api/status', function (req, res) {
     console.log (`* api/status`);
@@ -515,7 +553,7 @@ async function execute_borg_extract (q) {
                        ... trees[q.backup].borg_args ?? [],
                        '--patterns-from', pattern_file,
                         repo+'::'+q.backup+'-'+q.archive];
-        log.write ('borg '+args.join(' ')+'\n');
+        log.write ('borg extract --list (configured repository and options omitted)\n');
         log.write ('\n***********\n\n');
 
         const { code, signal, lines } = await run_borg (args, cwd, log, {
@@ -546,6 +584,14 @@ async function execute_borg_extract (q) {
 
 
 config.hook_postroutes?. (app);
+
+app.use ((error, req, res, next) => {
+    // Never serialize parser bodies, credentials, configuration, or stack traces.
+    console.error ('Request failed: '+(error.code ?? error.name ?? 'Error'));
+    if (res.headersSent) return res.destroy ();
+    const status = Number.isInteger (error.status) && error.status >= 400 && error.status < 600 ? error.status : 500;
+    res.status (status).json ({ error: status >= 500 ? 'Internal server error.' : 'Invalid request.' });
+});
 
 var server;
 if (config.httpPort) {
