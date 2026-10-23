@@ -1,0 +1,185 @@
+const assert = require ('node:assert/strict');
+const fs = require ('node:fs/promises');
+const path = require ('node:path');
+const http = require ('node:http');
+const { fork } = require ('node:child_process');
+const { once } = require ('node:events');
+const { test } = require ('node:test');
+const argon2 = require ('argon2');
+const { archive, legacy_hash, sandbox, tree, waitFor } = require ('./helpers');
+
+const auth = 'Basic ' + Buffer.from ('admin:admin').toString ('base64');
+
+test ('Argon2 verifies existing passwords and new hashes on Node 24', async () => {
+    assert.equal (await argon2.verify (legacy_hash, 'admin'), true);
+    assert.equal (await argon2.verify (legacy_hash, 'wrong'), false);
+    const hash = await argon2.hash ('new password');
+    assert.match (hash, /^\$argon2id\$/);
+    assert.equal (await argon2.verify (hash, 'new password'), true);
+    assert.equal (await argon2.verify (hash, 'wrong'), false);
+});
+
+test ('Express 5 serves the backup UI, authenticated trees, and restores', async t => {
+    const dir = await sandbox (t);
+    await tree (dir, '-c', '-m', 'backup-data-tree.bin', `+backup-${archive}.json.bz2`);
+    await fs.writeFile (path.join (dir, 'log', 'sample.log'), 'restore log\n');
+
+    // Stub borg so restores exercise the queue, patterns, and streams without a real repository.
+    await fs.mkdir (path.join (dir, 'bin'));
+    await fs.writeFile (path.join (dir, 'bin', 'borg'), `#!${process.execPath}
+const fs = require ('node:fs');
+const args = process.argv.slice (2);
+const patterns = fs.readFileSync (args[args.indexOf ('--patterns-from') + 1], 'utf8');
+fs.writeFileSync (process.env.BORG_TEST_RECORD, JSON.stringify ({ args, patterns, cwd: process.cwd() }));
+console.log ('docs/hello.txt');
+console.error ('restore completed');
+`, { mode: 0o755 });
+
+    const probe = http.createServer();
+    probe.listen (0, '127.0.0.1');
+    await once (probe, 'listening');
+    const port = probe.address().port;
+    await new Promise (resolve => probe.close (resolve));
+    await fs.writeFile (path.join (dir, 'config.js'), `{
+        httpPort: ${port},
+        borg_repo: '/test/repository',
+        data: [{ file: 'backup-data-tree.bin', enable: true, restore: 'restored', borg_args: ['--sparse'] }],
+        auth: { admin: { pwd: '${legacy_hash}' }, broken: { pwd: 'invalid hash' } },
+        max_cache_entries: 5000,
+        max_status_entries: 30,
+        client_config: { max_restore_entries_trivial: 1000 },
+        hook_poststartup (app, server) { process.send ({ port: server.address().port }); },
+    }`);
+    const child = fork (path.join (dir, 'server.js'), [], {
+        cwd: dir,
+        stdio: ['ignore', 'pipe', 'pipe', 'ipc'],
+        env: { ...process.env, PATH: path.join (dir, 'bin') + path.delimiter + process.env.PATH,
+               BORG_TEST_RECORD: path.join (dir, 'borg-call.json') },
+    });
+    let output = '';
+    child.stdout.on ('data', chunk => { output += chunk; });
+    child.stderr.on ('data', chunk => { output += chunk; });
+    t.after (async () => {
+        if (child.exitCode === null && child.signalCode === null) {
+            const stopped = once (child, 'exit');
+            child.kill();
+            await stopped;
+        }
+    });
+    try {
+        await Promise.race ([once (child, 'message', { signal: AbortSignal.timeout (10000) }),
+                            once (child, 'exit').then (() => { throw Error (output); })]);
+    } catch (err) {
+        throw new Error ('Server failed to start: ' + output, { cause: err });
+    }
+    const base = `http://127.0.0.1:${port}`;
+    const request = (url, options = {}) => fetch (base + url, { ...options, signal: AbortSignal.timeout (5000) });
+    const authenticated = (url, options = {}) => request (url, {
+        ...options, headers: { Authorization: auth, ...options.headers },
+    });
+    await waitFor (async () => (await (await request ('/api/status')).json()).backups.backup === 1);
+
+    await t.test ('static UI and status remain public', async () => {
+        for (const url of ['/', '/listing.html', '/index.js', '/listing.js', '/borg.png']) {
+            const response = await request (url);
+            assert.equal (response.status, 200, url);
+            assert.ok ((await response.arrayBuffer()).byteLength > 0, url);
+        }
+        const status = await (await request ('/api/status')).json();
+        assert.deepEqual (status.backups, { backup: 1 });
+        assert.equal (status.config.max_restore_entries_trivial, 1000);
+    });
+
+    await t.test ('API and logs reject missing or incorrect passwords', async () => {
+        for (const url of ['/api/archives/backup', '/api/data/backup/', '/log/sample.log']) {
+            for (const headers of [{}, { Authorization: 'Basic ' + Buffer.from ('admin:wrong').toString ('base64') }]) {
+                const response = await request (url, { headers });
+                assert.equal (response.status, 401);
+                assert.equal (response.headers.get ('www-authenticate'), 'Basic realm="borg-backup"');
+                await response.text();
+            }
+        }
+        assert.deepEqual (await (await authenticated ('/api/archives/backup')).json(), [null, archive]);
+    });
+
+    await t.test ('wildcard routes handle root, nested, encoded, and cached paths', async () => {
+        const root = await (await authenticated ('/api/data/backup/')).json();
+        assert.ok (root.c['/docs']);
+        assert.equal (root.c['/docs'].o, undefined);
+        for (let i = 0; i < 2; i++) {
+            const docs = await (await authenticated ('/api/data/backup/docs')).json();
+            assert.equal (docs.c['hello.txt'].s, 12);
+            assert.equal (docs.c.link.l, 'hello.txt');
+            assert.equal (docs.c['hello.txt'].o, undefined);
+            const nested = await (await authenticated ('/api/data/backup/docs/sub%20dir')).json();
+            assert.equal (nested.c['résumé.txt'].s, 7);
+        }
+        for (const url of ['/api/data/missing/', '/api/data/backup/missing', '/api/archives/missing']) {
+            const response = await authenticated (url);
+            assert.equal (response.status, 404, url);
+            await response.text();
+        }
+    });
+
+    await t.test ('authenticated logs keep their plain text MIME type', async () => {
+        const response = await authenticated ('/log/sample.log');
+        assert.equal (response.status, 200);
+        assert.match (response.headers.get ('content-type'), /^text\/plain; charset=utf-8$/);
+        assert.equal (await response.text(), 'restore log\n');
+    });
+
+    await t.test ('rejected async authentication is handled and the server remains available', async () => {
+        const response = await request ('/api/archives/backup', {
+            headers: { Authorization: 'Basic ' + Buffer.from ('broken:anything').toString ('base64') },
+        });
+        assert.equal (response.status, 500);
+        await response.text();
+        assert.equal ((await request ('/api/status')).status, 200);
+    });
+
+    await t.test ('empty or invalid restore requests retain their status codes', async () => {
+        for (const options of [{}, { headers: { 'Content-Type': 'text/plain' }, body: 'unparsed' },
+                               { headers: { 'Content-Type': 'application/json' }, body: '{}' }]) {
+            const response = await authenticated ('/api/restore/backup', { method: 'POST', ...options });
+            assert.equal (response.status, 500);
+            assert.equal (await response.text(), '');
+        }
+        for (const [backup, name, status] of [['missing', archive, 403], ['backup', 'missing', 404]]) {
+            const response = await authenticated ('/api/restore/' + backup, {
+                method: 'POST', headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify ({ archive: name, list: ['docs/hello.txt'] }),
+            });
+            assert.equal (response.status, status);
+            await response.text();
+        }
+    });
+
+    await t.test ('JSON and form restores pass patterns to borg and finish logging', async () => {
+        for (const form of [false, true]) {
+            const response = await authenticated ('/api/restore/backup', {
+                method: 'POST',
+                headers: { 'Content-Type': form ? 'application/x-www-form-urlencoded' : 'application/json' },
+                body: form ? new URLSearchParams ({ archive, 'list[]': 'docs/hello.txt' }).toString () :
+                             JSON.stringify ({ archive, list: ['docs/hello.txt'] }),
+            });
+            assert.equal (response.status, 200);
+            const handle = await response.json();
+            assert.match (handle, /^[a-f0-9]{8}$/);
+            const completed = await waitFor (async () => {
+                const status = await (await request ('/api/status')).json();
+                return status.state.find (entry => entry.handle === handle && entry.tfinish);
+            });
+            assert.equal (completed.state, 'done', output);
+            const call = JSON.parse (await fs.readFile (path.join (dir, 'borg-call.json'), 'utf8'));
+            assert.deepEqual (call.args, ['extract', '--list', '--sparse', '--patterns-from',
+                              `/tmp/borg-restore-${handle}.patterns`, `/test/repository::backup-${archive}`]);
+            assert.equal (call.patterns, '+pf:docs\n+pf:docs/hello.txt\n!*\n');
+            assert.equal (call.cwd, path.join (dir, 'restored', archive));
+            const log = await (await authenticated (`/log/${handle}.log`)).text();
+            assert.match (log, /docs\/hello.txt/);
+            assert.match (log, /restore completed/);
+            assert.match (log, /Exit code 0, signal null, lines 2/);
+            await assert.rejects (fs.access (`/tmp/borg-restore-${handle}.patterns`), { code: 'ENOENT' });
+        }
+    });
+});

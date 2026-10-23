@@ -1,12 +1,12 @@
 const express  = require ('express');
 const http     = require ('http');
 const https    = require ('https');
-const path     = require ('path');
+const path     = require ('node:path');
 const fs       = require ('fs');
 const fs_p     = fs.promises;
 const stream_p = require ('stream').promises;
 const cp       = require ('child_process');
-const readline = require ('readline');
+const readline = require ('node:readline');
 const crypto   = require ('crypto');
 const byline   = require ('byline');
 const argon2   = require ('argon2');
@@ -177,8 +177,13 @@ app.use (express.urlencoded ({ extended: true }));
 app.use (express.static (path.join (__dirname, 'public')));
 
 app.use ('/log/', check_passwd);
-app.use ('/log/', express.static (path.join (__dirname, 'log')));
-express.static.mime.define ({'text/plain': ['log']});
+app.use ('/log/', express.static (path.join (__dirname, 'log'), {
+    setHeaders (res, file) {
+        if (path.extname (file) === '.log') {
+            res.setHeader ('Content-Type', 'text/plain; charset=utf-8');
+        }
+    },
+}));
 
 app.get ('/api/status', function (req, res) {
     console.log (`* api/status`);
@@ -203,24 +208,26 @@ app.get ('/api/archives/:backup', function (req, res) {
     res.json (trees[req.params.backup].archives);
 });
 
-app.get ('/api/data/:backup/:path(*)', async function (req, res) {
-    console.log (`* api/data ${req.params.backup} ${req.params.path}`);
+app.get ('/api/data/:backup/{*path}', async function (req, res) {
+    // Express 5 wildcards are arrays; the optional group also matches the root.
+    const tree_path = req.params.path?.join ('/') ?? '';
+    console.log (`* api/data ${req.params.backup} ${tree_path}`);
     const entry = trees[req.params.backup];
     if (entry === undefined) {
         return res .status (404) .send (null);
     }
     var t;
     // check if dir is in cache
-    if (entry.cache[req.params.path]) {
-        console.log ('cache: '+req.params.path);
-        t = entry.cache[req.params.path];
+    if (entry.cache[tree_path]) {
+        console.log ('cache: '+tree_path);
+        t = entry.cache[tree_path];
     } else {
         // Start searching at root
         t = entry.tree;
 
         var p = '';
-        if (req.params.path !== '') {
-            const elems = req.params.path.split ('/');
+        if (tree_path !== '') {
+            const elems = tree_path.split ('/');
             for (const e of elems) {
                 p += e + '/';
                 if (entry.cache[p]) {
@@ -276,8 +283,8 @@ app.get ('/api/data/:backup/:path(*)', async function (req, res) {
 
 app.post ('/api/restore/:backup', function (req, res) {
     console.log (`* api/restore ${req.params.backup}`);
-    const ar   = req.body.archive;
-    const list = req.body.list;
+    const ar   = req.body?.archive;
+    const list = req.body?.list;
     if (list === undefined || list.length == 0) {
         return res .status (500) .send (null);
     }

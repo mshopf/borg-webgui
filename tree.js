@@ -1,6 +1,6 @@
 const fs       = require ('fs');
 const bz2      = require ('unbzip2-stream');
-const readline = require ('readline');
+const readline = require ('node:readline');
 const cp       = require ('child_process');
 const fs_p     = require ('node:fs').promises;
 const stream_p = require ('node:stream').promises;

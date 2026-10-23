@@ -23,6 +23,12 @@ The icon is apparently public domain, origins unclear.
 borg-webgui is implemented as a node/express server, a pure javascript client, and a node based tool for incrementally writing the compressed data structure the express server works with. By working with out-of-core data structures it is designed to work with huge and lots of backup sets.
 
 
+## Requirements and installation
+
+Use Node.js 24 (`nvm use` reads the included `.nvmrc`) and install the locked dependencies with `npm ci`.
+Run `npm test` to check server behavior and backup tree processing with isolated test data.
+
+
 ## Configuration
 
 Basic configuration is contained in `config.js`. An example configuration `config_example.js` is contained in the repo, copy it to `config.js` and start configuring there.
