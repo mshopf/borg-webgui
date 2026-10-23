@@ -57,6 +57,13 @@ Basic configuration is contained in `config.js`. An example configuration `confi
   - `pwd`: argon2id [hashed password](#Password-hashing)
 - `max_cache_entries`:\
   Maximum number of cache entries kept in server before purging
+- `auth_limits` (optional, requires restart):\
+  Password checks default to 4 concurrent operations, 64 pending requests and a
+  30-second admission wait. `concurrency`, `max_pending`, and `wait_ms` override
+  these values. Each client IP may fail 20 checks per 15 minutes; `failures` and
+  `window_ms` configure that budget. Tracking is bounded to 4,096 client IPs
+  (`clients`). Correct proxy trust is required for client IP limits. These
+  in-process limits reset on restart; multiple instances need shared proxy limits.
 - `max_status_entries`:\
   Number of status entries from log and restoring process kept before truncating
 - `client_config`: Information sent to client for UI behavior

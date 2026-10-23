@@ -13,6 +13,7 @@ const byline   = require ('byline');
 const argon2   = require ('argon2');
 const DBuffer  = require ('./dbuffer');
 const create_restore_directory = require ('./restore-directory');
+const AuthLimiter = require ('./auth-limiter');
 
 const app      = express ();
 const trees    = {};
@@ -36,6 +37,7 @@ var   config   = eval ('('+fs.readFileSync ('./config.js', 'utf8')+')');
 
 // Only the configured proxy may supply client/protocol forwarding headers.
 app.set ('trust proxy', config.trustProxy ?? 'loopback');
+const auth_limiter = new AuthLimiter (config.auth_limits);
 
 var watching_config = false, watcher_config;
 function setup_watch_config () {
@@ -180,13 +182,18 @@ openAll ();
 // Middleware for checking passwords
 async function check_passwd (req, res, next) {
     // parse login and password from headers
-    const b64auth = (req.headers.authorization || '') .split(' ')[1] || '';
+    const b64auth = req.headers.authorization?.match (/^Basic ([A-Za-z0-9+/]+={0,2})$/i)?.[1] ?? '';
     const strauth = Buffer.from (b64auth, 'base64') .toString();
     const [_, user, password] = strauth.match (/(.*?):(.*)/) || [];
     // verify
-    if (user != null && config.auth[user] !== undefined && password != null &&
-        await argon2.verify (config.auth[user].pwd, password)) {
+    const result = await auth_limiter.check (req.ip, async () =>
+        user != null && Object.hasOwn (config.auth, user) && password != null &&
+        await argon2.verify (config.auth[user].pwd, password));
+    if (result.status === 200) {
         return next();
+    }
+    if (result.retry) {
+        return res.set ('Retry-After', String (result.retry)).status (result.status).send ('Authentication temporarily limited.');
     }
     // access denied...
     res .setHeader ('WWW-Authenticate', 'Basic realm="borg-backup"');
