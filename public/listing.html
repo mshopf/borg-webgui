@@ -1,17 +1,16 @@
-<html><head>
-    <title>Borg Backup Restore</title>
+<!doctype html>
+<html lang="en">
+<head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <meta name="color-scheme" content="light">
+    <title>Browse backups · Borg restore</title>
     <link rel="icon" type="image/png" sizes="32x32" href="/favicon-32x32.png">
-    <link rel="icon" type="image/png" sizes="16x16" href="/favicon-16x16.png">
-    <link rel="stylesheet" href="listing.css">
-</head><body>
-    <div class=logo>
-        <img src=borg.png><br>
-        <a href=https://github.com/mshopf/borg-webgui#client-usage>borg-webgui Help</a>
-    </div>
-    <h3><a href=/>&lt; back</a> &nbsp; Backup of <span id=backup></span></h3>
-    <div class=comment>Note: number of entries (#) and sizes are maximum estimations</div>
-    <div class=buttonbox><input type=button value="Restore" id=button disabled> from Backup <span id=possibilities></span> - <span id=selectionstats></span></div>
-    <!-- root level entry div to have the system some (hidden) entry to find and change -->
-    <div id=0><div class=sub id=root></div></div>
-    <script src=listing.js></script>
-    </body></html>
+    <link rel="stylesheet" href="/listing.css">
+    <script type="module" src="/listing.js"></script>
+</head>
+<body>
+    <div id="app"><p class="boot-message">Loading Borg restore…</p></div>
+    <noscript>This application requires JavaScript to browse backups and schedule restores.</noscript>
+</body>
+</html>

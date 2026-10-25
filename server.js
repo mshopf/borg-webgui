@@ -241,7 +241,7 @@ async function check_passwd (req, res, next) {
 app.disable ('x-powered-by');
 app.use ((req, res, next) => {
     res.set ({
-        'Content-Security-Policy': "default-src 'none'; script-src 'self'; script-src-attr 'none'; style-src 'self'; img-src 'self'; connect-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'",
+        'Content-Security-Policy': "default-src 'none'; script-src 'self'; script-src-attr 'none'; style-src 'self'; font-src 'self'; img-src 'self'; connect-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'",
         'X-Content-Type-Options': 'nosniff',
         'X-Frame-Options': 'DENY',
         'Referrer-Policy': 'no-referrer',
@@ -294,14 +294,15 @@ app.get ('/log/:file', async function (req, res) {
 
 app.get ('/api/status', function (req, res) {
     console.log (`* api/status`);
-    var response = { backups: Object.create (null), state: [], config: config.client_config };
+    var response = { backups: Object.create (null), restorable: Object.create (null), state: [], config: config.client_config };
     for (const e in trees) {
         response.backups[e] = trees[e].archives.length -1;
+        response.restorable[e] = typeof trees[e].restore === 'string' && trees[e].restore.length > 0;
     }
     for (const e in queue) {
         response.state[e]  = { handle: queue[e].handle, state: queue[e].state, info: queue[e].info,
                                tschedule: queue[e].tschedule, texecute: queue[e].texecute, tfinish: queue[e].tfinish,
-                               short: queue[e].short, archive: queue[e].archive };
+                               short: queue[e].short, archive: queue[e].archive, backup: queue[e].backup ?? null };
     }
     res.json (response);
 });
@@ -426,7 +427,7 @@ app.post ('/api/restore/:backup', function (req, res, next) {
 
     for (const e of entry.archives) {
         if (e === ar) {
-            const handle = queue_request ({ backup: req.params.backup, archive: ar, list, short: list[0].substring(0,20)+'...' });
+            const handle = queue_request ({ backup: req.params.backup, archive: ar, list, short: list[0] + (list.length > 1 ? ' (+'+(list.length-1)+' more)' : '') });
             if (handle === null) return res.set ('Retry-After', '60').status (429).send ('Restore queue is full.');
             return res .json (handle);
         }
@@ -584,6 +585,15 @@ async function execute_borg_extract (q) {
 
 
 config.hook_postroutes?. (app);
+
+app.use ((req, res) => {
+    res.status (404);
+    if (! /^\/(?:api|log)(?:\/|$)/.test (req.path) && req.accepts ('html')) {
+        res.set ('Cache-Control', 'private, no-store');
+        return res.sendFile (path.join (__dirname, 'public', '404.html'));
+    }
+    res.json ({ error: 'Not found.' });
+});
 
 app.use ((error, req, res, next) => {
     // Never serialize parser bodies, credentials, configuration, or stack traces.

@@ -94,14 +94,26 @@ setTimeout (() => process.exit (control.code ?? 0), control.delay ?? 0);
     await waitFor (async () => (await (await request ('/api/status')).json()).backups.bulk === 1);
 
     await t.test ('static UI and status remain public', async () => {
-        for (const url of ['/', '/listing.html', '/index.js', '/listing.js', '/index.css', '/listing.css', '/borg.png']) {
+        for (const url of ['/', '/listing.html', '/index.js', '/listing.js', '/index.css', '/listing.css', '/borg.png', '/app.css', '/ui.mjs', '/workspace.mjs', '/tree-model.mjs', '/pages.mjs', '/activity.html', '/job.html', '/help.html', '/fonts/plex-sans.ttf']) {
             const response = await request (url);
             assert.equal (response.status, 200, url);
             assert.ok ((await response.arrayBuffer()).byteLength > 0, url);
         }
         const status = await (await request ('/api/status')).json();
         assert.deepEqual (status.backups, { backup: 1, bulk: 1 });
+        assert.deepEqual (status.restorable, { backup: true, bulk: false });
         assert.equal (status.config.max_restore_entries_trivial, 1000);
+    });
+
+    await t.test ('missing pages use the shared UI and API errors stay JSON', async () => {
+        const page = await request ('/missing-page', { headers: { Accept: 'text/html' } });
+        assert.equal (page.status, 404);
+        assert.match (page.headers.get ('content-type'), /^text\/html/);
+        assert.match (await page.text (), /Page not found/);
+        assert.equal (page.headers.get ('cache-control'), 'private, no-store');
+        const api = await authenticated ('/api/missing');
+        assert.equal (api.status, 404);
+        assert.deepEqual (await api.json (), { error: 'Not found.' });
     });
 
     await t.test ('API and logs reject missing or incorrect passwords', async () => {
@@ -164,6 +176,7 @@ setTimeout (() => process.exit (control.code ?? 0), control.delay ?? 0);
         const policy = plain.headers.get ('content-security-policy');
         assert.match (policy, /script-src 'self'/);
         assert.match (policy, /style-src 'self'/);
+        assert.match (policy, /font-src 'self'/);
         assert.equal (policy.includes ('unsafe-inline'), false);
         assert.equal (policy.includes ('unsafe-eval'), false);
         assert.equal ((await plain.text ()).includes ('<style>'), false);
@@ -279,6 +292,8 @@ setTimeout (() => process.exit (control.code ?? 0), control.delay ?? 0);
                 return status.state.find (entry => entry.handle === handle && entry.tfinish);
             });
             assert.equal (completed.state, 'done', output);
+            assert.equal (completed.backup, 'backup');
+            assert.equal (completed.short, 'docs/hello.txt');
             const call = JSON.parse (await fs.readFile (path.join (dir, 'borg-call.json'), 'utf8'));
             assert.deepEqual (call.args, ['extract', '--list', '--sparse', '--patterns-from',
                               call.args[4], `/test/repository::backup-${archive}`]);

@@ -166,30 +166,77 @@ The server only requires a restart, if configuration options `http_port`, `https
 borg-webgui displays backups not separated by backup date, but the whole tree at once. Users typically want to restore a specific file or directory, and decide the exact backup date after they know which ones actually exist. This is a design decision. Archive specific views might be added in the future.
 
 
-## Initial view
+## Restore workspace
 
-After surfing to the configured entry page a list of backup configurations and an event log is presented. Clicking on an event log displays the according log file. Clicking on a backup configuration enters the file/directory selection mode. For those actions, valid credentials have to be entered.
+The entry page opens the compact Navigator workspace and loads the first available
+backup source. Choose another source from the left rail. Existing
+`listing.html?backup=NAME` bookmarks open the same workspace. Browsing directories
+and reading job logs require configured credentials; the browser or authentication
+proxy handles sign-in.
 
-## File/directory selection mode
+Directories load on demand. Click a directory arrow or name to open or close it.
+Closing a parent preserves nested expansion state and restore selections. Large
+lists use virtual scrolling: only rows around the viewport enter the DOM. The
+scroll track also supports directories exceeding browser element-height limits.
+A directory response still contains all of that directory's immediate entries;
+this change does not add server pagination or recursively fetch unopened trees.
 
-The action bar contains a `Restore` button that is grayed out as long as no entries are selected for restoration. It contains a backup selector and shows the number of elements and total size of the upcoming restore process. When a big restore process shall be activated, it has to be confirmed explicitly.
+The path filter searches only paths loaded during the current page session,
+including their ancestry. Clear it and open more directories to include additional
+paths. Sort by name, size or modification time; the density control switches
+between 24 and 28 pixel rows. Source selection and expansion are kept in memory
+when switching sources in the workspace, and reset when the page is reloaded.
 
-Beneath that is a typical tree view of the backed up data. All directories and files that ever existed in the backup are shown, all at once. That is, if a directory `alice` is renamed to `bob`, both will show up. The former will only exist in older backups, the later only in newer. To the right a (shortened) list of available backups is presented. Whenever an entry is unchanged in several backups, those are merged into one item and shown with the oldest date (e.g. `30.3.2020(32)`). Tooltips show the exact times and dates of the backups.
+## Selection and restore review
 
-Clicking on the triangle icon or the name will open/close directories.\
-Clicking on the square or the backup dates will select according directory or file for recovery.\
-Half-filled squares on directories indicate that some but not all of the elements beneath are selected.
+Use checkboxes to select files, links or complete directories. A mixed checkbox
+indicates a partial selection. Selecting every child coalesces the selection into
+its parent directory: the directory is reconstructed as it existed in the chosen
+archive, even if some historical children did not exist at that date. Deselecting
+a child splits that selection without fetching unopened descendants.
 
-If all entries of an directory are selected, the system considers this as an request to reconstruct the directory of the selected date as-is. In that case, only files that were actually present in that backup are reconstructed. That is typically what users want.
-
-If too many entries are selected (e.g. all but one in a large directory), chances are that there is not a single backup, in which all selected entries exist. That happens e.g. when you select a large directory, and deselect a single entry of it afterwards.
+The restore inspector lists the selected paths, estimated entry count and maximum
+size. Choose a compatible archive; dates missing any selected path are disabled.
+Selecting a whole directory uses that directory's archive availability. Selecting
+historical paths individually can leave no compatible archive; select fewer paths
+or the directory as a whole in that case.
 
 > [!IMPORTANT]
-> Humans consider dates, when they worked on a file, not when a backup is done. As backups are typically done during the night, often past midnight, all backups performed between 12am and 6am are considered to contain the state of the previous date and displayed accordingly. Tooltips reveal the true backup times and dates.
+> The working-day convention is preserved: captures before 06:00 count toward
+> the preceding day. The actual capture timestamp is shown in the inspector and
+> restore review. History marks show recent archives; darker marks indicate changed
+> versions. Click a file name for its complete archive history and link metadata.
 
-After selecting the wanted items, one should select the backup date that should be used for restoration and start the process. Back on the entry page the restoration process will show up in the event log.
+Every restore has a review dialog showing the exact archive and relative paths.
+Restores exceeding `client_config.max_restore_entries_trivial` or
+`client_config.max_restore_size_trivial` require an additional confirmation.
+Check destination capacity before queuing a large extraction. The archive list is
+checked again before review; if it changed, reload the source to discard stale
+index data and selections.
 
-When the process is finished, the restored entries will show up within the configured restore path in a directory named `ARCHIVE-JOB_HANDLE` (backup timestamp plus job handle). It is up to the administrator to [remove leftover restoration directories](#Cleanup-restore-directories).
+Queued restores appear in the activity area without leaving the workspace. Each
+job extracts into a new `ARCHIVE-JOB_HANDLE` directory inside the configured
+restore root. Its authenticated log gives the full destination path. Access the
+restored files through the regular filesystem or network share; the web interface
+does not serve their contents.
+
+## Activity, logs and help
+
+`activity.html` provides searchable, filtered job history and backup events.
+Open a job to see status, source, archive, timestamps and its log. The styled log
+preview is limited to the first 1 MiB to keep long extractions usable; the full
+plain-text log remains downloadable through the existing authenticated route.
+Active jobs refresh every five seconds. Recent history remains bounded by the
+server configuration; older logs may still be opened directly by job handle.
+
+`help.html` contains the operator guide and keyboard shortcuts. In the tree,
+arrow keys navigate and expand/collapse, Space toggles selection, Enter opens or
+inspects, and Home/End and Page Up/Down move through large lists. `/` focuses the
+filter; Control/Command + Enter opens restore review; Escape closes dialogs.
+
+The interface bundles IBM Plex Sans and IBM Plex Mono for offline/intranet use.
+Their SIL Open Font License files are in `public/fonts/`. Runtime assets are
+served locally; no remote fonts, scripts or styles are required.
 
 
 # Bugs, Testing, Limitations, Contributions
