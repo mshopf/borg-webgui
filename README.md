@@ -1,10 +1,10 @@
 # ![Icon](public/borg.png) borg-webgui
 
-**A web-based UI for the backup system borg, currently for managing restores only**
+**A web-based UI for the backup system borg, for scheduled backups and restores**
 
-There are a number of UIs for borg available, but all of them only manage the backup side of things, not the restore side. Since backing up is typically done by administrators, restoring data is a more common (i.e. the only) end user action, thus a graphical user interface is required.
+borg-webgui combines scheduled backup administration with two restore-browsing workflows. Since backing up is typically done by administrators, restoring data is a more common (i.e. the only) end user action, thus a graphical user interface is required.
 
-borg-webgui does not allow to access data directly, but only manages file/directory selection and the restore processes. Access to restored data has to be performed by regular file system access (NFS, CIFS, ...). Therefore, borg-webgui does *NOT* handle access restrictions. That means, every user that can access the UI can see all directory and file names, their sizes, and when they have been backed up. In situations where that is not acceptable, access to the UI has to be limited to administrators only. As by restoring huge directories you can easily fill up even large file spaces, some access limitation is reasonable anyway.
+borg-webgui manages scheduled backups, file/directory selection, and restore processes. Access to restored data has to be performed by regular file system access (NFS, CIFS, ...). The UI enforces per-backup browsing, restoring and run permissions. Access to restored files remains the responsibility of the operating system, NFS or CIFS permissions. As by restoring huge directories you can easily fill up even large file spaces, some access limitation is reasonable anyway.
 
 borg-webgui does not access borg data structures itself, but uses borg for that. So borg has to be installed on the server. It uses pattern files with `pf` and `pp` directives for restoring data.
 
@@ -20,8 +20,53 @@ The icon is apparently public domain, origins unclear.
 
 # Setup
 
-borg-webgui is implemented as a node/express server, a pure javascript client, and a node based tool for incrementally writing the compressed data structure the express server works with. By working with out-of-core data structures it is designed to work with huge and lots of backup sets.
+borg-webgui is implemented as a TypeScript Node/Express server, a pure JavaScript client, and a Node based tool for incrementally writing the compressed data structure the express server works with. By working with out-of-core data structures it is designed to work with huge and lots of backup sets.
 
+
+## Install, build, and check
+
+Use Node.js 24 or newer. Install the locked dependencies and build the server:
+
+```Shell
+npm ci
+npm run build
+```
+
+The server and browsing services are strict TypeScript, with checks for possibly
+missing array/map entries. `npm run build` and `npm run typecheck` use TypeScript **7.0.2**
+(the native `tsc`, installed as `@typescript/native`). The `typescript` dependency
+is an alias for `@typescript/typescript6` **6.0.2**, used only by typescript-eslint's
+compiler API. This follows [TypeScript's side-by-side installation guidance](https://devblogs.microsoft.com/typescript/announcing-typescript-7-0/#running-side-by-side-with-typescript-60).
+The compiler commands never use that older version.
+
+`npm run lint` checks the TypeScript server for unsafe values, unhandled promises,
+misused async callbacks, explicit `any`, and non-null assertions, and checks common
+JavaScript correctness rules in the CLI, binary reader, client, and tests.
+`config.js`/`config_example.js` remain executable object expressions and are
+validated at load time; the legacy `test_data.js` fixture script is excluded.
+
+```Shell
+npm run check        # typecheck, lint, build, and regression tests
+npm start            # build, then start server with source maps
+```
+
+The existing `node ./server.js` command still works after building. Compiled files
+and source maps live in `dist/`, which is not committed. The shared binary reader
+and tree-building CLI remain JavaScript; `dbuffer.d.ts` describes the binary
+reader boundary used by the server. Configuration, data, log, and SSL paths remain
+relative to the working directory, and static assets remain in `public/`.
+
+CI runs the same checks on Node.js 24. When updating dependencies, retain the
+lockfile and both TypeScript aliases so building and linting stay reproducible.
+
+
+## Scheduled backups and administration
+
+Use `npm run setup -- admin` to create the first administrator, then open **Manage backups** or **Credentials & access** from the main page. New deployments keep runtime settings in `etc/server.json` and backup definitions, credentials, schedules and access grants in `etc/management.json`. Existing `config.js` deployments remain readable and their users are imported once.
+
+Configure shared source paths and separate destinations with their own schedules, credentials and retention. **Run history** shows live output, downloadable logs and per-destination statistics.
+
+See the [backup-management guide](docs/backup-management.md) for local/active and SSH pull modes, retention, exact scheduling, exclusion templates, account permissions, migration and operational details.
 
 ## Configuration
 
@@ -87,7 +132,7 @@ For larger backup sets, it requires much less RAM when doing this out-of-core, i
 > [!NOTE]
 > The server is started with
 > ```Shell
-> `node ./server.js
+> npm start
 > ```
 
 Server log is printed to stdout. See [the script section below](#Server-startup) for a typical startup script.
@@ -97,7 +142,19 @@ The server only requires a restart, if configuration options `http_port`, `https
 
 # Client Usage
 
-borg-webgui displays backups not separated by backup date, but the whole tree at once. Users typically want to restore a specific file or directory, and decide the exact backup date after they know which ones actually exist. This is a design decision. Archive specific views might be added in the future.
+borg-webgui offers two workflows in the **Browse** selector. **Files first** shows the combined history so you can find a deleted file and choose a suitable backup afterwards. **Backup first** lets you choose an individual backup before exploring only the files and directories present in it. Switching the view or backup clears the current selection.
+
+The backup-first view retains directory expansion, selection checkboxes, partial selections, and the same restore confirmation. It omits per-file backup histories. Directories load on demand, with **Load more entries** for directories larger than 200 entries. Selecting a directory restores its entire contents from the selected backup, including children that have not been loaded. Selecting all currently displayed children only selects the entire directory when its last page has been loaded.
+
+Sizes use the latest indexed file metadata and maximum directory totals, as in the files-first view; these are estimates, not historical sizes. Symlink targets are omitted in backup-first mode because the index does not retain historical targets.
+
+New or rewritten data trees use the indexed `bOt1` format. Older `bOt0` files remain readable, but backup-first browsing needs to scan immediate children in those files. Upgrade once, without accessing Borg, using:
+
+```Shell
+node ./tree.js -i server-data-tree.bin
+```
+
+Back up the data tree before upgrading if you need to run an older server: older releases cannot read `bOt1`. Normal archive additions/removals also upgrade the format automatically. See [INTERNALS.txt](INTERNALS.txt) for index storage and query costs.
 
 
 ## Initial view
@@ -145,7 +202,7 @@ When the process is finished, the restored entries will show up within the confi
 
 Bug tracking is not set up yet.
 
-[ ] The testing scripts `test.sh` and `test_data.js` are written for an older version of the data structures and thus inoperable at the moment.
+`npm test` runs tree, index, server, and UI regression tests. When Borg 1 is installed, it also creates temporary repositories to verify backup archives and run statistics. The legacy scripts `test.sh` and `test_data.js` require old external fixtures and are not part of this test suite.
 
 [ ] write buffer full\
   (node:414855) MaxListenersExceededWarning: Possible EventEmitter memory leak detected. 11 drain listeners added to [WriteStream]. Use emitter.setMaxListeners() to increase limit
@@ -158,10 +215,7 @@ Bug tracking is not set up yet.
 
 ## Limitations and TODOs
 
-- At the moment, there is no handling of the backup side of borg. That may change in the future.
 - At the moment, borg backups have to be strictly named `BACKUPNAME-YYYY-MM-DD-hhmmss` (e.g. `server-2023-12-31-011505`). That may change in the future.
-- At the moment there is only trivial all-or-nothing access restriction in place. A role based authentication model and finer granular access controls are planed.
-- There are no archive specific views ATM.
 
 
 ## Contributions
@@ -204,8 +258,9 @@ cd /local/srv/borg-webgui || exit 1
 mkdir -p log
 log=log/server-`date +'%Y%m%d-%H%M%S'`.log
 exec >$log 2>&1 </dev/null
-pkill -f 'node ./server.js'
-nohup node ./server.js &
+pkill -f 'node .*server.js'
+npm run build || exit 1
+nohup node --enable-source-maps ./server.js &
 ```
 
 ## Cleanup restore directories

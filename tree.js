@@ -5,7 +5,9 @@ const cp       = require ('child_process');
 const fs_p     = require ('node:fs').promises;
 const stream_p = require ('node:stream').promises;
 const DBuffer  = require ('./dbuffer');
-const config   = eval ('('+fs.readFileSync ('./config.js', 'utf8')+')');
+const path     = require ('node:path');
+const jsonConfig = path.resolve (process.env.BORG_WEBGUI_CONFIG_DIR ?? './etc', 'server.json');
+const config = fs.existsSync (jsonConfig) ? JSON.parse (fs.readFileSync (jsonConfig, 'utf8')) : eval ('('+fs.readFileSync ('./config.js', 'utf8')+')');
 
 // parse config data
 config._data = {};
@@ -42,7 +44,7 @@ function consolidate_dirs (tree) {
         return tree.a;
     }
     // TODO? creates directory data afresh - reuse known data?
-    var ar = [];
+    var ar = [...tree.a];
     // Logic:
     // Unite all entries below this directory.
     // Negative entries mean changes, they win over positive entries
@@ -174,8 +176,8 @@ async function read_tree (archivename, file, archive, tree, _find_tree, _add_tre
             stream = stream.pipe (bz2());
         }
     } else {
-        const repo = config._data[archivename].borg_repo ?? config.borg_repo;
-        const cmdargs = ['list', '--format', '"{type} {path} {size} {isomtime}"', '--json-lines', repo+'::'+file];
+        const repo = process.env.BORG_WEBGUI_INDEX_REPO ?? config._data[archivename]?.borg_repo ?? config.borg_repo;
+        const cmdargs = ['list', '--lock-wait', '60', '--format', '"{type} {path} {size} {isomtime}"', '--json-lines', repo+'::'+file];
         console.error ('borg ' + cmdargs.join (' '));
         const child = cp.spawn ('borg', cmdargs, { stdio: ['ignore', 'pipe', 'inherit'] });
         child_promise = new Promise ( (resolve, reject) => {
@@ -269,6 +271,7 @@ async function add_full_archive (archivename, file, name, tree) {
         if (t.c[entry] === undefined) {
             t.c[entry] = { a: [], c: {} };
         }
+        if (!t.c[entry].a.some (a => Math.abs (a) === archive)) t.c[entry].a.push (-archive);
         return t.c[entry];
     }
 
@@ -284,7 +287,6 @@ async function add_full_archive (archivename, file, name, tree) {
             const last_a = oldnode.a[oldnode.a.length-1];
             if (last_a === archive || last_a === -archive) {
                 throw Error ('duplicate archive in entry');
-                return;
             }
             if (oldnode.s !== n.s || oldnode.t !== n.t || oldnode.l !== n.l) {
                 n.a.push (-archive);
@@ -344,7 +346,8 @@ async function add_archive_incr (archivename, file, name, archive, input_db, out
             }
             t.c[e] = await input_db.read_tree (t.c[e].o);
         }
-        // else already there
+        // Include explicitly backed-up empty directories as well.
+        if (!t.c[e].a.some (a => Math.abs (a) === archive)) t.c[e].a.push (-archive);
         return t.c[e];
     }
 
@@ -453,12 +456,7 @@ async function open_tree_incr (file) {
     try {
         const fh = await fs_p.open (file, 'r');
         const db = new DBuffer (fh);
-        await db.read_at (0);
-        if (DBuffer.INIT_TAG_BUF.compare (db.cache_buf, db.cache_buf_pos_read, db.cache_buf_pos_read+4) != 0) {
-            throw Error ('not a bOt0 file');
-        }
-        db.advance (4);
-        const offset   = db.read_uvs ();
+        const offset = await db.read_header ();
         const archives = await db.read_archives (0x20);
         const tree     = await db.read_tree     (offset);
         return [archives, tree, db];
@@ -548,11 +546,11 @@ async function main () {
     // parse borg list of archives if wanted
     var obj_archives = null;
     if (files[0] && files[0][0] === '/' && files.length === 1) {
-        const repo = config._data[archivename].borg_repo ?? config.borg_repo;
+        const repo = process.env.BORG_WEBGUI_INDEX_REPO ?? config._data[archivename]?.borg_repo ?? config.borg_repo;
         const filter = new RegExp (files[0].slice(1));
         obj_archives = {};
         console.error ('reading borg archive list:  borg list --json '+repo);
-        const json = JSON.parse (await call_command ('borg', ['list', '--json', repo]));
+        const json = JSON.parse (await call_command ('borg', ['list', '--lock-wait', '60', '--json', repo]));
         for (const e of json.archives) {
             const name = e.name.match (/^((.*\/)?([^\/]*-)?(\d{4}-\d{2}-\d{2}-\d{6})(\.json)?(\.bz2)?)$/);
             if (name == null) {

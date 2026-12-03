@@ -2,5 +2,12 @@ private
 node_modules
 data
 log
-package-lock.json
 config.js
+
+dist/
+
+var/
+restore/
+etc/management.json
+etc/server.json
+etc/*.tmp
