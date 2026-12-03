@@ -1,21 +1,44 @@
 import argon2 from 'argon2';
+import { createHmac, randomBytes } from 'node:crypto';
 import type { Request, Response, NextFunction } from 'express';
 import type { ManagementStore } from './management-store';
 import type { ManagedUser, AccessRight } from './management-schema';
 import { allowed } from './management-schema';
 
+const VERIFIED_TTL_MS = 5 * 60 * 1000;
+const VERIFIED_MAX = 1000;
+
 export class AccessControl {
     private principals = new WeakMap<Request, ManagedUser> ();
+    // HMAC(user, password) -> hash it was verified against. Holds no passwords; the key never leaves the process.
+    private verified = new Map<string, { passwordHash: string; expires: number }> ();
+    private verifiedKey = randomBytes (32);
     constructor (private store: ManagementStore) {}
+    /**
+     * Basic authentication sends the password with every request. Re-running Argon2 (64 MiB, tens of
+     * milliseconds) for every poll is wasteful, so a successful verification is remembered for a few
+     * minutes. A changed password hash or a disabled account invalidates it immediately.
+     */
+    private async verify (user: ManagedUser, password: string): Promise<boolean> {
+        const digest = createHmac ('sha256', this.verifiedKey).update (user.id).update ('\0').update (password).digest ('base64');
+        const cached = this.verified.get (digest);
+        if (cached && cached.passwordHash === user.passwordHash && cached.expires > Date.now ()) return true;
+        let verified = false;
+        try { verified = await argon2.verify (user.passwordHash, password); } catch { /* Invalid hashes fail closed. */ }
+        this.verified.delete (digest);
+        if (verified) {
+            const oldest = this.verified.size >= VERIFIED_MAX ? this.verified.keys ().next ().value : undefined;
+            if (oldest !== undefined) this.verified.delete (oldest);
+            this.verified.set (digest, { passwordHash: user.passwordHash, expires: Date.now () + VERIFIED_TTL_MS });
+        }
+        return verified;
+    }
     authenticate = async (req: Request, res: Response, next: NextFunction): Promise<void> => {
         const match = /^Basic ([A-Za-z0-9+/=]+)$/i.exec (req.headers.authorization ?? '');
         const decoded = match?.[1] ? Buffer.from (match[1], 'base64').toString ('utf8') : '';
         const colon = decoded.indexOf (':');
         const user = colon >= 0 ? this.store.snapshot ().users.find (item => item.id === decoded.slice (0, colon)) : undefined;
-        let verified = false;
-        if (user?.enabled) {
-            try { verified = await argon2.verify (user.passwordHash, decoded.slice (colon + 1)); } catch { /* Invalid hashes fail closed. */ }
-        }
+        const verified = user?.enabled === true && await this.verify (user, decoded.slice (colon + 1));
         if (!verified || !user) {
             res.setHeader ('WWW-Authenticate', 'Basic realm="borg-backup", charset="UTF-8"');
             res.status (401).json ({ error: 'Authentication required' }); return;

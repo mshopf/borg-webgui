@@ -17,8 +17,9 @@ async function setup (): Promise<void> {
     if (password.length < 12 || password.length > 1024) throw Error ('Password must contain 12–1024 characters');
     const directory = configurationDirectory ();
     await fs.mkdir (directory, { recursive: true, mode: 0o700 });
-    await initializeJsonSettings (directory);
-    const store = await ManagementStore.open (directory, readConfig ());
+    // Legacy users must be imported from config.js itself: server.json does not carry them.
+    const legacy = await initializeJsonSettings (directory);
+    const store = await ManagementStore.open (directory, legacy ?? readConfig ());
     const user = userSchema.parse ({ id, enabled: true, admin: true, grants: [], passwordHash: await argon2.hash (password) });
     await store.update (draft => {
         if (draft.users.some (existing => existing.id === id)) throw Error ('User already exists; use the access administration page');

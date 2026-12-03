@@ -116,8 +116,9 @@ export function managementRouter (store: ManagementStore, service: BackupService
         const input = z.strictObject ({ revision, backup: backupSchema }).parse (req.body);
         if (input.backup.id !== id) throw Object.assign (Error ('Backup ID cannot be changed'), { status: 400 });
         if (legacyIds ().includes (id)) throw Object.assign (Error ('ID belongs to a legacy backup configuration'), { status: 409 });
-        if (service.busy (id)) throw Object.assign (Error ('Cancel or finish active runs before editing'), { status: 409 });
         const result = await store.update (draft => {
+            // Checked inside the serialized update, so a run queued meanwhile cannot slip through.
+            if (service.busy (id)) conflict ('Cancel or finish active runs before editing');
             const index = draft.backups.findIndex (backup => backup.id === id);
             if (input.backup.sourceId || draft.backups[index]?.sourceId) conflict ('Use the source endpoint to edit grouped destinations');
             if (index < 0) draft.backups.push (input.backup); else draft.backups[index] = input.backup;
@@ -126,8 +127,8 @@ export function managementRouter (store: ManagementStore, service: BackupService
     }));
     router.delete ('/backups/:id', route (async (req, res) => {
         const id = parameter (req); const input = deletion.parse (req.body);
-        if (service.busy (id)) throw Object.assign (Error ('Cancel or finish active runs before deleting'), { status: 409 });
         const result = await store.update (draft => {
+            if (service.busy (id)) conflict ('Cancel or finish active runs before deleting');
             if (draft.backups.find (backup => backup.id === id)?.sourceId) conflict ('Use the source endpoint to remove grouped destinations');
             draft.backups = draft.backups.filter (backup => backup.id !== id);
             for (const user of draft.users) user.grants = user.grants.filter (grant => grant.backup !== id);
