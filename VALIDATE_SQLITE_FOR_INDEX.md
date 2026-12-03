@@ -1,0 +1,638 @@
+# Validating SQLite as restore-index format
+
+Status: **plan only — nothing in this document is implemented yet.**
+
+This plan describes how to build an SQLite-based restore index that runs *next to*
+the existing binary offset tree (bOt0/bOt1, `tree.js` + `dbuffer.js`), how both are
+driven from one CLI, and how to compare them on synthetic data at the scale of the
+largest production backup set and afterwards on real data. Production defaults do
+not change until the comparison has been evaluated.
+
+Contents
+
+1. Goal and decision
+2. What is being compared
+3. Parity contract
+4. SQLite variant: design for parallel operation
+5. Unified index CLI
+6. Mock data suite (`bench/mockgen`)
+7. Selection test tool (`bench/select-sim`)
+8. Benchmark procedure
+9. Real-data validation
+10. Machine requirements and run time
+11. Report and acceptance criteria
+12. Work breakdown
+13. Observations about bOt made while planning
+14. Open questions
+
+---
+
+## 1. Goal and decision
+
+The bOt format was tailored to three requirements, which remain the yardstick:
+
+| Requirement | How bOt meets it today |
+| --- | --- |
+| Little disk space | Varint encoding, no per-version metadata (only the latest size/mtime/link per entry), names stored once per directory entry. |
+| Cache-friendly selection browsing | Leaves are written before their directory, so a directory and its children are physically close; one seek per node, 512-byte reads. bOt1 adds a per-directory name index (binary search) and an implicit interval tree for backup-first paging. |
+| Out-of-core build | `tree.js -i/-a` streams one archive listing, loads only the directories on the current path, writes a new file bottom-up; memory is bounded by the current directory. |
+
+Known costs of bOt that motivate the comparison:
+
+- Every added **or removed** archive rewrites the complete file (`.new` + rename).
+  At 1.5 GB per tree, a daily backup with daily pruning writes ≥ 3 GB per day.
+- Archive numbers are positional; removing an archive renumbers every node.
+- History arrays store one varint **per archive in which an entry exists**, so the
+  file grows with `files × archives` even for files that never change.
+- Readers share one file cursor (`withTree` serializes all requests per tree).
+
+The question to answer: **can SQLite meet the three requirements at least as well,
+while making append/prune proportional to the changes instead of the tree size?**
+The answer is decided only by measurements (§11), first on mock data (§6–8), then
+on the real backup set (§9).
+
+## 2. What is being compared
+
+| Id | Format | Notes |
+| --- | --- | --- |
+| `bot` | bOt1 written by the current `tree.js` (`-i`, and `-m` where memory allows) | Baseline. bOt0 is not measured; it is only readable legacy. |
+| `sq1` | SQLite, normalized schema (§4.3 V1) | Flexible queries, more indexes. |
+| `sq2` | SQLite, clustered/packed schema (§4.3 V2) | Closest to bOt's locality: one B-tree row per entry, history packed in a BLOB. |
+| `sq2d` | `sq2` built from **change lists** (borg diff) instead of full listings | Tests the O(changes) ingest path (§4.5). |
+| `sq2f` | optional: `sq2` + per-version metadata | Only if historical sizes/mtimes are wanted (§14). Enables re-merging split versions. |
+
+All SQLite variants store **the same information as bOt** unless marked otherwise,
+so that sizes are comparable and the outputs can be checked for equality.
+
+Expected trade-off (hypothesis to be confirmed, not a result):
+
+- bOt costs ≈ `files × (name + metadata + archives-present)` bytes; at 100 archives
+  the history array dominates for static files.
+- SQLite costs ≈ `entries × (row + index overhead)` + `changes × small`; a file that
+  never changes needs one presence run regardless of the number of archives.
+- Break-even is therefore expected somewhere around a few dozen archives; below it
+  bOt is smaller, above it SQLite may be smaller. B-tree page fill (≈ 70–90 %) and
+  the lack of compression in SQLite work against it.
+
+## 3. Parity contract
+
+To run both formats in parallel and to validate correctness, the SQLite reader must
+produce **the same API responses** as the bOt reader:
+
+| Endpoint (server) | bOt function | Contract |
+| --- | --- | --- |
+| `GET /api/archives/:backup` | `entry.archives` | Identical array (index 0 is `null`; names are the timestamp part). |
+| `GET /api/data/:backup/:path` (files first) | `browseFiles` | Identical JSON: node `{a,s,t,l,C,S,c}` and children with `a` arrays using **positional** archive numbers, signs as described below. |
+| `GET /api/data/:backup/:path?archive=N&cursor=C` (backup first) | `browseArchive` | Same **set** of children with identical `{s,c,C,S}` after concatenating all pages; page order may differ (bOt orders by presence start, SQLite by name). The cursor becomes an opaque string (API change: accept a string, client already echoes `next`). |
+
+Semantics to reproduce exactly (read from the current code; the differential test
+in §4.8 is the authority):
+
+- **Sign of history entries (files/links):** the first archive in which a version
+  exists is negative, following archives with unchanged `(size, mtime, link)` are
+  positive. Reappearing after a gap with the *same* metadata is positive (no new
+  version). After removing an archive, the first remaining archive of a version
+  becomes negative (`remove_archive`).
+- **Directories:** a directory's array lists every archive in which it exists; in the
+  current code every element ends up **negative** (see §13).
+- **Latest metadata only:** `s`, `t`, `l` belong to the last added archive; if the
+  removed archive held the only remaining occurrence of the latest version, bOt
+  clears them (`tree.s = tree.t = tree.l = undefined`).
+- **`C`/`S` on directories:** maximum over time of "number of entries below" and
+  "sum of latest sizes below", computed over the union tree of all entries that are
+  still in the index. In `-i` mode the maximum is taken after every added archive,
+  in `-m` mode only once. Parity is defined against `-i` builds.
+- Removing an archive never re-merges versions that were split by it (bOt has no
+  per-version metadata). `sq1/sq2` keep this behaviour; only `sq2f` may merge.
+
+## 4. SQLite variant: design for parallel operation
+
+### 4.1 Principles
+
+- No change to bOt files, `tree.js` behaviour or production defaults.
+- One **reader interface** used by the server and the benchmark tools, implemented
+  by both formats; one **builder interface** fed by the same listing stream.
+- SQLite via the built-in `node:sqlite` (Node 24; SQLite 3.54 in the current
+  runtime). No native add-on.
+- Everything new lives in `index/` (TypeScript) and `bench/` (tools); `tree.js` gets
+  at most an input-adapter change (§4.4).
+
+### 4.2 Interfaces
+
+```ts
+// index/types.ts
+export interface ListingEntry { type: 'd' | '-' | 'l' | string; path: string; size?: number; mtime?: number; link?: string; }
+export interface ArchiveRef   { name: string; started?: number; }             // name = timestamp part, as today
+
+export interface IndexBuilder {
+    addArchive (archive: ArchiveRef, entries: AsyncIterable<ListingEntry>): Promise<BuildStats>;
+    addArchiveFromChanges? (archive: ArchiveRef, changes: AsyncIterable<ChangeEntry>): Promise<BuildStats>;
+    removeArchive (name: string): Promise<BuildStats>;
+    close (): Promise<void>;
+}
+export interface IndexReader {
+    readonly format: 'bot' | 'sqlite';
+    archives (): (string | null)[];
+    filesFirst (path: string): Promise<PublicNode | null>;                    // = browseFiles today
+    snapshotPage (path: string, archive: number, cursor: string | null, limit: number): Promise<ArchivePage | null>;
+    history? (path: string): Promise<PublicNode | null>;                     // single entry, for select-sim
+    close (): Promise<void>;
+}
+```
+
+`index/bot-reader.ts` wraps the existing `DBuffer` + `archive-browse.ts` code without
+behaviour change. `index/sqlite-reader.ts` and `index/sqlite-builder.ts` are new.
+
+### 4.3 Schemas
+
+Common settings, all to be measured where marked:
+
+```sql
+PRAGMA page_size = 8192;          -- measured: 4096 / 8192 / 16384 / 65536
+PRAGMA journal_mode = WAL;        -- bulk build mode: OFF (measured separately)
+PRAGMA synchronous = NORMAL;
+PRAGMA cache_size = -262144;      -- 256 MiB; measured: 64 MiB / 256 MiB / 2 GiB
+PRAGMA temp_store = FILE;         -- keep RAM bounded during builds
+
+CREATE TABLE meta    (key TEXT PRIMARY KEY, value TEXT) WITHOUT ROWID;     -- format version, repository identity
+CREATE TABLE archive (ordinal INTEGER PRIMARY KEY,                         -- stable, never reused
+                      name TEXT NOT NULL UNIQUE, started INTEGER, live INTEGER NOT NULL DEFAULT 1);
+```
+
+Archive ordinals are **stable**. Removing an archive sets `live = 0`; the reader maps
+live ordinals to the positional numbers the API uses. Nothing is renumbered.
+
+**V1 — normalized**
+
+```sql
+CREATE TABLE entry (id INTEGER PRIMARY KEY, parent INTEGER NOT NULL, name TEXT NOT NULL,
+                    kind INTEGER NOT NULL,                 -- 0 file, 1 dir, 2 link, 3 other
+                    size INTEGER, mtime INTEGER, link TEXT,-- latest metadata, as bOt
+                    agg_count INTEGER, agg_size INTEGER,   -- C / S for directories
+                    UNIQUE (parent, name));
+CREATE TABLE presence (entry INTEGER NOT NULL, first INTEGER NOT NULL, last INTEGER,  -- ordinals; NULL = open
+                       PRIMARY KEY (entry, first)) WITHOUT ROWID;
+CREATE TABLE version_start (entry INTEGER NOT NULL, ordinal INTEGER NOT NULL,         -- negative history entries
+                            PRIMARY KEY (entry, ordinal)) WITHOUT ROWID;
+CREATE INDEX version_start_by_ordinal ON version_start (ordinal, entry);              -- O(changes) removal
+```
+
+**V2 — clustered and packed**
+
+```sql
+CREATE TABLE node (parent INTEGER NOT NULL, name TEXT NOT NULL,
+                   dir_id INTEGER,                          -- only for directories
+                   kind INTEGER NOT NULL, size INTEGER, mtime INTEGER, link TEXT,
+                   agg_count INTEGER, agg_size INTEGER,
+                   hist BLOB NOT NULL,                      -- packed presence runs + version starts
+                   PRIMARY KEY (parent, name)) WITHOUT ROWID;
+CREATE TABLE dir (id INTEGER PRIMARY KEY, parent INTEGER NOT NULL, name TEXT NOT NULL);  -- upward walks
+CREATE TABLE changed (ordinal INTEGER NOT NULL, parent INTEGER NOT NULL,                  -- dirs with changes per archive
+                      PRIMARY KEY (ordinal, parent)) WITHOUT ROWID;
+```
+
+- Children of a directory are one contiguous key range → one range scan per
+  listing, comparable to bOt's locality.
+- `hist` encoding: `uvarint runCount, (uvarint startDelta, uvarint length | open)*,
+  uvarint startCount, (uvarint delta)*`. A never-changed file costs ≈ 3 bytes.
+- Removal uses `changed` to visit only directories that had changes at the removed
+  archive (plus the archive table update).
+- Optional V2n: replace `name` by a name-dictionary id if names dominate the size
+  (decided from `dbstat`/`page_count` data of the first full run).
+
+### 4.4 Input adapters
+
+Both builders consume the same normalized `ListingEntry` stream from:
+
+1. `borg list --json-lines --format …` (as `tree.js` does today);
+2. listing files `NAME.json`, `NAME.json.gz`, `NAME.json.zst` (zstd through
+   `node:zlib`); `.bz2` stays supported but is too slow for benchmarks;
+3. the mock generator (§6) through a pipe or a temporary file.
+
+`tree.js` needs one small, behaviour-neutral change for the benchmark: accept `.gz`
+and `.zst` listing files in `read_tree` in addition to `.json`/`.bz2`.
+
+### 4.5 Ingest algorithms (SQLite)
+
+All work for one archive is **one transaction**. Readers keep working during ingest
+(WAL). A crash rolls back to the previous archive; no `.new` file, no rename, no
+file watcher.
+
+**Full listing (`sq1`, `sq2`)** — out-of-core like `tree.js -i`:
+
+1. Allocate ordinal `o`. Walk the listing in Borg's order (directory, then its
+   children, depth first). Keep a stack of `(dir id, seen-children set)` for the
+   current path only; memory is bounded by the current directory, as in bOt.
+2. For each entry: look up `(parent, name)`.
+   - New → insert with presence `[o, open)`, version start `o`, latest metadata;
+     add `+1` / `+size` to the pending aggregate deltas of all ancestors.
+   - Existing, open presence run, same metadata → nothing to write.
+   - Existing, closed presence → open a new run at `o` (same metadata: no version start).
+   - Metadata changed → version start `o`, update latest metadata, size delta to ancestors.
+3. When leaving a directory: close the open runs of children that were not seen in
+   this archive (`last = previous live ordinal`); a vanished directory closes its
+   whole subtree (cost proportional to the deleted subtree, as in bOt).
+4. Apply aggregated ancestor deltas once per directory; `agg_* = max(agg_*, current)`.
+
+Write volume is proportional to the **changes**, read volume to the listing size.
+
+**Change list (`sq2d`)**: same updates, but driven by a list of added, removed and
+modified paths with their new metadata. In production this would come from
+`borg diff --json-lines PREV NEW` plus a filtered `borg list` for the changed paths
+(Borg does not report the new size/mtime in every diff record; the exact record
+format of the installed Borg version is captured in phase V0). The mock generator
+emits the change list directly (§6.6). bOt cannot use this path.
+
+**Removal**: mark the archive dead; for `sq1` visit `version_start_by_ordinal = o`,
+for `sq2` the directories in `changed WHERE ordinal = o`; drop presence runs/version
+starts that no longer contain a live archive; apply the bOt rules of §3 (latest
+metadata, sign moves to the next live archive). Expected cost: O(changes at `o`).
+
+### 4.6 Read queries
+
+- Path resolution: one `(parent, name)` lookup per path component (both schemas).
+- Files first: range scan of the directory's children; build `a` arrays from presence
+  runs, version starts and the live-archive list.
+- Backup first: keyset pagination `name > cursor ORDER BY name LIMIT 200`, filtered by
+  presence at the requested ordinal. Wide directories (≥ 100 000 children) where few
+  children exist in the requested archive are the known weak spot compared to the
+  bOt1 interval tree; measured explicitly (workflow W5). If it fails the criteria,
+  add a per-directory presence table only for directories above a size threshold.
+- `node:sqlite` is synchronous. In the server, ordinary listings run inline
+  (sub-millisecond to a few ms); anything that can exceed ~20 ms (wide directories,
+  exact sizes) runs in a worker thread. The benchmark measures both inline latency
+  and event-loop blocking.
+
+### 4.7 Server integration (opt-in, shadow mode)
+
+- `server.json` legacy trees: a `*-data-tree.sqlite` file is opened with the SQLite
+  reader; `*-data-tree.bin` keeps using bOt.
+- Managed destinations: new option `indexFormats: ["bot"]` (default) or
+  `["bot", "sqlite"]` (**shadow mode**). The backup's index stage first updates bOt
+  (authoritative, failure fails the run as today), then the SQLite index (failure is
+  logged and recorded, never fails the run). Duration, bytes written and file size
+  of both are stored in the run statistics, so the site collects comparison data
+  from every real backup without risk.
+- Admins can switch the serving reader per tree (`servedIndex: "bot" | "sqlite"`) and
+  request either explicitly for A/B checks (`?index=sqlite`, admin only).
+- Request timing per reader is logged for later comparison.
+
+### 4.8 Correctness checks
+
+- **Differential unit tests:** random small trees and random sequences of add/remove
+  operations (fuzzing with a fixed seed set) built by `tree.js -i` and by every SQLite
+  builder; all three endpoints of §3 must return identical results for every path and
+  archive. This is the authority for the parity rules.
+- **Existing fixtures:** run the current `test/archive-browse.test.js` scenarios
+  against both readers.
+- **Ground truth:** the mock generator knows every entry's true presence and versions
+  (§6.7); sampled paths are checked against it.
+- **Cross-format compare on big data:** `index compare` (§5) walks a sample of
+  directories and archives in both indexes and reports any difference.
+
+## 5. Unified index CLI
+
+One entry point drives both formats, so every benchmark step and every manual check
+uses the same commands. For `--format bot` the commands delegate to `tree.js` and the
+existing reader; output is JSON (one document per command) for scripting.
+
+```text
+node dist/index-cli.js <command> --format bot|sqlite [--schema v1|v2] --index FILE [options]
+
+  build     --listings DIR [--archives N] [--bulk]     build from listing files NAME.json[.gz|.zst] in name order
+  add       --listing FILE | --changes FILE            add one archive (name from file name)
+  add       --repo REPO --archive NAME                 add from borg list
+  remove    --archive NAME                             remove one archive
+  sync      --repo REPO --match REGEX                  like tree.js /REGEX: add missing, remove vanished archives
+  archives                                             list archives (positional number, name, ordinal)
+  ls        --path P [--archive N --cursor C --limit L]   files first, or one backup-first page
+  history   --path P                                   history (a array) and metadata of one entry
+  select    --paths-from FILE [--archive N]            available archives for a selection (UI semantics),
+                                                       estimated count/size, restore pattern list
+  stats                                                file size, page counts per table/index, archive count
+  compare   --other-format F --other-index FILE [--sample N --seed S]   parity check between two indexes
+  convert   --from-index BOT_FILE                      build an SQLite index from an existing bOt file (no Borg)
+```
+
+`convert` matters for real data: the site's existing bOt file (upgraded to bOt1 with
+`tree.js -i`) can be converted without listing 80 archives again. It only carries
+bOt's information, which is exactly what `sq1`/`sq2` store.
+
+Every command prints `{ "ms": …, "cpuUserMs": …, "cpuSystemMs": …, "maxRssKiB": …,
+"readBytes": …, "writeBytes": … }` (from `process.resourceUsage()` and
+`/proc/self/io`) with `--metrics`, so the harness does not depend on parsing logs.
+
+## 6. Mock data suite (`bench/mockgen`)
+
+### 6.1 Purpose and principle
+
+The generator produces exactly what both builders consume — **Borg listings**
+(and change lists) for 4 spaces × 100 backups — without creating terabytes of files
+and without running Borg. Index cost does not depend on file *contents*, only on
+the listing, so this is sufficient for comparing index formats (the Borg side is
+identical for both formats and is measured once on real data, §9).
+
+### 6.2 Spaces
+
+| Space | Character | Total size | Files | Directories | Depth | Name lengths |
+| --- | --- | --- | --- | --- | --- | --- |
+| `S1 research` | few huge files (HDF5, images, raw data) | 10 TB | 100 000 | ≈ 2 000 | ≤ 6 | long, structured (dates, run ids), 20–120 B |
+| `S2 projects` | office, CAD, source trees | 6 TB | 5 000 000 | ≈ 300 000 | ≤ 15 | 4–80 B, mixed case |
+| `S3 home` | home directories, dotfiles, caches, dependency trees | 4 TB | 20 000 000 | ≈ 1 500 000 | ≤ 30 | 1–255 B, UTF-8 (umlauts, CJK), long tail to 255 B |
+| `S4 mail` | maildir-like, very wide directories (up to 200 000 entries) | 2 TB | 50 000 000 | ≈ 200 000 | ≤ 6 | 40–70 B maildir-style names |
+
+Sizes follow per-space log-normal distributions scaled so the totals match; mtimes of
+the initial state are spread over 10 years. Each space also contains: empty
+directories, symlinks (including targets of 1–4095 bytes), files with names at the
+255-byte limit, and paths up to 4 KB.
+
+### 6.3 Change model per backup
+
+For every backup `k = 2…100` and space, draw (log-uniform, seeded):
+
+- `changedFiles_k ∈ [100, 20 000]`
+- `changedBytes_k ∈ [100 MB, 10 GB]` — new sizes of the changed/added files are
+  scaled so their sum matches `changedBytes_k`.
+
+Operations within the change set (shares of `changedFiles_k`):
+
+| Operation | Share | Effect on the index |
+| --- | --- | --- |
+| modify (size and mtime) | 70 % | new version |
+| touch (mtime only) | 5 % | new version (metadata differs) |
+| add new file | 12 % | new entry |
+| delete file | 6 % | presence run closed |
+| re-create previously deleted file, same metadata | 1 % | presence gap, **no** new version |
+| re-create previously deleted file, new metadata | 1 % | presence gap + new version |
+| add / delete directory subtree (10–2 000 files) | 3 % | many entries at once |
+| rename/move a directory subtree (100–5 000 files) | 2 %, at most every ≈10th backup | delete + add of a whole subtree |
+
+### 6.4 Change-frequency classes
+
+Every file belongs to one class, assigned deterministically from its id. Class sizes
+are derived from the total change budget `B = Σ changedFiles_k` (≈ 375 000 events on
+average per space), not from the number of files, so the large spaces stay realistic
+(> 99 % of their files never change):
+
+| Class | Changes over 100 backups | Share of the budget | Example |
+| --- | --- | --- | --- |
+| never | 0 | — (all remaining files) | archives, old projects |
+| once | exactly 1, at a random backup | 40 % | finished documents |
+| few | 2–5 | 20 % | papers being revised |
+| often | each backup with probability 0.1–0.3 | 5 % | active project files |
+| always | every backup | 2 % (20–100 files) | logs, mailbox indexes, shell history |
+| adds/deletes/renames | — | remaining 33 % | see §6.3 |
+
+`changedFiles_k` is met by first taking all `always` files and the `often` draws,
+then scheduled `once`/`few` events (scheduled at start so every file changes exactly
+as often as its class says), then structural operations.
+
+### 6.5 Listing format and order
+
+- One JSON line per item, the fields `tree.js` reads plus `mode`:
+  `{"type":"-","mode":"-rw-r--r--","path":"home/u0042/…","size":12345,"isomtime":"2025-03-01T12:34:56.000000","linktarget":""}`.
+- Order like `borg create` traversal: a directory, then its contents depth first;
+  child order is a stable pseudo-random permutation per directory (scandir-like, not
+  sorted), unchanged between backups unless entries are added.
+- Archive names `S3-2026-01-01-030000` … daily at 03:00 UTC, so `tree.js` file-name
+  parsing works unchanged.
+- Approximate listing size per archive: S1 15 MB, S2 0.7 GB, S3 2.8 GB, S4 7 GB
+  (uncompressed). Listings are **never kept for all archives**: the harness generates
+  archive `k`, feeds every format, then deletes it.
+
+### 6.6 Change lists
+
+For `sq2d`, the generator writes the change list of archive `k` against `k-1`:
+`{"op":"add|modify|delete","path":…,"type":…,"size":…,"isomtime":…,"linktarget":…}`.
+Record layout is chosen to be trivially convertible from the real
+`borg diff --json-lines` + filtered `borg list` output captured in phase V0.
+
+### 6.7 Determinism, state, truth
+
+- Seeded PRNG per space (`--seed`); names derived from `(entry id, seed)` so they need
+  no storage.
+- State in typed arrays (parent dir, name seed, size, mtime, class, flags):
+  ≈ 25 bytes per file → S4 ≈ 1.3 GB RAM. Child lists as CSR arrays, rebuilt when
+  structure changes.
+- `--checkpoint DIR` writes the state after each archive (S4 ≈ 1.3 GB, two kept), so
+  a multi-day run can resume.
+- `--truth FILE` writes ground truth for a seeded sample of paths (≈ 10 000 per
+  space, biased towards deleted, re-created, often-changed and deep entries): every
+  archive in which the path exists and every version boundary.
+- `--scale F` multiplies files, directories, bytes and change counts (smoke tests:
+  `0.001`), `--archives N` limits the backup count.
+
+### 6.8 Generator commands
+
+```text
+node bench/mockgen.js --space S3 --archives 100 --seed 3 --out DIR [--changes] [--truth FILE] [--checkpoint DIR] [--scale F]
+     # long-running; writes DIR/S3-…json(.zst) one archive at a time and waits
+     # until the harness deletes it (or --keep N files exist) before writing the next
+node bench/mockgen.js --space S3 --describe          # prints the space parameters and class sizes
+```
+
+Generator throughput is measured on its own first (target ≥ 1.5 M lines/s, i.e.
+S4 ≤ 35 s per archive), so it never dominates the measured index steps; index
+steps always read from a finished temporary file, not from the generator pipe.
+
+### 6.9 Optional end-to-end check with real Borg (small)
+
+`--materialize DIR` writes the S2 profile at `--scale 0.001` (≈ 5 000 files, sizes
+capped at 4 KiB, mtimes set via `utimes`) and applies the change sets between
+`borg create` runs (20 archives). Indexes built from `borg list` and from the
+generator listing (with the same capped sizes) must be identical. This validates the
+Borg adapter without terabytes of data.
+
+## 7. Selection test tool (`bench/select-sim`)
+
+Simulates what a user does in the restore UI and records, **for every step**, the
+latency, the response size and the exact archives that are involved.
+
+### 7.1 Workflows
+
+| Id | Workflow | Steps |
+| --- | --- | --- |
+| W1 | Drill-down, files first | Root listing → choose a top-level directory (weighted by `C`) → descend 3–8 levels. At each level select the current directory as a whole and compute the archive options the UI would offer. |
+| W2 | Find a deleted file | Pick from the truth sample a file deleted ≥ 20 backups ago at depth ≥ 4; navigate the path from the root; select it; compute archives containing it. |
+| W3 | Mixed selection | At depth 3–6 select 1–3 subdirectories fully, 5–50 single files, then deselect one child inside a selected directory (partial selection); compute the archives in which **all** selected items exist, plus count/size estimate. |
+| W4 | Drill-down, backup first | Choose the latest, a middle and the oldest archive; descend 3–8 levels; load all pages for directories ≤ 5 000 children, otherwise the first 3 pages. |
+| W5 | Wide directory | The widest directories (S4: 100 000–200 000 entries): full files-first listing; backup-first paging through the whole directory at the latest and the oldest archive. |
+| W6 | Restore plan | For the final selections of W1–W3: build the pattern list exactly as `server.ts` does, check it against the truth; SQLite only, informative: exact count/size at the chosen archive. |
+
+Every workflow runs 200× per space with seeded random choices (W5: 20×).
+
+### 7.2 "Archives involved" at each step
+
+The tool contains a port of the UI logic in `public/listing.js`
+(`find_available_archives`, `merge_ar`, `arToSelect`) and records for each step:
+
+- the set of archives in which the current selection can be restored;
+- the grouped options as the archive `<select>` would show them (runs of unchanged
+  content merged);
+- the estimated restore count and size (`C+1`, `S`/`s` as the UI computes them).
+
+Results of `bot` and every SQLite variant must be identical (parity), and the
+presence sets must match the generator's truth.
+
+### 7.3 Commands and output
+
+```text
+node bench/select-sim.js --format bot|sqlite [--schema v2] --index FILE --truth FILE \
+     --workflow W1..W6|all --runs 200 --seed 1 [--cold] [--concurrency 1|4|16] [--http URL] --out results.jsonl
+```
+
+- In-process mode uses `IndexReader` directly (pure index cost).
+- `--http URL` drives a running server through the real API (Phase B, concurrency).
+- `--cold` drops the page cache before each workflow run
+  (`sync; echo 3 > /proc/sys/vm/drop_caches`, needs root; otherwise `vmtouch -e` on the
+  index file) and starts a fresh reader.
+- Output per step: workflow, run, step, path depth, children, response bytes,
+  latency, archive set, grouped options, estimates. `bench/report` aggregates
+  p50/p95/p99/max per workflow and step type.
+
+## 8. Benchmark procedure
+
+All steps are driven by `bench/run.js`, which runs every measured command as a
+separate process under `/usr/bin/time -v` (wall, user, system, max RSS, file system
+in/out) and additionally samples the work directory size every second to record the
+**peak disk usage** (bOt `.new` copies, SQLite WAL/temp files). Results go to
+`results/<run-id>/*.jsonl`; the report generator produces Markdown tables and CSV.
+
+Each step runs with formats in a fixed order and, for timing-critical steps, 3
+repetitions (median reported). Machine idle otherwise; page cache state recorded.
+
+| Stage | What | Measured |
+| --- | --- | --- |
+| 0 Calibration | Machine data (CPU, RAM, disk model, `fio` sequential/random read), generator throughput per space | — |
+| 1 Smoke | All spaces at `--scale 0.001`, 10 archives, all formats, `compare`, truth check | correctness only |
+| 2 Generation | Per space, archives 1…100 sequentially: generate listing `k` (+ change list) → `bot` add (`tree.js -c -i FILE +listing`) → `sq1` add → `sq2` add → `sq2d` add. Separately: one-shot builds (`tree.js -m`, `index build --bulk`) where memory allows | per archive: time, CPU, max RSS, bytes read/written, file size after the step, peak disk; growth curves over k |
+| 3 Fetching | At 100 archives: `select-sim` all workflows, warm and cold | latency p50/p95/p99/max per step type, bytes read, reader RSS, event-loop blocking |
+| 4 Appending | Archives 101–110 with daily pruning (retention 14 d / 8 w / 24 m applied to the daily series, so several old archives are removed per day): add and remove measured separately; W1/W4 loop running concurrently to measure query latency during writes | per add/remove: time, bytes written, peak disk; query latency during writes |
+| 5 Memory limits | Archive 111 add and W1/W4 under `systemd-run --scope -p MemoryMax=1G` and `2G` | success/failure, time, swap/page faults |
+| 6 Server concurrency | Real server per format, `select-sim --http` with 1, 4, 16 parallel clients (W1+W4 mix) | throughput, latency percentiles |
+| 7 Crash safety | `kill -9` of each builder at a random point during an add, then `compare` and a full W1 run | index still usable and equal to the state before the add |
+| 8 Optional | Stage 3 repeated with the index on an HDD (if the site stores indexes on HDD) | cold latency |
+
+Interpretation notes:
+
+- `bot` add time includes the full rewrite; the report shows the per-archive cost as
+  a function of tree size, which is the main hypothesis to test.
+- Listing parsing is common to all full-listing formats; the report also shows the
+  time of a "parse only" pass to separate parsing from index work.
+- `sq2d` shows what the change-list path could save; whether real Borg can deliver
+  change lists cheaply is decided in §9.
+
+## 9. Real-data validation
+
+After a positive mock result, on the site's largest backup set:
+
+1. **Capture once (phase V0):** for 3 consecutive archives, record wall time and output
+   size of `borg list --json-lines` and of `borg diff --json-lines` (Borg side cost);
+   keep the listings compressed (`.json.zst`) for repeatable runs; keep a sample of
+   the diff records to fix the change-list adapter format.
+2. **Rebuild both indices** from the same listings: `tree.js` (bOt1) and `index build`
+   (`sq2`, and `sq1` if still in the race). Additionally `index convert` from the
+   upgraded bOt1 file to check that conversion and direct build agree.
+3. **Compare:** `index compare` over all directories down to depth 4 and a random
+   sample below; must report no difference.
+4. **Use cases:** `select-sim` with paths sampled from the real index (no truth file;
+   parity only), warm and cold, plus the HTTP concurrency stage.
+5. **Shadow mode** (§4.7) on the managed destination for 2–4 weeks: every real backup
+   updates both indexes and records their costs in the run statistics.
+
+## 10. Machine requirements and run time
+
+Real backup data is **not** needed for stages 1–8: the generator replaces the
+archives, so the multi-terabyte spaces exist only as listings. Disk space is needed
+for indexes, the current listing, checkpoints and the `.new` copy of bOt.
+
+| Item | Estimate (largest space S4 / all spaces) |
+| --- | --- |
+| bOt file at 100 archives | ≈ 10 GB / ≈ 15 GB (≈ 200 B per file at 100 archives, extrapolated from 1.5 GB for 7 M files × 80 archives) |
+| bOt peak during add | 2 × file size |
+| SQLite files (sq1, sq2, sq2d) | to be measured; plan for ≈ 1–1.5 × bOt each |
+| Current listing | 7 GB uncompressed (S4) |
+| Generator checkpoints | 2 × 1.3 GB (S4) |
+| **Recommended free space** | **≥ 250 GB on SSD** (≥ 100 GB absolute minimum when running spaces one after another and deleting finished indexes) |
+| RAM | ≥ 16 GB, 32 GB recommended (generator 1.5 GB, builders bounded; `tree.js -m` for S3/S4 is expected to exceed any reasonable RAM and is skipped after a recorded failure) |
+| CPU | ≥ 4 cores (formats run one after another; spaces may run in parallel on separate disks) |
+| Root access | for dropping the page cache and cgroup memory limits |
+| Borg | only for §6.9 and §9 |
+
+Run time (rough, to be refined after stage 1): S4 add ≈ 5–15 min per archive and
+format at full size → stage 2 for S4 alone ≈ 1–2 days for all formats; all stages
+≈ 3–5 days of machine time. A **reduced profile** (S4 30 archives, S3 50, S1/S2 100)
+gives first answers in about one day; the harness supports `--archives` per space
+and resumes from checkpoints.
+
+## 11. Report and acceptance criteria
+
+The report (`results/<run-id>/report.md`) contains, per space and format:
+
+- generation: total time, CPU, max RSS, bytes written, final size, peak disk; per-archive
+  curves;
+- appending: add and remove at 100+ archives (median of 10), bytes written;
+- fetching: per workflow and step type p50/p95/p99 warm/cold, bytes read, reader RSS;
+- parity and truth results; crash-safety results; memory-limit results;
+- SQLite size breakdown per table/index.
+
+Proposed criteria (to be confirmed before the run, §14):
+
+| Criterion | Threshold for SQLite |
+| --- | --- |
+| Correctness | 100 % parity with bOt; 100 % agreement with truth presence sets |
+| Space at 100 archives | ≤ 1.25 × bOt1 for every space |
+| Append (add + prune of one day) | ≤ 50 % of bOt1 wall time and ≤ 25 % of bytes written |
+| Fetch, warm | p95 ≤ 1.5 × bOt1 and ≤ 100 ms per UI step |
+| Fetch, cold | p95 ≤ 2 × bOt1 and ≤ 1 s per UI step |
+| Wide directories (W5) | ≤ 2 × bOt1 per page |
+| Memory | add and queries succeed under `MemoryMax=2G` for S4 |
+| Crash safety | index usable and unchanged after `kill -9` during add |
+
+Decision rule: adopt SQLite if correctness, memory and crash safety pass and at
+least two of space/append/fetch are better than bOt with none outside its threshold.
+Otherwise keep bOt and consider the cheaper bOt improvements listed in §13.
+
+## 12. Work breakdown
+
+All work on branch `feature/sqlite_index_test` (code under `index/` and `bench/`), no
+change to production defaults.
+
+| Phase | Content | Rough effort |
+| --- | --- | --- |
+| V0 | Capture real `borg diff`/`borg list` samples and timings; agree on criteria (§14) | 0.5 d |
+| V1 | `IndexReader`/`IndexBuilder` interfaces, bOt adapter, CLI skeleton, `.gz/.zst` listing input in `tree.js` | 1 d |
+| V2 | SQLite builders (V1, V2 schema, full listing, change list, removal), reader, differential fuzz tests against bOt | 4–5 d |
+| V3 | Mock generator with classes, operations, truth, checkpoints, `--scale`; smoke profile in CI | 3 d |
+| V4 | `select-sim` with UI-logic port, HTTP mode; `bench/run` harness and report generator | 3 d |
+| V5 | Server integration: reader switch, shadow mode, metrics | 1–2 d |
+| V6 | Full mock run on the big machine (not in CI), report | machine time 3–5 d |
+| V7 | Real-data validation (§9) | 1 d + shadow period |
+
+## 13. Observations about bOt made while planning
+
+These affect the parity definitions; none is changed by this plan.
+
+- Directory history arrays: `add_tree` pushes `-archive` for every archive in which a
+  directory exists, and `consolidate_dirs` lets negative entries win, so directory
+  arrays appear to never contain positive entries. The UI therefore shows every
+  archive as its own group for directories. To be confirmed by the differential test.
+- `C`/`S` depend on the build mode (`-i` takes the maximum after each archive, `-m`
+  only once at the end).
+- Symlink targets longer than ≈ 450 bytes do not fit the 512-byte read window
+  (`read_tree`/`read_snapshot` throw "string not completely in cache").
+- `read_archives` requires the whole archive table in the 1 MiB buffer, limiting a
+  tree to ≈ 3 900 archives.
+- Possible bOt improvements if SQLite is rejected: run-length encode history arrays
+  (O(versions) instead of O(archives)), and append-only writing of changed subtrees
+  with periodic compaction instead of a full rewrite per archive.
+
+## 14. Open questions
+
+1. Where do the indexes live at the site (SSD or HDD)? Decides whether stage 8 runs.
+2. Are historical sizes/mtimes per version wanted in the UI? If yes, `sq2f` is
+   measured too (extra space, enables re-merging split versions).
+3. Are the thresholds in §11 acceptable, especially the 1.25 × space limit?
+4. Which machine runs stage 6–8, and can it run as root (page cache, cgroups)?
+5. Number of archives in production (≈ 80 today) and expected growth with pruning —
+   the break-even point between the formats depends on it.
