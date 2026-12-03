@@ -110,3 +110,32 @@ test ('automatic exclusions use literal Borg path prefixes while user patterns s
     assert.equal (patterns.includes ('/srv/repo[12]'), false);
     assert.ok (patterns.includes ('*.cache'));
 });
+
+test ('remembered password verifications end with a password change or a disabled account', async t => {
+    const argon2 = require ('argon2');
+    const { AccessControl } = require ('../dist/access-control');
+    const dir = await fs.mkdtemp (path.join (os.tmpdir (), 'borg-access-'));
+    t.after (() => fs.rm (dir, { recursive: true, force: true }));
+    const store = await ManagementStore.open (dir);
+    // A second administrator lets the test disable alice.
+    await store.update (draft => { draft.users.push ({ id: 'alice', enabled: true, admin: true, grants: [], passwordHash: '$argon2id$placeholder' },
+        { id: 'root', enabled: true, admin: true, grants: [], passwordHash: '$argon2id$placeholder' }); });
+    const setUser = async (fields) => store.update (draft => { Object.assign (draft.users[0], fields); });
+    await setUser ({ passwordHash: await argon2.hash ('first-password') });
+    const access = new AccessControl (store);
+    const attempt = async password => {
+        const req = { headers: { authorization: 'Basic ' + Buffer.from ('alice:' + password).toString ('base64') } };
+        let status = 200;
+        const res = { setHeader () {}, status (code) { status = code; return this; }, json () {} };
+        await access.authenticate (req, res, () => {});
+        return status;
+    };
+    assert.equal (await attempt ('first-password'), 200);
+    assert.equal (await attempt ('first-password'), 200);
+    assert.equal (await attempt ('wrong-password'), 401);
+    await setUser ({ passwordHash: await argon2.hash ('second-password') });
+    assert.equal (await attempt ('first-password'), 401);
+    assert.equal (await attempt ('second-password'), 200);
+    await setUser ({ enabled: false });
+    assert.equal (await attempt ('second-password'), 401);
+});

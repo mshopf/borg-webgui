@@ -9,6 +9,7 @@ import { promises as fs_p } from 'node:fs';
 import { promises as stream_p } from 'node:stream';
 import cp from 'node:child_process';
 import crypto from 'node:crypto';
+import os from 'node:os';
 import byline from 'byline';
 import DBuffer from './dbuffer';
 import { withTree, browseArchive, browseFiles } from './archive-browse';
@@ -39,7 +40,6 @@ const app      = express ();
 const trees = Object.create (null) as Record<string, TreeEntry>;
 const queue: (StatusEntry | RestoreJob)[] = [];
 const restoreContexts = new WeakMap<RestoreJob, { repository?: string; directory: string; args: string[]; env: NodeJS.ProcessEnv }> ();
-let queue_active = 0;
 
 let config = readConfig ();
 const store = await ManagementStore.open (configurationDirectory (), config);
@@ -70,54 +70,74 @@ function load_config () {
 }
 setup_watch_config ();
 
-let last_borg_log_position = 0, watching_borg_log = 1;
+// Legacy status lines from an external backup log. Reads only complete lines, follows
+// rotation/truncation by inode and size, and never re-reads a file that was renamed in place.
+let borgLogPosition = 0, borgLogInode: number | undefined;
+let borgLogReading = false, borgLogAgain = false;
 let watcher_borg_log: fs.FSWatcher | undefined;
-if (config.borg_backup_log) {
-    setup_read_borg_log ();
-    background (continue_read_borg_log ());
-}
+const BORG_LOG_TAIL = 1024 * 1024;
 function setup_read_borg_log () {
     watcher_borg_log?.close ();
+    watcher_borg_log = undefined;
     if (!config.borg_backup_log) return;
-    watcher_borg_log = fs.watch (config.borg_backup_log, { persistent: false }, (evt) => {
-        console.log ('borg_backup_log watch @'+evt);
-        // file renamed / overwritten, read from start, restart watcher
-        if (evt === 'rename') {
-            last_borg_log_position = 0;
-            setup_read_borg_log ();
-        }
-        // we can get multiple events for one change. due to promises these might run in "parallel"
-        if (++watching_borg_log === 1) {
-            background (continue_read_borg_log ());
-        }
-    });
-}
-async function continue_read_borg_log () {
-    console.log ('* continue_read_borg_log');
     try {
-        do {
-            if (!config.borg_backup_log) return;
-            const fh = await fs_p.open (config.borg_backup_log);
-            const rl = fh.readLines ({ start: last_borg_log_position });
-            last_borg_log_position = (await fh.stat()).size;
-            for await (const line of rl) {
-                const obj: StatusEntry = { handle: null, state: 'backup', archive: 'system', short: 'backup done', info: line, tschedule: null, texecute: null, tfinish: null };
-                if (line.match (/ERR/)) {
-                    obj.state = 'err';
-                    obj.short = 'backup error';
-                }
-                queue.push (obj);
-            }
-            rl.close ();
-            await fh.close ();
-        } while (--watching_borg_log > 0);
-    } catch {
-        setTimeout (() => { background (continue_read_borg_log ()); }, 5000);
+        watcher_borg_log = fs.watch (config.borg_backup_log, { persistent: false }, evt => {
+            // A replaced file needs a new watcher; the position is re-validated by inode on read.
+            if (evt === 'rename') setup_read_borg_log ();
+            schedule_read_borg_log ();
+        });
+    } catch (error) {
+        console.error ('Cannot watch ' + config.borg_backup_log + ': ' + String (error));
+        setTimeout (() => { setup_read_borg_log (); schedule_read_borg_log (); }, 5000).unref ();
     }
-    // This *might* grow to large for a short moment, but who cares...
-    if (queue.length > config.max_status_entries) {
-        queue.splice (0, queue.length-config.max_status_entries);
+}
+function schedule_read_borg_log () {
+    if (borgLogReading) { borgLogAgain = true; return; }
+    borgLogReading = true;
+    background ((async () => {
+        try {
+            do { borgLogAgain = false; await read_borg_log (); } while (borgLogAgain);
+        } catch {
+            setTimeout (schedule_read_borg_log, 5000).unref ();
+        } finally { borgLogReading = false; }
+    }) ());
+}
+async function read_borg_log () {
+    const filename = config.borg_backup_log;
+    if (!filename) return;
+    const fh = await fs_p.open (filename);
+    try {
+        const { ino, size } = await fh.stat ();
+        if (ino !== borgLogInode || size < borgLogPosition) { borgLogInode = ino; borgLogPosition = 0; }
+        // Only the newest status entries are kept; do not load years of history into memory.
+        if (size - borgLogPosition > BORG_LOG_TAIL) borgLogPosition = size - BORG_LOG_TAIL;
+        if (size <= borgLogPosition) return;
+        const buffer = Buffer.alloc (size - borgLogPosition);
+        const { bytesRead } = await fh.read (buffer, 0, buffer.length, borgLogPosition);
+        const end = buffer.lastIndexOf (0x0a, bytesRead - 1);
+        if (end < 0) return;
+        borgLogPosition += end + 1;
+        for (const line of buffer.toString ('utf8', 0, end).split ('\n')) {
+            if (line === '') continue;
+            const error = /ERR/.test (line);
+            queue.push ({ handle: null, state: error ? 'err' : 'backup', archive: 'system', short: error ? 'backup error' : 'backup done', info: line, tschedule: null, texecute: null, tfinish: null });
+        }
+    } finally { await fh.close (); }
+    trim_status ();
+}
+/** Drop the oldest finished entries; waiting and running restores are never removed. */
+function trim_status () {
+    let excess = queue.length - config.max_status_entries;
+    for (let index = 0; index < queue.length && excess > 0;) {
+        const item = queue[index];
+        if (item?.state === 'wait' || item?.state === 'run') { index++; continue; }
+        queue.splice (index, 1);
+        excess--;
     }
+}
+if (config.borg_backup_log) {
+    setup_read_borg_log ();
+    schedule_read_borg_log ();
 }
 
 
@@ -306,7 +326,7 @@ app.post<{ backup: string }, unknown, unknown> ('/api/restore/:backup', function
 
     for (const e of entry.archives) {
         if (e === ar) {
-            const handle = queue_request ({ backup: req.params.backup, archive: ar, list, short: (list[0] ?? '').substring(0,20)+'...' }, entry);
+            const handle = queue_request ({ backup: req.params.backup, archive: ar, list, user: access.principal (req).id, short: (list[0] ?? '').substring(0,20)+'...' }, entry);
             return res .json (handle);
         }
     }
@@ -323,53 +343,59 @@ function queue_request (input: RestoreInput, entry: TreeEntry): string {
     restoreContexts.set (obj, { repository: repository ? normalizeRepository (repository) : undefined,
         directory: path.resolve (entry.restore), args: [...entry.borg_args ?? []], env: credentialEnvironment (credential) });
     queue.push (obj);
-    queue_active++;
-    if (queue_active === 1) background (run_queue ());
+    start_restore_worker ();
     return obj.handle;
 }
 
-async function run_queue () {
-    while (queue_active > 0) {
-        for (const q of queue) {
-            if (q.state === 'wait' && 'backup' in q) {
-                console.log ('Starting restore process '+q.handle);
-                q.state  = 'run';
-                q.info     = 'running';
-                q.texecute = Date.now();
+function next_restore (): RestoreJob | undefined {
+    return queue.find ((item): item is RestoreJob => 'backup' in item && item.state === 'wait');
+}
+let restoreWorker: Promise<void> | undefined;
+function start_restore_worker () {
+    if (restoreWorker) return;
+    restoreWorker = (async () => {
+        // Look for the next waiting job each time: the status list may change while Borg runs.
+        for (let q = next_restore (); q; q = next_restore ()) {
+            console.log ('Starting restore process '+q.handle);
+            q.state  = 'run';
+            q.info     = 'running';
+            q.texecute = Date.now();
 
-                const result = await execute_borg_extract (q).catch ((error: unknown) => ({ error: String (error), lines: 0 }));
-                restoreContexts.delete (q);
+            const result = await execute_borg_extract (q).catch ((error: unknown) => ({ error: String (error), lines: 0, target: undefined }));
+            restoreContexts.delete (q);
 
-                if (result.error !== undefined) {
-                    q.state = 'err';
-                    q.info  = 'error '+result.error;
-                } else {
-                    q.state = 'done';
-                    q.info  = 'finished restoring '+result.lines+' entries';
-                }
-                q.tfinish  = Date.now();
-                queue_active--;
-                console.log ('Finished restore process '+q.handle+' - '+JSON.stringify (result));
+            if (result.error !== undefined) {
+                q.state = 'err';
+                q.info  = 'error '+result.error;
+            } else {
+                q.state = 'done';
+                q.info  = 'finished restoring '+result.lines+' entries into '+result.target;
             }
+            q.tfinish  = Date.now();
+            console.log ('Finished restore process '+q.handle+' - '+JSON.stringify (result));
         }
-    }
-    if (queue.length > config.max_status_entries) {
-        queue.splice (0, queue.length-config.max_status_entries);
-    }
-    console.log ('Memory Usage: '+ process.memoryUsage().heapUsed/(1024*1024) + ' MB');
+    }) ().finally (() => {
+        restoreWorker = undefined;
+        trim_status ();
+        console.log ('Memory Usage: '+ process.memoryUsage().heapUsed/(1024*1024) + ' MB');
+        if (next_restore ()) start_restore_worker ();
+    });
+    background (restoreWorker);
 }
 
-async function execute_borg_extract (q: RestoreJob): Promise<{ error?: string; lines: number }> {
+async function execute_borg_extract (q: RestoreJob): Promise<{ error?: string; lines: number; target: string }> {
     await fs_p.mkdir ('log', { recursive: true });
-    const patternPath = '/tmp/borg-restore-' + q.handle + '.patterns';
-    const log = fs.createWriteStream ('log/'+q.handle+'.log', { flags: 'w', mode: 0o644 });
+    // Restore selections can be sensitive: keep the pattern file in a private directory.
+    const workDirectory = await fs_p.mkdtemp (path.join (os.tmpdir (), 'borg-restore-'));
+    const patternPath = path.join (workDirectory, 'borg-restore-' + q.handle + '.patterns');
+    const log = fs.createWriteStream ('log/'+q.handle+'.log', { flags: 'w', mode: 0o600 });
     // use absolute path for patterns, as borg runs in a directory somewhere else
     const logFinished = stream_p.finished (log);
     // Observe write errors immediately, including before Borg's pipelines exist.
     void logFinished.catch (() => {});
     let pat: fs_p.FileHandle | undefined;
     try {
-        pat = await fs_p.open (patternPath, 'w', 0o644);
+        pat = await fs_p.open (patternPath, 'wx', 0o600);
         // Make log data human readable
         const qlog = { ... q, texecute: new Date (q.texecute ?? Date.now ()) .toLocaleString(), tschedule: new Date (q.tschedule) .toLocaleString() };
         log.write (JSON.stringify (qlog, null, 4));
@@ -407,7 +433,8 @@ async function execute_borg_extract (q: RestoreJob): Promise<{ error?: string; l
 
         const context = restoreContexts.get (q);
         if (!context) throw Error ('Restore context is missing');
-        const cwd = context.directory + '/' + q.archive;
+        // Every request gets its own folder, so concurrent restores of one backup never mix.
+        const cwd = path.join (context.directory, q.archive, q.user + '-' + q.handle);
         log.write (`\n***********\n\nrestore path: ${cwd}\n`);
         await fs_p.mkdir (cwd, { recursive: true });
 
@@ -415,7 +442,7 @@ async function execute_borg_extract (q: RestoreJob): Promise<{ error?: string; l
         if (!repo) throw Error ('No Borg repository configured');
         const args = [ 'extract', '--list', '--lock-wait', '60',
                        ... context.args,
-                       '--patterns-from', '/tmp/borg-restore-'+q.handle+'.patterns',
+                       '--patterns-from', patternPath,
                         repo+'::'+q.backup+'-'+q.archive];
         log.write ('borg '+args.join(' ')+'\n');
         log.write ('\n***********\n\n');
@@ -447,16 +474,16 @@ async function execute_borg_extract (q: RestoreJob): Promise<{ error?: string; l
         log.write ('\n\n***********\n');
         log.write (`Exit code ${code}, signal ${signal}, lines ${lines}\n`);
         if (code !== 0 || signal != null) {
-            return { error: `Exit code ${code}, signal ${signal}`, lines };
+            return { error: `Exit code ${code}, signal ${signal}`, lines, target: cwd };
         }
-        return { lines };
+        return { lines, target: cwd };
     } finally {
         await pat?.close ();
         log.end ();
         try { await logFinished; }
         finally {
             log.destroy ();
-            await fs_p.rm (patternPath, { force: true });
+            await fs_p.rm (workDirectory, { recursive: true, force: true });
         }
     }
 }

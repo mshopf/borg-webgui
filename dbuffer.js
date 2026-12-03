@@ -261,7 +261,9 @@ class DBuffer {
         const intervals = [];
         const names = [];
         // .s .t.length .l.length .a.length .c.length/null + a*svs + .t + .t
-        await this.check_flush ((7 + tree.a.length) * DBuffer.VS_LENGTH_MAX + 2 * DBuffer.PATH_LENGTH_MAX);
+        // Reserve the real link length: Buffer.write() silently truncates at the buffer end.
+        await this.check_flush ((7 + tree.a.length) * DBuffer.VS_LENGTH_MAX + 2 * DBuffer.PATH_LENGTH_MAX +
+                                (tree.l == null ? 0 : Buffer.byteLength (tree.l)));
         this.write_uvs    (tree.s);
         this.write_uvs    (tree.t);
         this.write_string (tree.l);
@@ -397,6 +399,19 @@ class DBuffer {
         this.cache_buf_pos_read += bytes;
     }
 
+    // read string after making sure all of it is cached; strings may exceed the
+    // default read window (symlink targets can be up to PATH_MAX = 4096 bytes)
+    async read_string_avail () {
+        await this.check_avail (DBuffer.VS_LENGTH_MAX);
+        const start = this.cache_buf_pos_read;
+        const len = this.read_uvs ();
+        if (len == null) {
+            return len;
+        }
+        this.cache_buf_pos_read = start;
+        await this.check_avail (DBuffer.VS_LENGTH_MAX + len);
+        return this.read_string ();
+    }
     // read string; only checks buf availability of chars
     read_string () {
         const len = this.read_uvs ();
@@ -493,7 +508,7 @@ class DBuffer {
         await this.check_avail (3 * DBuffer.VS_LENGTH_MAX + DBuffer.FILE_LENGTH_MAX);
         t.s = this.read_uvs ();
         t.t = this.read_uvs ();
-        t.l = this.read_string ();
+        t.l = await this.read_string_avail ();
         return t;
     }
 
@@ -562,7 +577,7 @@ class DBuffer {
         var t = { a: [], o: offset };
         t.s = this.read_uvs();
         t.t = this.read_uvs();
-        t.l = this.read_string();
+        t.l = await this.read_string_avail();
         var len = this.read_uvs();
         await this.check_avail ((len+1) * DBuffer.VS_LENGTH_MAX);
         for (var i = 0; i < len; i++) {

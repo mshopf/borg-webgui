@@ -10,10 +10,11 @@ const argon2 = require ('argon2');
 test ('authenticated API serves snapshots, union trees and rejects invalid queries', { timeout: 30000 }, async t => {
     const dir = await fs.mkdtemp (path.join (os.tmpdir (), 'borg-server-'));
     t.after (() => fs.rm (dir, { recursive: true, force: true }));
-    const config = { httpPort: 0, borg_repo: '/test/repository', data: [{ file: 'api-data-tree.bin', restore: 'restore', enable: true }],
+    const config = { httpPort: 0, borg_repo: '/test/repository', borg_backup_log: 'borg.log', data: [{ file: 'api-data-tree.bin', restore: 'restore', enable: true }],
         auth: { test: { pwd: await argon2.hash ('password') } }, max_cache_entries: 10, max_status_entries: 10 };
     const configSource = '({...' + JSON.stringify (config) + ', hook_poststartup(app, server) { console.log("TEST_PORT=" + server.address().port); }})';
     await fs.writeFile (path.join (dir, 'config.js'), configSource);
+    await fs.writeFile (path.join (dir, 'borg.log'), 'legacy start\n');
     const filename = '2024-01-01-120000.json';
     await fs.writeFile (path.join (dir, filename), JSON.stringify ({ type: '-', path: 'dir/file', size: 5, isomtime: '2024-01-01T12:00:00' }));
     const build = spawnSync (process.execPath, [path.resolve (__dirname, '../tree.js'), '-c', '-m', 'api-data-tree.bin', '+' + filename], { cwd: dir, encoding: 'utf8' });
@@ -25,7 +26,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 const args = process.argv.slice(2);
 const pattern = args[args.indexOf('--patterns-from') + 1];
-fs.writeFileSync(path.basename(pattern) + '.json', JSON.stringify({args, patterns: fs.readFileSync(pattern, 'utf8'), passphraseDigest: require('node:crypto').createHash('sha256').update(process.env.BORG_PASSPHRASE || '').digest('hex')}));
+fs.writeFileSync(path.basename(pattern) + '.json', JSON.stringify({args, patterns: fs.readFileSync(pattern, 'utf8'), patternMode: fs.statSync(pattern).mode & 0o777, patternDirMode: fs.statSync(path.dirname(pattern)).mode & 0o777, passphraseDigest: require('node:crypto').createHash('sha256').update(process.env.BORG_PASSPHRASE || '').digest('hex')}));
 process.stdout.write('restored entry\\n');
 process.stderr.write('diagnostic entry\\n');
 const marker = path.join(process.env.BORG_TEST_ROOT, 'fail-next');
@@ -97,15 +98,20 @@ if (fs.existsSync(hold)) {
     assert.equal (status.state.find (entry => entry.handle === failed).state, 'err');
     const done = status.state.find (entry => entry.handle === succeeded);
     assert.equal (done.state, 'done');
-    assert.equal (done.info, 'finished restoring 2 entries');
-    const restored = path.join (dir, 'restore/2024-01-01-120000');
+    // Each request restores into its own folder, named after the requesting account.
+    const restored = path.join (dir, 'restore/2024-01-01-120000/test-' + succeeded);
+    assert.equal (done.info, 'finished restoring 2 entries into ' + restored);
     const invocation = JSON.parse (await fs.readFile (path.join (restored, 'borg-restore-' + succeeded + '.patterns.json'), 'utf8'));
     assert.equal (invocation.args.at (-1), '/test/repository::api-2024-01-01-120000');
+    assert.equal (invocation.patternMode, 0o600);
+    assert.equal (invocation.patternDirMode, 0o700);
+    await assert.rejects (fs.access (invocation.args[invocation.args.indexOf ('--patterns-from') + 1]));
     assert.ok (invocation.patterns.includes ('+pp:dir/\n'));
     assert.ok (invocation.patterns.endsWith ('!*\n'));
     for (const handle of [failed, succeeded]) {
         await assert.rejects (fs.access ('/tmp/borg-restore-' + handle + '.patterns'));
         const log = await fs.readFile (path.join (dir, 'log', handle + '.log'), 'utf8');
+        assert.equal ((await fs.stat (path.join (dir, 'log', handle + '.log'))).mode & 0o777, 0o600);
         assert.ok (log.includes ('diagnostic entry'));
         assert.ok (log.includes ('lines 2'));
     }
@@ -175,6 +181,24 @@ if (fs.existsSync(hold)) {
     const queued = await (await fetch (url + '/api/restore/constructor', { method: 'POST', headers: { ...headers, 'Content-Type': 'application/json' }, body: JSON.stringify ({ archive: '2024-01-01-120000', list: ['dir/file'] }) })).json ();
     const queuedStatus = await (await fetch (url + '/api/status', { headers })).json ();
     assert.equal (queuedStatus.state.find (item => item.handle === queued).state, 'wait');
+    // Many legacy log lines while a restore waits must neither drop it nor stall the server.
+    const statusUntil = async predicate => {
+        for (let attempt = 0; attempt < 200; attempt++) {
+            const current = await (await fetch (url + '/api/status', { headers })).json ();
+            if (predicate (current.state)) return current.state;
+            await new Promise (resolve => { setTimeout (resolve, 25); });
+        }
+        throw Error ('Status condition not reached');
+    };
+    await fs.appendFile (path.join (dir, 'borg.log'), Array.from ({ length: 40 }, (_, index) => 'legacy line ' + index + '\n').join (''));
+    let legacyState = await statusUntil (state => state.some (item => item.info === 'legacy line 39'));
+    assert.equal (legacyState.find (item => item.handle === queued).state, 'wait');
+    assert.ok (legacyState.length <= 20 + 2);
+    // Rotation: the new file is read from its start, the old lines are not read again.
+    await fs.rename (path.join (dir, 'borg.log'), path.join (dir, 'borg.log.1'));
+    await fs.writeFile (path.join (dir, 'borg.log'), 'rotated line\n');
+    legacyState = await statusUntil (state => state.some (item => item.info === 'rotated line'));
+    assert.equal (legacyState.filter (item => item.info === 'legacy line 39').length, 1);
     snapshotConfig = await (await request ('/api/admin/configuration')).json ();
     assert.equal ((await adminWrite ('/credentials/snapshot', { revision: snapshotConfig.revision, credential: { id: 'snapshot', name: 'Snapshot', passphrase: 'snapshot-secret-B' } })).status, 200);
     snapshotConfig = await (await request ('/api/admin/configuration')).json ();
@@ -182,7 +206,7 @@ if (fs.existsSync(hold)) {
     await fs.rm (path.join (dir, 'hold-restores'));
     await waitForOutput ('Finished restore process ' + blocker);
     await waitForOutput ('Finished restore process ' + queued);
-    const queuedInvocation = JSON.parse (await fs.readFile (path.join (dir, 'snapshots-a/constructor/2024-01-01-120000/borg-restore-' + queued + '.patterns.json'), 'utf8'));
+    const queuedInvocation = JSON.parse (await fs.readFile (path.join (dir, 'snapshots-a/constructor/2024-01-01-120000/test-' + queued + '/borg-restore-' + queued + '.patterns.json'), 'utf8'));
     assert.equal (queuedInvocation.args.at (-1), path.join (dir, 'repo-a') + '::constructor-2024-01-01-120000');
     assert.equal (queuedInvocation.passphraseDigest, require ('node:crypto').createHash ('sha256').update ('snapshot-secret-A').digest ('hex'));
     const queuedLog = await fs.readFile (path.join (dir, 'log/' + queued + '.log'), 'utf8');

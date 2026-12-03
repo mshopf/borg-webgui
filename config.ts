@@ -83,9 +83,13 @@ export function readConfig (): Config {
     return parseConfig (readFileSync (filename, 'utf8'));
 }
 
-export async function initializeJsonSettings (directory: string): Promise<void> {
+/**
+ * Create server.json once. Returns the legacy configuration it was derived from, so the caller can
+ * import legacy users into management.json; password hashes and hooks are never copied into server.json.
+ */
+export async function initializeJsonSettings (directory: string): Promise<Config | undefined> {
     const filename = path.join (directory, 'server.json');
-    try { await fs.access (filename); return; }
+    try { await fs.access (filename); return undefined; }
     catch (error) {
         if (!(error instanceof Error) || !('code' in error) || error.code !== 'ENOENT') throw error;
     }
@@ -95,6 +99,14 @@ export async function initializeJsonSettings (directory: string): Promise<void> 
         if (!(error instanceof Error) || !('code' in error) || error.code !== 'ENOENT') throw error;
     }
     // A malformed, unreadable, or broken legacy deployment must never become defaults.
-    const config = legacyExists ? readConfig () : { httpPort: 8080, data: [], max_cache_entries: 5000, max_status_entries: 30 };
-    await fs.writeFile (filename, JSON.stringify (config, null, 2) + '\n', { flag: 'wx', mode: 0o600 });
+    const legacy = legacyExists ? readConfig () : undefined;
+    const settings = legacy ? serverSettings (legacy) : { httpPort: 8080, data: [], max_cache_entries: 5000, max_status_entries: 30 };
+    await fs.writeFile (filename, JSON.stringify (settings, null, 2) + '\n', { flag: 'wx', mode: 0o600 });
+    return legacy;
+}
+/** The JSON-serializable runtime settings; users live in management.json, hooks cannot be serialized. */
+function serverSettings (config: Config): Omit<Config, 'auth' | 'hook_preroutes' | 'hook_postroutes' | 'hook_poststartup'> {
+    const settings: Partial<Config> = { ...config };
+    delete settings.auth; delete settings.hook_preroutes; delete settings.hook_postroutes; delete settings.hook_poststartup;
+    return { ...settings, data: config.data, max_cache_entries: config.max_cache_entries, max_status_entries: config.max_status_entries, client_config: config.client_config };
 }

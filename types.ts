@@ -66,6 +66,8 @@ export interface RestoreInput {
     backup: string;
     archive: string;
     list: string[];
+    /** Requesting account; part of the per-request restore folder name. */
+    user: string;
     short: string;
 }
 export interface RestoreJob extends StatusEntry, RestoreInput {

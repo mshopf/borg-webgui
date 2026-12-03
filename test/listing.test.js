@@ -58,3 +58,39 @@ test ('backup-first selection, paging, lazy directories, special names and resto
     assert.equal (doc.querySelector ('#archive-picker').hidden, true);
     assert.ok (doc.querySelector ('.entry span').textContent.length > 0);
 });
+
+test ('files-first restore needs a deliberate backup choice and reports refused requests', async t => {
+    const dom = new JSDOM (html, { url: 'http://localhost/listing.html?backup=test', runScripts: 'outside-only' });
+    t.after (() => dom.window.close ());
+    const { window } = dom;
+    const requests = [];
+    let navigatedBack = false;
+    window.confirm = () => true;
+    window.history.back = () => { navigatedBack = true; };
+    window.fetch = async (url, options) => {
+        requests.push ([url, options]);
+        if (url.startsWith ('/api/restore/')) return { ok: false, status: 403, json: async () => ({ error: 'Access denied' }) };
+        let data;
+        if (url === '/api/status') data = {};
+        else if (url.startsWith ('/api/archives/')) data = [null, '2024-01-01-120000', '2024-01-02-120000'];
+        else data = { c: { 'history': { a: [-1, 2], s: 3 } } };
+        return { ok: true, json: async () => data };
+    };
+    window.eval (script);
+    await settle ();
+    const doc = window.document;
+    doc.querySelector ('#root > ul > li:nth-child(1) > .entry').click ();
+    const select = doc.querySelector ('select[name=ar]');
+    assert.equal (select.value, '');
+    assert.equal (doc.querySelector ('#button').disabled, true);
+    // Keyboard selection only fires "change"; it must enable the button.
+    select.value = '1';
+    select.dispatchEvent (new window.Event ('change'));
+    assert.equal (doc.querySelector ('#button').disabled, false);
+    doc.querySelector ('#button').click ();
+    await settle ();
+    assert.ok (requests.some (([url]) => url.startsWith ('/api/restore/')));
+    assert.equal (navigatedBack, false);
+    assert.match (doc.querySelector ('#browse-error').textContent, /Restore not started: Access denied/);
+    assert.equal (doc.querySelector ('#button').disabled, false);
+});

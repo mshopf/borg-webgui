@@ -253,7 +253,8 @@ function arToSelect (array, name) {
         return '(none selected)';
     }
     var last = 0, count = 0, id = null, long = '';
-    var html = `<select name=${name}>`;
+    // The placeholder forces a deliberate choice and lets keyboard users pick the first backup too.
+    var html = `<select name=${name}><option value="" selected disabled>Choose backup</option>`;
 
     for (const a of [...array, 1e30]) {
         if (a == last+1) {
@@ -397,12 +398,12 @@ function toggle_entry (evt) {
         html_selectionstats.innerHTML = '';
     } else {
         html_selectionstats.innerHTML = 'Selected elements: '+sizesToDescr ({ C: selected_count, S: selected_size });
-        html_possibilities.querySelector ('select') .addEventListener ('click', toggle_select);
+        html_possibilities.querySelector ('select') .addEventListener ('change', toggle_select);
     }
 }
 
 function toggle_select () {
-    html_button.disabled = false;
+    html_button.disabled = this.value === '';
 }
 
 // return available archives for selected backup set, and count and size
@@ -477,9 +478,8 @@ function find_end_paths (t, p, list) {
 }
 
 async function initiate_restore () {
-    const ar = view === 'archive' ? html_archive.value : document.querySelector('select[name=ar]').value;
-    if (ar == null) {
-        console.log ('this should not happen');
+    const ar = view === 'archive' ? html_archive.value : document.querySelector('select[name=ar]')?.value;
+    if (ar == null || ar === '') {
         return;
     }
     const name = archives[Math.abs(ar)].name;
@@ -488,6 +488,7 @@ async function initiate_restore () {
         const list = [];
         find_end_paths (tree, '', list);
         const obj = { archive: name, list: list.sort() };
+        html_button.disabled = true;
         try {
             html_body.className = 'wait';
             const response = await fetch ('/api/restore/' + backupurl,
@@ -495,12 +496,16 @@ async function initiate_restore () {
                                               headers : { 'Content-Type': 'application/json', 'Accept': 'application/json' },
                                               body: JSON.stringify (obj)
                                           });
-            await response.json();
-            html_body.className = 'wait';
+            const result = await response.json ().catch (() => null);
+            if (!response.ok) {
+                throw Error (result?.error ?? (response.status === 403 ? 'You are not allowed to restore from this backup' :
+                    response.status === 404 ? 'This backup is no longer available; reload the page' : 'Restore request failed (' + response.status + ')'));
+            }
             history.back();
         } catch (e) {
-            confirm ('Error: ' + e.message);
+            html_error.textContent = 'Restore not started: ' + e.message;
             html_body.className = '';
+            html_button.disabled = false;
         }
     }
 }

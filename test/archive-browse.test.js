@@ -149,3 +149,23 @@ test ('bOt0 files remain readable and can be upgraded without Borg', async t => 
     assert.equal (upgraded.db.version, 1);
     assert.equal ((await browseArchive (upgraded, '', 1)).c.old.s, 7);
 });
+
+test ('symlink targets longer than the read window stay readable in both views', async t => {
+    const { dir, run } = await fixture (t);
+    const { browseFiles } = require ('../dist/archive-browse');
+    // Linux allows targets up to 4095 bytes; multi-byte characters make the byte length larger still.
+    const target = '/very/long/target/' + 'ü'.repeat (1500) + '/end';
+    const name = '2024-02-01-120000.json';
+    const entries = [{ type: 'd', path: 'links' }, { type: 'l', path: 'links/long', linktarget: target, size: 0, isomtime: '2024-02-01T12:00:00' }, file ('links/after')];
+    await fs.writeFile (path.join (dir, name), entries.map (e => JSON.stringify (e)).join ('\n'));
+    for (const mode of ['-m', '-i']) {
+        const filename = 'links' + mode + '-data-tree.bin';
+        run ('-c', mode, filename, '+' + name);
+        const entry = await open (t, path.join (dir, filename));
+        const files = await browseFiles ({ ...entry, cache: new Map () }, 'links', 10);
+        assert.equal (files.c.long.l, target);
+        assert.equal (files.c.after.s, 1);
+        const snapshot = await browseArchive (entry, 'links', 1);
+        assert.deepEqual (Object.keys (snapshot.c).sort (), ['after', 'long']);
+    }
+});

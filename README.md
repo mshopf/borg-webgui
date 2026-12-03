@@ -180,7 +180,7 @@ If too many entries are selected (e.g. all but one in a large directory), chance
 
 After selecting the wanted items, one should select the backup date that should be used for restoration and start the process. Back on the entry page the restoration process will show up in the event log.
 
-When the process is finished, the restored entries will show up within the configured restore path in a directory with the backup date and time as name. It is up to the administrator to [remove leftover restoration directories](#Cleanup-restore-directories).
+When the process is finished, the restored entries will show up within the configured restore path in `BACKUP-DATE-TIME/USER-REQUEST`, for example `2024-05-02-031500/alice-3fa94c1e/`. Every restore request gets its own folder, so two restores from the same backup never overwrite each other. The entry in the event log shows the full path. It is up to the administrator to [remove leftover restoration directories](#Cleanup-restore-directories).
 
 
 # Bugs, Testing, Limitations, Contributions
