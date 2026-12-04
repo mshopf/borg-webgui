@@ -368,3 +368,43 @@ test ('backup console applies run, schedule and configuration events instead of 
     await settle ();
     assert.equal (loads (), before + 1);
 });
+
+test ('running backups show live progress; finished ones show their stages', async t => {
+    const { doc, config, events } = await page (t, 'backups');
+    config.backups.push (backupSchema.parse ({ id: 'local', name: 'Local disk', sourceId: 'files', sourceName: 'Files', mode: 'local', repository: '/repo', sources: ['/home'] }));
+    const live = { id: 'p-1', backupId: 'local', destinationName: 'Local disk', sourceName: 'Files', archive: 'local-2026-12-04-030000', action: 'backup', origin: 'scheduled',
+        state: 'running', message: 'Running: create archive', queuedAt: '2026-12-04T03:00:00Z', startedAt: '2026-12-04T03:00:00Z',
+        stages: [{ name: 'create', startedAt: '2026-12-04T03:00:00Z' }] };
+    config.runs.push (live);
+    doc.getElementById ('refresh').click (); await settle ();
+    [...doc.querySelectorAll ('[data-view]')].find (button => button.dataset.view === 'history').click (); await settle ();
+    [...doc.querySelectorAll ('#run-list button')].find (button => button.textContent === 'Watch').click (); await settle ();
+    const panel = doc.getElementById ('output-progress');
+    assert.equal (panel.hidden, true, 'no progress before Borg reports any');
+    const main = events.instances.find (source => source.url === '/api/events');
+    main.emit ('progress', { id: 'p-1', progress: { files: 1250, originalBytes: 3 * 1024 ** 3, compressedBytes: 1, deduplicatedBytes: 200 * 1024 ** 2, path: '/home/alice/thesis.tex', updatedAt: '2026-12-04T03:01:00Z', expectedFiles: 5000, percent: 25 } });
+    assert.equal (panel.hidden, false);
+    assert.equal (doc.getElementById ('progress-bar').value, 25);
+    assert.equal (doc.getElementById ('progress-numbers').textContent, '25% · 1,250 of ~5,000 files · 3 GiB read · 200 MiB new');
+    assert.equal (doc.getElementById ('progress-path').textContent, '/home/alice/thesis.tex');
+    // Without an estimate the bar is indeterminate.
+    main.emit ('progress', { id: 'p-1', progress: { files: 7, originalBytes: 0, compressedBytes: 0, deduplicatedBytes: 0, path: '/home', updatedAt: '2026-12-04T03:01:01Z' } });
+    assert.equal (doc.getElementById ('progress-bar').hasAttribute ('value'), false);
+    assert.equal (doc.getElementById ('progress-numbers').textContent, '7 files · 0 B read · 0 B new');
+    assert.equal (doc.getElementById ('output-stages').hidden, true);
+    main.emit ('job', { kind: 'backup', run: { ...live, state: 'warning', message: 'Backup operation finished', finishedAt: '2026-12-04T03:04:30Z',
+        stages: [{ name: 'create', startedAt: '2026-12-04T03:00:00Z', finishedAt: '2026-12-04T03:04:12Z', exitCode: 0 },
+            { name: 'prune', startedAt: '2026-12-04T03:04:12Z', finishedAt: '2026-12-04T03:04:15Z', exitCode: 1 },
+            { name: 'index', startedAt: '2026-12-04T03:04:15Z', finishedAt: '2026-12-04T03:04:27Z', exitCode: 0 }] } });
+    assert.equal (panel.hidden, true);
+    assert.equal (doc.getElementById ('output-stages').textContent, 'create 4m 12s · prune 3s (exit 1) · index 12s');
+});
+
+test ('the main page shows how far a running backup is', async t => {
+    const doc = await mainPage (t, { admin: false, backups: {}, scheduled: [], state: [], backupRuns: [
+        { id: 'a', backupId: 'web', destinationName: 'Local', state: 'running', message: 'Running: create archive', progress: { files: 120, percent: 42 } },
+        { id: 'b', backupId: 'mail', destinationName: 'Offsite', state: 'running', message: 'Running: create archive', progress: { files: 1234 } }] });
+    const runs = [...doc.querySelectorAll ('#backup-runs p')].map (row => row.textContent);
+    assert.match (runs.find (text => text.startsWith ('Local')), /Running: create archive — 42%/);
+    assert.match (runs.find (text => text.startsWith ('Offsite')), /Running: create archive — 1,234 files/);
+});

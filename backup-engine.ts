@@ -8,9 +8,10 @@ import { once } from 'node:events';
 import type { BackupDefinition, BackupCredential } from './management-schema';
 import { backupStatisticsSchema } from './state-store';
 import type { BackupStatistics } from './state-store';
-import type { BackupRun, ExecutionContext } from './backup-runtime';
+import type { BackupRun, ExecutionContext, StageName } from './backup-runtime';
 import { BackupLog, BORG_TERMINATION_GRACE_MS, OutputTail, command, credentialEnvironment, privateRunDirectory, shellQuote, sleep, terminate } from './backup-process';
 import { RepositoryLocks, describeHolders, externalLockHolder, isLockTimeout } from './repository-lock';
+import { BorgLogFormatter } from './borg-log';
 import type { LockMode } from './repository-lock';
 import { effectiveExclusions } from './exclusion-templates';
 import { treeFile, indexMatchesRepository, recordIndexRepository } from './backup-index';
@@ -23,7 +24,8 @@ const archiveSuffix = digit.repeat (4) + '-' + digit.repeat (2) + '-' + digit.re
 /** Seconds Borg itself waits for a lock held outside this server (our own jobs wait in RepositoryLocks). */
 export const DEFAULT_LOCK_WAIT_SECONDS = 600;
 export function createArguments (backup: BackupDefinition, archive: string, repository = backup.repository, repositories: readonly string[] = [], lockWait = DEFAULT_LOCK_WAIT_SECONDS): string[] {
-    return ['create', '--json', '--progress', '--show-rc', '--lock-wait', String (lockWait), '--compression', backup.compression,
+    // --log-json: stderr becomes JSON lines (progress, warnings, msgid of errors); --json: statistics on stdout.
+    return ['create', '--json', '--log-json', '--progress', '--show-rc', '--lock-wait', String (lockWait), '--compression', backup.compression,
         '--noatime', '--nobsdflags', '--numeric-ids', ...(backup.oneFileSystem ? ['--one-file-system'] : []),
         ...(backup.excludeCaches ? ['--exclude-caches'] : []),
         ...effectiveExclusions (backup, repositories).flatMap (pattern => ['--exclude', pattern]), '--', repository + '::' + archive, ...backup.sources];
@@ -34,10 +36,11 @@ export function pruneArguments (backup: BackupDefinition, lockWait = DEFAULT_LOC
         '--keep-monthly', String (backup.retention.monthly), '--keep-yearly', String (backup.retention.yearly), '--', backup.repository];
 }
 /** Each forwarded connection gets a constrained Borg server; the peer never gets shell access locally. */
-export async function serveRepository (socketPath: string, repository: string, output: Writable): Promise<{ close: () => Promise<void> }> {
+export async function serveRepository (socketPath: string, repository: string, output: Writable, onConnection: () => void = () => {}): Promise<{ close: () => Promise<void> }> {
     const children = new Set<ChildProcess> ();
     const sockets = new Set<net.Socket> ();
     const server = net.createServer (socket => {
+        onConnection ();
         sockets.add (socket); socket.once ('close', () => { sockets.delete (socket); });
         const child = spawn ('borg', ['serve', '--append-only', '--restrict-to-repository', repository], {
             stdio: ['pipe', 'pipe', 'pipe'], detached: process.platform !== 'win32', env: { ...process.env, SSH_ORIGINAL_COMMAND: '' }
@@ -129,20 +132,41 @@ export function createBackupExecutor (onIndexed: (backup: BackupDefinition) => P
         const log = new BackupLog (path.resolve ('log/backups', run.id + '.log'), credential?.passphrase);
         const env = credentialEnvironment (credential);
         const report = context.report ?? (() => {});
-        const stage = async (label: string, bin: string, args: string[], input?: string, onStdout?: (chunk: Buffer) => void, extraEnv?: NodeJS.ProcessEnv) => {
+        const mark = (name: StageName, exitCode?: number | null) => {
+            context.stage?.(exitCode === undefined ? { name, at: time (Date.now ()) } : { name, at: time (Date.now ()), finished: true, ...exitCode === null ? {} : { exitCode } });
+        };
+        interface StageOptions {
+            /** Recorded as a stage of the job; pull mode records its connect and create stages itself. */
+            name?: StageName;
+            input?: string;
+            onStdout?: (chunk: Buffer) => void;
+            extraEnv?: NodeJS.ProcessEnv;
+            /** Stderr is Borg's --log-json output: write it readably and report progress. */
+            borgLog?: boolean;
+        }
+        const stage = async (label: string, bin: string, args: string[], { name, input, onStdout, extraEnv, borgLog }: StageOptions = {}) => {
             signal.throwIfAborted ();
             log.write ('\n' + new Date ().toISOString () + ' ' + label + '\n');
             const stderr = new OutputTail ();
-            const code = await command (bin, args, log.stream, { env: { ...env, ...extraEnv }, signal, input, onStdout, onStderr: stderr.push, killGraceMs: BORG_TERMINATION_GRACE_MS });
+            const formatter = borgLog ? new BorgLogFormatter (text => { log.write (text); }, context.progress) : undefined;
+            if (name) mark (name);
+            let code: number | null = null;
+            try {
+                code = await command (bin, args, log.stream, { env: { ...env, ...extraEnv }, signal, input, onStdout, killGraceMs: BORG_TERMINATION_GRACE_MS,
+                    onStderr: chunk => { stderr.push (chunk); formatter?.push (chunk); }, pipeStderr: !formatter });
+            } finally {
+                formatter?.end ();
+                if (name) mark (name, code);
+            }
             log.write (label + ' exit code: ' + code + '\n');
-            return { code, output: stderr.text };
+            return { code, output: stderr.text, lockTimeout: formatter?.lockTimeout ?? false };
         };
         /**
          * Waits in this server's repository lock (reported to the UI as "waiting"), runs one stage, and
          * retries with a delay when Borg reports a lock held by another program. Scheduled runs stop
          * waiting when their next slot is due.
          */
-        const withRepository = async (mode: LockMode, what: string, attempt: () => Promise<{ code: number; output: string }>): Promise<number> => {
+        const withRepository = async (mode: LockMode, what: string, attempt: () => Promise<{ code: number; output: string; lockTimeout?: boolean }>): Promise<number> => {
             for (let retry = 0; ; retry++) {
                 const waitSignal = context.waitUntil === undefined ? signal : AbortSignal.any ([signal, AbortSignal.timeout (Math.max (0, context.waitUntil - Date.now ()))]);
                 let waited = false;
@@ -162,8 +186,8 @@ export function createBackupExecutor (onIndexed: (backup: BackupDefinition) => P
                     if (waited || retry > 0) report ({ state: 'running', message: 'Running: ' + what });
                     context.started?.();
                     const result = await attempt ();
-                    // Borg exits 2 on a lock timeout; tree.js reports its failed `borg list` with 1.
-                    if (result.code === 0 || !isLockTimeout (result.output)) return result.code;
+                    // Borg exits 2 on a lock timeout; tree.js reports its failed `borg list` with 1. Plain-text output needs the text match.
+                    if (result.code === 0 || !(result.lockTimeout || isLockTimeout (result.output))) return result.code;
                 } finally { release?.(); }
                 const delay = retryDelays[Math.min (retry, retryDelays.length - 1)] ?? 60000;
                 if (context.waitUntil !== undefined && Date.now () + delay > context.waitUntil) {
@@ -183,7 +207,7 @@ export function createBackupExecutor (onIndexed: (backup: BackupDefinition) => P
                 if (backup.repository.startsWith ('/')) await fs.mkdir (path.dirname (backup.repository), { recursive: true, mode: 0o700 });
                 // Encryption is always required for newly initialized repositories.
                 if (!credential?.passphrase) throw Error ('Set a repository passphrase before initialization');
-                return await withRepository ('exclusive', 'initialize repository', () => stage ('Initialize repository', 'borg', ['init', '--encryption', 'repokey-blake2', '--', backup.repository]));
+                return await withRepository ('exclusive', 'initialize repository', () => stage ('Initialize repository', 'borg', ['init', '--encryption', 'repokey-blake2', '--', backup.repository], { name: 'initialize' }));
             }
             const stdout: Buffer[] = [];
             let stdoutBytes = 0;
@@ -202,25 +226,38 @@ export function createBackupExecutor (onIndexed: (backup: BackupDefinition) => P
                         const socketPath = path.join (directory, 'repo.sock');
                         // AF_UNIX addresses have a small OS-specific size limit.
                         if (Buffer.byteLength (socketPath) > 100) throw Error ('Run directory path is too long for a Unix socket');
-                        const server = await serveRepository (socketPath, backup.repository, log.stream);
+                        // Connecting lasts until the remote Borg opens the forwarded repository socket.
+                        let connected = false;
+                        const server = await serveRepository (socketPath, backup.repository, log.stream, () => {
+                            if (connected) return;
+                            connected = true;
+                            mark ('connect', 0); mark ('create');
+                        });
+                        let code: number | null = null;
+                        mark ('connect');
                         try {
                             const invocation = pullInvocation (backup, credential, run, socketPath, lockWait);
-                            return await stage ('Remote Borg create', 'ssh', invocation.args, invocation.input, onStdout);
-                        } finally { await server.close (); }
+                            const result = await stage ('Remote Borg create', 'ssh', invocation.args, { input: invocation.input, onStdout, borgLog: true });
+                            code = result.code;
+                            return result;
+                        } finally {
+                            mark (connected ? 'create' : 'connect', code);
+                            await server.close ();
+                        }
                     } finally { await fs.rm (directory, { recursive: true, force: true }); }
                 });
             } else {
                 createCode = await withRepository ('exclusive', 'create archive', () => {
                     stdout.length = 0; stdoutBytes = 0;
-                    return stage ('Borg create', 'borg', createArguments (backup, run.archive, backup.repository, context.repositories ?? [], lockWait), undefined, onStdout);
+                    return stage ('Borg create', 'borg', createArguments (backup, run.archive, backup.repository, context.repositories ?? [], lockWait), { name: 'create', onStdout, borgLog: true });
                 });
             }
             if (createCode > 1) { log.write ('Create failed; skipping prune, compact, and indexing\n'); return createCode; }
             const statistics = completeStatistics (stdout);
             if (statistics) context.record?.(statistics);
             let result = createCode;
-            if (backup.retention.enabled) result = Math.max (result, await withRepository ('exclusive', 'prune', () => stage ('Borg prune', 'borg', pruneArguments (backup, lockWait))));
-            if (backup.compact && result < 2) result = Math.max (result, await withRepository ('exclusive', 'compact', () => stage ('Borg compact', 'borg', ['compact', '--lock-wait', String (lockWait), '--', backup.repository])));
+            if (backup.retention.enabled) result = Math.max (result, await withRepository ('exclusive', 'prune', () => stage ('Borg prune', 'borg', pruneArguments (backup, lockWait), { name: 'prune' })));
+            if (backup.compact && result < 2) result = Math.max (result, await withRepository ('exclusive', 'compact', () => stage ('Borg compact', 'borg', ['compact', '--lock-wait', String (lockWait), '--', backup.repository], { name: 'compact' })));
             if (backup.index) {
                 await fs.mkdir (path.dirname (treeFile (backup)), { recursive: true, mode: 0o700 });
                 const filter = backup.id.replace (/[.*+?^${}()|[\]\\]/g, '\\$&');
@@ -230,8 +267,8 @@ export function createBackupExecutor (onIndexed: (backup: BackupDefinition) => P
                 try {
                     // `borg list` only needs a shared lock: restores of this repository may run meanwhile.
                     const code = await withRepository ('shared', 'refresh restore index', () => stage ('Tree index', process.execPath,
-                        [path.resolve (__dirname, '../tree.js'), '-c', '-a', target, '/^' + filter + '-' + archiveSuffix + '$'], undefined, undefined,
-                        { BORG_WEBGUI_INDEX_REPO: backup.repository, BORG_WEBGUI_LOCK_WAIT: String (lockWait) }));
+                        [path.resolve (__dirname, '../tree.js'), '-c', '-a', target, '/^' + filter + '-' + archiveSuffix + '$'],
+                        { name: 'index', extraEnv: { BORG_WEBGUI_INDEX_REPO: backup.repository, BORG_WEBGUI_LOCK_WAIT: String (lockWait) } }));
                     result = Math.max (result, code);
                     if (code === 0) {
                         if (!reusable) await fs.rename (target, treeFile (backup));

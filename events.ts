@@ -1,18 +1,5 @@
-import type { Job } from './state-store';
+import type { BackupProgress, Job } from './state-store';
 import type { StatusEntry } from './types';
-
-/** Live state of a running `borg create`. */
-export interface BackupProgress {
-    files: number;
-    originalBytes: number;
-    compressedBytes: number;
-    deduplicatedBytes: number;
-    path: string;
-    updatedAt: string;
-    /** Files of the last successful backup of the same destination, and the share of them seen so far (at most 99). */
-    expectedFiles?: number;
-    percent?: number;
-}
 
 /** What changed; the event stream filters and shapes it per user, like the corresponding REST endpoint. */
 export type BusEvent =

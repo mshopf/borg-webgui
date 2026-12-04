@@ -20,6 +20,19 @@ export const backupStatisticsSchema = z.strictObject ({
     originalBytes: metric, compressedBytes: metric, deduplicatedBytes: metric, files: metric
 });
 export type BackupStatistics = z.infer<typeof backupStatisticsSchema>;
+const count = z.number ().int ().min (0);
+/** Live state of a running `borg create`. */
+export const backupProgressSchema = z.strictObject ({
+    files: count, originalBytes: count, compressedBytes: count, deduplicatedBytes: count, path: z.string (), updatedAt: z.string (),
+    /** Files of the last successful backup of the same destination, and the share of them seen so far (at most 99). */
+    expectedFiles: count.optional (), percent: z.number ().int ().min (0).max (99).optional ()
+});
+export type BackupProgress = z.infer<typeof backupProgressSchema>;
+/** A step of a backup run: connect (pull mode), create, prune, compact, index, or initialize. */
+export const jobStageSchema = z.strictObject ({
+    name: z.string (), startedAt: z.string (), finishedAt: z.string ().optional (), exitCode: z.number ().int ().optional ()
+});
+export type JobStage = z.infer<typeof jobStageSchema>;
 /** A restore request; `directory` is the folder the request extracts into. */
 export const restoreParamsSchema = z.strictObject ({
     archive: z.string (), list: z.array (z.string ()).min (1), short: z.string (), directory: z.string ()
@@ -51,6 +64,9 @@ export interface Job {
     handle?: string;
     statistics?: BackupStatistics;
     params?: RestoreParams;
+    /** Last saved progress of a backup's create step. */
+    progress?: BackupProgress;
+    stages?: JobStage[];
 }
 export interface AuditEntry {
     id: number;
@@ -110,7 +126,8 @@ const jobRowSchema = z.object ({
     source_id: text, source_name: text, destination_name: text, origin: z.enum (jobOrigins), requested_by: text,
     state: z.enum (jobStates), queued_at: z.string (), started_at: text, finished_at: text, waiting_since: text, retry_at: text,
     message: z.string (), exit_code: z.number ().int ().nullable ().transform (value => value ?? undefined),
-    archive: text, slot: text, handle: text, statistics: json (backupStatisticsSchema), params: json (restoreParamsSchema)
+    archive: text, slot: text, handle: text, statistics: json (backupStatisticsSchema), params: json (restoreParamsSchema),
+    progress: json (backupProgressSchema), stages: json (z.array (jobStageSchema))
 });
 type JobRow = z.infer<typeof jobRowSchema>;
 const auditRowSchema = z.object ({
@@ -127,7 +144,7 @@ function toJob (row: JobRow): Job {
         destinationName: row.destination_name, origin: row.origin, requestedBy: row.requested_by, state: row.state,
         queuedAt: row.queued_at, startedAt: row.started_at, finishedAt: row.finished_at, waitingSince: row.waiting_since,
         retryAt: row.retry_at, message: row.message, exitCode: row.exit_code, archive: row.archive, slot: row.slot,
-        handle: row.handle, statistics: row.statistics, params: row.params });
+        handle: row.handle, statistics: row.statistics, params: row.params, progress: row.progress, stages: row.stages });
 }
 function toRow (job: Job): Record<string, SQLInputValue> {
     return { id: job.id, kind: job.kind, target: job.target, source_id: job.sourceId ?? null, source_name: job.sourceName ?? null,
@@ -135,7 +152,8 @@ function toRow (job: Job): Record<string, SQLInputValue> {
         queued_at: job.queuedAt, started_at: job.startedAt ?? null, finished_at: job.finishedAt ?? null,
         waiting_since: job.waitingSince ?? null, retry_at: job.retryAt ?? null, message: job.message, exit_code: job.exitCode ?? null,
         archive: job.archive ?? null, slot: job.slot ?? null, handle: job.handle ?? null,
-        statistics: job.statistics ? JSON.stringify (job.statistics) : null, params: job.params ? JSON.stringify (job.params) : null };
+        statistics: job.statistics ? JSON.stringify (job.statistics) : null, params: job.params ? JSON.stringify (job.params) : null,
+        progress: job.progress ? JSON.stringify (job.progress) : null, stages: job.stages ? JSON.stringify (job.stages) : null };
 }
 
 const SCHEMA = `
@@ -167,11 +185,12 @@ const MIGRATIONS = [
         id_hash TEXT PRIMARY KEY, user TEXT NOT NULL, created TEXT NOT NULL, last_seen TEXT NOT NULL, expires TEXT NOT NULL,
         address TEXT NOT NULL, user_agent TEXT NOT NULL
     ) STRICT, WITHOUT ROWID;
-    CREATE INDEX sessions_user ON sessions (user);`
+    CREATE INDEX sessions_user ON sessions (user);`,
+    'ALTER TABLE jobs ADD COLUMN progress TEXT; ALTER TABLE jobs ADD COLUMN stages TEXT'
 ];
 const SCHEMA_VERSION = 1 + MIGRATIONS.length;
 const JOB_COLUMNS = 'rowid AS seq, id, kind, target, source_id, source_name, destination_name, origin, requested_by, state, queued_at, started_at, ' +
-    'finished_at, waiting_since, retry_at, message, exit_code, archive, slot, handle, statistics, params';
+    'finished_at, waiting_since, retry_at, message, exit_code, archive, slot, handle, statistics, params, progress, stages';
 const JOB_FILTER = `kind IN (SELECT value FROM json_each ($kinds))
     AND ($targets IS NULL OR target IN (SELECT value FROM json_each ($targets)) OR requested_by = $user)`;
 
@@ -205,16 +224,16 @@ export class StateStore {
             begin: db.prepare ('BEGIN IMMEDIATE'), commit: db.prepare ('COMMIT'), rollback: db.prepare ('ROLLBACK'),
             getMeta, setMeta: db.prepare ('INSERT INTO meta VALUES (?, ?) ON CONFLICT (key) DO UPDATE SET value = excluded.value'),
             putJob: db.prepare (`INSERT INTO jobs (id, kind, target, source_id, source_name, destination_name, origin, requested_by, state,
-                queued_at, started_at, finished_at, waiting_since, retry_at, message, exit_code, archive, slot, handle, statistics, params)
+                queued_at, started_at, finished_at, waiting_since, retry_at, message, exit_code, archive, slot, handle, statistics, params, progress, stages)
                 VALUES ($id, $kind, $target, $source_id, $source_name, $destination_name, $origin, $requested_by, $state,
-                $queued_at, $started_at, $finished_at, $waiting_since, $retry_at, $message, $exit_code, $archive, $slot, $handle, $statistics, $params)
+                $queued_at, $started_at, $finished_at, $waiting_since, $retry_at, $message, $exit_code, $archive, $slot, $handle, $statistics, $params, $progress, $stages)
                 ON CONFLICT (id) DO UPDATE SET state = excluded.state, started_at = excluded.started_at, finished_at = excluded.finished_at,
                 waiting_since = excluded.waiting_since, retry_at = excluded.retry_at, message = excluded.message, exit_code = excluded.exit_code,
-                archive = excluded.archive, statistics = excluded.statistics`),
+                archive = excluded.archive, statistics = excluded.statistics, progress = excluded.progress, stages = excluded.stages`),
             importJob: db.prepare (`INSERT INTO jobs (id, kind, target, source_id, source_name, destination_name, origin, requested_by, state,
-                queued_at, started_at, finished_at, waiting_since, retry_at, message, exit_code, archive, slot, handle, statistics, params)
+                queued_at, started_at, finished_at, waiting_since, retry_at, message, exit_code, archive, slot, handle, statistics, params, progress, stages)
                 VALUES ($id, $kind, $target, $source_id, $source_name, $destination_name, $origin, $requested_by, $state,
-                $queued_at, $started_at, $finished_at, $waiting_since, $retry_at, $message, $exit_code, $archive, $slot, $handle, $statistics, $params)
+                $queued_at, $started_at, $finished_at, $waiting_since, $retry_at, $message, $exit_code, $archive, $slot, $handle, $statistics, $params, $progress, $stages)
                 ON CONFLICT (id) DO NOTHING`),
             getJob: db.prepare (`SELECT ${JOB_COLUMNS} FROM jobs WHERE id = ?`),
             getByHandle: db.prepare (`SELECT ${JOB_COLUMNS} FROM jobs WHERE handle = ?`),
@@ -226,6 +245,8 @@ export class StateStore {
             activeFor: db.prepare (`SELECT 1 AS found FROM jobs WHERE target = ? AND state IN ('queued', 'waiting', 'running')
                 AND kind IN (SELECT value FROM json_each (?)) LIMIT 1`),
             lastArchive: db.prepare (`SELECT max (archive) AS archive FROM jobs WHERE target = ? AND kind = 'backup'`),
+            lastFiles: db.prepare (`SELECT json_extract (statistics, '$.files') AS files FROM jobs WHERE target = ? AND kind = 'backup'
+                AND state IN ('done', 'warning') AND json_extract (statistics, '$.files') IS NOT NULL ORDER BY queued_at DESC, rowid DESC LIMIT 1`),
             interrupt: db.prepare (`UPDATE jobs SET state = 'interrupted', finished_at = $now, waiting_since = NULL, retry_at = NULL,
                 message = CASE kind WHEN 'restore' THEN 'Server stopped before this restore finished'
                     ELSE 'Server stopped before this run finished; inspect the repository before retrying' END
@@ -338,6 +359,12 @@ export class StateStore {
     lastArchive (target: string): string | undefined {
         const value = this.statements.lastArchive.get (target)?.archive;
         return typeof value === 'string' ? value : undefined;
+    }
+
+    /** Files in the newest successful (or warning) backup of `target`. */
+    lastFileCount (target: string): number | undefined {
+        const value = this.statements.lastFiles.get (target)?.files;
+        return typeof value === 'number' ? value : undefined;
     }
 
     slotOutcome (destination: string, slot: string): SlotOutcome | undefined {

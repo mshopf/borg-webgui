@@ -3,7 +3,8 @@ import type { ManagementStore } from './management-store';
 import type { BackupDefinition, BackupCredential } from './management-schema';
 import { archiveTimestamp, dueOccurrence, nextOccurrence, slotTime } from './backup-schedule';
 import { activeJob } from './state-store';
-import type { BackupStatistics, Job, JobKind, JobOrigin, JobState, StateStore } from './state-store';
+import type { BackupProgress, BackupStatistics, Job, JobKind, JobOrigin, JobStage, JobState, StateStore } from './state-store';
+import type { CreateProgress } from './borg-log';
 import type { EventBus } from './events';
 
 export interface ServiceOptions {
@@ -13,8 +14,12 @@ export interface ServiceOptions {
     clock?: () => Date;
     /** Days of job history to keep (`job_history_days`). */
     historyDays?: () => number;
-    /** Receives schedule changes. */
+    /** Receives schedule changes and backup progress. */
     events?: EventBus;
+    /** Progress is sent at most this often per job (default 1 s) ... */
+    progressIntervalMs?: number;
+    /** ... and saved to the job at most this often (default 30 s). */
+    progressSaveMs?: number;
 }
 
 /** A backup or initialization job as the API and UI see it. */
@@ -39,7 +44,13 @@ export interface BackupRun {
     message: string;
     slot?: string;
     statistics?: BackupStatistics;
+    /** Only while the run is active. */
+    progress?: BackupProgress;
+    stages?: JobStage[];
 }
+export type StageName = 'connect' | 'create' | 'prune' | 'compact' | 'index' | 'initialize';
+/** A stage started (no `finished`) or ended. */
+export interface StageReport { name: StageName; at: string; finished?: true; exitCode?: number }
 /** Live state the executor reports while a run is active; "waiting" means it waits for its repository. */
 export interface RunUpdate { state: 'waiting' | 'running'; message: string; waitingSince?: string; retryAt?: string }
 export interface ExecutionContext {
@@ -51,6 +62,8 @@ export interface ExecutionContext {
     started?: () => void;
     /** Epoch milliseconds; a scheduled run gives up waiting for its repository at its next slot. */
     waitUntil?: number;
+    progress?: (progress: CreateProgress) => void;
+    stage?: (report: StageReport) => void;
 }
 export type BackupExecutor = (backup: BackupDefinition, credential: BackupCredential | undefined, run: BackupRun & { archive: string }, signal: AbortSignal,
     context: ExecutionContext) => Promise<number>;
@@ -79,8 +92,11 @@ function conflict (message: string): Error { return Object.assign (Error (messag
 function toRun (job: Job): BackupRun {
     const run: BackupRun & Partial<Job> = { ...job, backupId: job.target, action: job.kind === 'initialize' ? 'initialize' : 'backup' };
     delete run.kind; delete run.target; delete run.params; delete run.handle;
+    if (!activeJob (job)) delete run.progress;
     return run;
 }
+/** Progress of one running create: sent at most once per interval (the latest value), saved now and then. */
+interface LiveProgress { progress: BackupProgress; sentAt: number; savedAt: number; timer?: ReturnType<typeof setTimeout> }
 
 export class BackupService {
     private work: Promise<unknown> = Promise.resolve ();
@@ -89,6 +105,7 @@ export class BackupService {
     private stopped = false;
     private prunedAt = 0;
     private publishedSchedule = '';
+    private live = new Map<string, LiveProgress> ();
     constructor (readonly store: ManagementStore, readonly state: StateStore, private execute: BackupExecutor, private options: ServiceOptions = {}) {}
 
     private now (): Date { return this.options.clock?.() ?? new Date (); }
@@ -116,6 +133,8 @@ export class BackupService {
     present (job: Job, current = this.state.activeJobs (BACKUP_KINDS).find (item => item.state === 'running' || item.state === 'waiting')): BackupRun {
         const run = toRun (job);
         if (current && run.state === 'queued') run.message = 'Queued until ' + (current.destinationName ?? current.target) + ' (' + current.state + ') has finished';
+        const live = this.live.get (job.id);
+        if (live && activeJob (job)) run.progress = live.progress;
         return run;
     }
     busy (backupId: string): boolean { return this.state.hasActive (backupId, BACKUP_KINDS); }
@@ -159,12 +178,14 @@ export class BackupService {
             const finish = (state: JobState, message: string, exitCode?: number) => {
                 this.state.updateJob (job.id, current => {
                     Object.assign (current, { state, message, exitCode, finishedAt: this.now ().toISOString (), statistics });
-                    delete current.waitingSince; delete current.retryAt;
+                    // Progress only describes a running create; the statistics replace it.
+                    delete current.waitingSince; delete current.retryAt; delete current.progress;
                 });
             };
             try {
                 if (controller.signal.aborted || this.stopped) { finish ('cancelled', 'Cancelled before starting'); return; }
                 this.update (job.id, { state: 'running', message: 'Running', startedAt: this.now ().toISOString () });
+                const expectedFiles = action === 'backup' ? this.state.lastFileCount (id) : undefined;
                 const signal = AbortSignal.any ([controller.signal, timeout.signal]);
                 // The timeout starts when the run first holds its repository, not while it waits for it.
                 const started = () => {
@@ -175,7 +196,9 @@ export class BackupService {
                     record: value => { statistics = value; },
                     repositories: document.backups.map (destination => destination.repository),
                     report: update => { this.update (job.id, { waitingSince: undefined, retryAt: undefined, ...update }); },
-                    started, waitUntil
+                    started, waitUntil,
+                    progress: value => { this.progressed (job, value, expectedFiles); },
+                    stage: report => { this.recordStage (job.id, report); }
                 });
                 if (timeout.signal.aborted) finish ('cancelled', 'Timed out after ' + String (backup.timeoutMinutes) + ' minutes', code);
                 else if (signal.aborted) finish ('cancelled', 'Cancelled', code);
@@ -188,6 +211,8 @@ export class BackupService {
                 else finish (controller.signal.aborted ? 'cancelled' : 'error', controller.signal.aborted ? 'Cancelled' : redacted, 2);
             } finally {
                 if (timer) clearTimeout (timer);
+                clearTimeout (this.live.get (job.id)?.timer);
+                this.live.delete (job.id);
                 this.controllers.delete (job.id);
             }
         });
@@ -196,13 +221,49 @@ export class BackupService {
         return run;
     }
     private update (id: string, fields: Partial<Pick<Job, 'state' | 'message' | 'startedAt' | 'waitingSince' | 'retryAt'>>): void {
+        this.updateJob (id, current => {
+            Object.assign (current, fields);
+            for (const key of ['waitingSince', 'retryAt'] as const) if (current[key] === undefined) delete current[key];
+        });
+    }
+    /**
+     * The newest progress of a create: kept in memory, sent as a `progress` event at most once per
+     * interval, saved to the job every 30 s. `percent` compares with the last successful backup.
+     */
+    private progressed (job: Job, value: CreateProgress, expectedFiles: number | undefined): void {
+        const progress: BackupProgress = expectedFiles ? { ...value, expectedFiles, percent: Math.min (99, Math.floor (value.files * 100 / expectedFiles)) } : { ...value };
+        const now = Date.now ();
+        const live = this.live.get (job.id) ?? { progress, sentAt: 0, savedAt: now };
+        live.progress = progress;
+        this.live.set (job.id, live);
+        if (now - live.savedAt >= (this.options.progressSaveMs ?? 30000)) {
+            live.savedAt = now;
+            this.updateJob (job.id, current => { current.progress = progress; });
+        }
+        const send = () => {
+            live.timer = undefined;
+            live.sentAt = Date.now ();
+            this.options.events?.emit ({ type: 'progress', id: job.id, target: job.target, progress: live.progress });
+        };
+        const wait = live.sentAt + (this.options.progressIntervalMs ?? 1000) - now;
+        if (wait <= 0) send ();
+        else live.timer ??= setTimeout (send, wait);
+    }
+    private recordStage (id: string, report: StageReport): void {
+        this.updateJob (id, current => {
+            const stages = current.stages ?? [];
+            if (!report.finished) stages.push ({ name: report.name, startedAt: report.at });
+            else {
+                const open = [...stages].reverse ().find (stage => stage.name === report.name && stage.finishedAt === undefined);
+                if (open) Object.assign (open, { finishedAt: report.at }, report.exitCode === undefined ? {} : { exitCode: report.exitCode });
+            }
+            current.stages = stages;
+        });
+    }
+    /** Changes an active job; a late report must never revive a finished one. */
+    private updateJob (id: string, change: (job: Job) => void): void {
         try {
-            this.state.updateJob (id, current => {
-                // A late report must never revive a finished run.
-                if (!activeJob (current)) return;
-                Object.assign (current, fields);
-                for (const key of ['waitingSince', 'retryAt'] as const) if (current[key] === undefined) delete current[key];
-            });
+            this.state.updateJob (id, current => { if (activeJob (current)) change (current); });
         } catch (error) { console.error ('Backup state', error); }
     }
     cancel (id: string): void {

@@ -28,7 +28,7 @@ The primary files, relative to the server's working directory, are:
 | `etc/server.json` | Ports, legacy restore trees, cache limits, history retention and client confirmation thresholds |
 | `etc/management.json` | Backup definitions, schedules, users, grants and repository/SSH credentials |
 | `var/state.db` | SQLite database: backup, initialization and restore jobs, scheduled-slot records, the audit log and web sessions |
-| `log/backups/RUN_ID.log` | Detailed Borg/SSH output and JSON statistics, with configured passphrases redacted |
+| `log/backups/RUN_ID.log` | Readable Borg/SSH output (one progress summary a minute) and JSON statistics, with configured passphrases redacted |
 | `log/HANDLE.log` | Output of a restore request (`borg extract --list`) |
 | `data/managed/ID-data-tree.bin` | Automatically generated restore index |
 
@@ -203,6 +203,33 @@ comment line every 25 seconds keeps proxies from closing the stream; the stream
 ends when its session ends. After a reconnect the page reloads its data, and it
 refreshes it every five minutes in case anything was missed. A reverse proxy must
 not buffer these responses (they carry `X-Accel-Buffering: no` for nginx).
+
+### Progress and stages
+
+`borg create` runs with `--log-json --progress` (locally and on the source host in
+pull mode; `--json` still delivers the final statistics). The server turns Borg's
+JSON lines into the run log as `HH:MM:SS LEVEL message` (UTC), and replaces the
+per-file progress by one summary line a minute and one at the end:
+
+```
+03:21:08 WARNING /srv/missing: [Errno 2] No such file or directory: '/srv/missing'
+03:22:08 1,214,331 files, 38.4 GB read, 2.1 GB new
+```
+
+A running backup has `progress`: `{ files, originalBytes, compressedBytes,
+deduplicatedBytes, path, updatedAt, expectedFiles?, percent? }`. `expectedFiles` is
+the file count of the destination's last successful backup and `percent` is
+`files / expectedFiles`, at most 99 — an estimate, not a promise. It is sent as a
+`progress` event (at most once a second), included in the run while it is active,
+and saved to the job every 30 seconds. Lock timeouts are recognized by Borg's
+`msgid` `LockTimeout` (plain text as a fallback).
+
+Each run records its `stages` (`{ name, startedAt, finishedAt, exitCode }`):
+`connect` (pull mode, until the source host's Borg reaches the repository),
+`create`, `prune`, `compact`, `index`, or `initialize`. The run output panel shows a
+progress bar, the numbers and the current path while the backup runs, and the
+stages with their durations once it has finished; the main page shows the
+percentage.
 
 ## Remote/pull mode
 

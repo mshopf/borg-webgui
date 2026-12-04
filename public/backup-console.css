@@ -100,6 +100,10 @@ body[data-page="backups"] .destination-toolbar [aria-pressed="true"] { backgroun
 .history-panel td small.reason { color: #705100; max-width: 28em; }
 .history-pagination { display: flex; justify-content: flex-end; align-items: center; gap: 12px; padding: 12px; }
 .output-panel { margin-top: 16px; }
+.output-progress { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 12px; margin: 12px 12px 0; font-variant-numeric: tabular-nums; }
+.output-progress progress { width: min(240px, 100%); accent-color: var(--accent); }
+.progress-path { flex: 1 1 100%; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--muted); font: 12px/1.4 ui-monospace, monospace; }
+.output-stages { margin: 10px 12px 0; color: var(--muted); font-size: .9rem; }
 #log-text { background: #132630; color: #e0f4ec; min-height: 160px; max-height: 380px; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; font: 12px/1.6 ui-monospace, monospace; margin: 12px; padding: 14px; border-radius: 8px; }
 @media (max-width: 960px) {
     body[data-page="backups"] { grid-template-columns: 190px minmax(0, 1fr); }

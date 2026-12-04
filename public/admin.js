@@ -271,11 +271,16 @@ function bytes (value) {
     while (value >= 1024 && unit < units.length - 1) { value /= 1024; unit++; }
     return new Intl.NumberFormat (undefined, { maximumFractionDigits: 1 }).format (value) + ' ' + units[unit];
 }
-function duration (run) {
-    if (!run.startedAt || !run.finishedAt) return '—';
-    const seconds = Math.max (0, Math.round ((Date.parse (run.finishedAt) - Date.parse (run.startedAt)) / 1000));
+function elapsed (from, to) {
+    if (!from || !to) return '—';
+    const seconds = Math.max (0, Math.round ((Date.parse (to) - Date.parse (from)) / 1000));
     if (seconds >= 3600) return Math.floor (seconds / 3600) + 'h ' + Math.floor ((seconds % 3600) / 60) + 'm';
     return seconds >= 60 ? Math.floor (seconds / 60) + 'm ' + (seconds % 60) + 's' : seconds + 's';
+}
+function duration (run) { return elapsed (run.startedAt, run.finishedAt); }
+/** "create 4m 12s · prune 3s (exit 1) · index 12s" */
+function stageLine (run) {
+    return (run.stages ?? []).map (stage => stage.name + ' ' + elapsed (stage.startedAt, stage.finishedAt) + (stage.exitCode ? ' (exit ' + stage.exitCode + ')' : '')).join (' · ');
 }
 /** Polled pages replace the newest runs; older runs already shown (or loaded with Older) are kept. */
 function mergeRuns (latest) {
@@ -328,7 +333,7 @@ function renderHistory () {
                 element ('small', run.message + (run.state === 'waiting' && run.waitingSince ? ', since ' + stamp (run.waitingSince) : '') +
                     (run.state === 'waiting' && run.retryAt ? '; next attempt ' + stamp (run.retryAt) : ''), state, { className: 'reason' });
             }
-            element ('td', duration (run), row);
+            element ('td', duration (run), row, { title: stageLine (run) });
             const stats = element ('td', bytes (run.statistics?.originalBytes), row);
             if (run.statistics?.files !== undefined) element ('small', run.statistics.files.toLocaleString () + ' files', stats);
             if (run.statistics?.compressedBytes !== undefined) element ('small', bytes (run.statistics.compressedBytes) + ' compressed', stats);
@@ -421,6 +426,24 @@ function renderOutputStatus () {
     const download = document.getElementById ('download-log');
     download.hidden = !logState.available;
     download.href = '/api/admin/runs/' + encodeURIComponent (run.id) + '/log';
+    renderProgress (run);
+}
+/** A running create shows how far it got; a finished run shows its stages. */
+function renderProgress (run) {
+    const progress = run.state === 'running' ? run.progress : undefined;
+    document.getElementById ('output-progress').hidden = !progress;
+    if (progress) {
+        const bar = document.getElementById ('progress-bar');
+        if (progress.percent === undefined) bar.removeAttribute ('value'); else bar.value = progress.percent;
+        document.getElementById ('progress-numbers').textContent = [progress.percent === undefined ? '' : progress.percent + '%',
+            progress.files.toLocaleString () + (progress.expectedFiles ? ' of ~' + progress.expectedFiles.toLocaleString () : '') + ' files',
+            bytes (progress.originalBytes) + ' read', bytes (progress.deduplicatedBytes) + ' new'].filter (Boolean).join (' · ');
+        const path = document.getElementById ('progress-path');
+        path.textContent = progress.path; path.title = progress.path;
+    }
+    const stages = document.getElementById ('output-stages');
+    stages.textContent = runActive (run) ? '' : stageLine (run);
+    stages.hidden = !stages.textContent;
 }
 /** A changed or new backup run from the event stream. */
 function applyRun (run) {
@@ -614,6 +637,12 @@ async function initialize () {
         const reload = () => refresh ().catch (error => { message (error.message, true); });
         liveUpdates (page === 'backups' ? {
             job: data => { if (data.kind !== 'restore') applyRun (data.run); },
+            progress: data => {
+                const run = runs.find (entry => entry.id === data.id);
+                if (!run) return;
+                run.progress = data.progress;
+                if (run.id === watchedRun) renderProgress (run);
+            },
             schedule: data => {
                 Object.assign (configuration.nextRuns, data.nextRuns);
                 if (destinations.length) renderDestinationActions ();
