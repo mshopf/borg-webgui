@@ -26,6 +26,8 @@ export interface Config {
     max_status_entries: number;
     /** Seconds Borg waits for a repository lock held by a program outside this server. */
     lock_wait_seconds: number;
+    /** Days of job history, schedule records and audit entries kept in var/state.db. */
+    job_history_days: number;
     client_config: ClientConfig;
     hook_preroutes?: (app: Express) => void;
     hook_postroutes?: (app: Express) => void;
@@ -54,9 +56,12 @@ export interface ArchivePage {
     c: Record<string, PublicNode>;
     next: number | null;
 }
+/** A main-page activity entry: a restore job or a line of the legacy backup log. */
 export interface StatusEntry {
+    /** Restore job ID (null for legacy log lines). */
+    id: string | null;
     handle: string | null;
-    state: 'backup' | 'wait' | 'run' | 'done' | 'err';
+    state: 'backup' | 'wait' | 'run' | 'done' | 'err' | 'cancelled';
     archive: string;
     short: string;
     info: string;
@@ -66,16 +71,6 @@ export interface StatusEntry {
     /** Since when the job waits for its repository, and when it retries after an outside lock. */
     twait?: number | null;
     tretry?: number | null;
-}
-export interface RestoreInput {
-    backup: string;
-    archive: string;
-    list: string[];
-    /** Requesting account; part of the per-request restore folder name. */
-    user: string;
-    short: string;
-}
-export interface RestoreJob extends StatusEntry, RestoreInput {
-    handle: string;
-    tschedule: number;
+    /** The requesting user may cancel this restore. */
+    cancellable?: boolean;
 }

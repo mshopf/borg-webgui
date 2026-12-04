@@ -6,9 +6,10 @@ import type { ChildProcess } from 'node:child_process';
 import type { Writable } from 'node:stream';
 import { once } from 'node:events';
 import type { BackupDefinition, BackupCredential } from './management-schema';
-import { backupStatisticsSchema } from './backup-runtime';
-import type { BackupRun, BackupStatistics, ExecutionContext } from './backup-runtime';
-import { BackupLog, BORG_TERMINATION_GRACE_MS, OutputTail, command, credentialEnvironment, privateRunDirectory, shellQuote, terminate } from './backup-process';
+import { backupStatisticsSchema } from './state-store';
+import type { BackupStatistics } from './state-store';
+import type { BackupRun, ExecutionContext } from './backup-runtime';
+import { BackupLog, BORG_TERMINATION_GRACE_MS, OutputTail, command, credentialEnvironment, privateRunDirectory, shellQuote, sleep, terminate } from './backup-process';
 import { RepositoryLocks, describeHolders, externalLockHolder, isLockTimeout } from './repository-lock';
 import type { LockMode } from './repository-lock';
 import { effectiveExclusions } from './exclusion-templates';
@@ -68,7 +69,7 @@ export async function serveRepository (socketPath: string, repository: string, o
     } };
 }
 
-export function pullInvocation (backup: Extract<BackupDefinition, {mode: 'pull'}>, credential: BackupCredential | undefined, run: BackupRun, localSocket: string, lockWait = DEFAULT_LOCK_WAIT_SECONDS): { args: string[]; input: string } {
+export function pullInvocation (backup: Extract<BackupDefinition, {mode: 'pull'}>, credential: BackupCredential | undefined, run: Pick<BackupRun, 'id'> & { archive: string }, localSocket: string, lockWait = DEFAULT_LOCK_WAIT_SECONDS): { args: string[]; input: string } {
     const remoteSocket = '/tmp/borg-webgui-' + run.id + '.sock';
     const rsh = 'sh -c ' + shellQuote ('exec socat STDIO UNIX-CONNECT:' + remoteSocket);
     const args = ['-T', '-o', 'BatchMode=yes', '-o', 'ExitOnForwardFailure=yes', '-o', 'StreamLocalBindUnlink=yes',
@@ -118,20 +119,11 @@ function label (backup: BackupDefinition): string {
 function time (milliseconds: number): string {
     return new Date (milliseconds).toISOString ();
 }
-async function sleep (milliseconds: number, signal: AbortSignal): Promise<void> {
-    signal.throwIfAborted ();
-    await new Promise<void> ((resolve, reject) => {
-        const done = () => { signal.removeEventListener ('abort', abort); resolve (); };
-        const timer = setTimeout (done, milliseconds);
-        const abort = () => { clearTimeout (timer); reject (signal.reason instanceof Error ? signal.reason : Error ('Aborted')); };
-        signal.addEventListener ('abort', abort, { once: true });
-    });
-}
 
 export function createBackupExecutor (onIndexed: (backup: BackupDefinition) => Promise<void> = async () => {}, options: ExecutorOptions = {}) {
     const locks = options.locks ?? new RepositoryLocks ();
     const retryDelays = options.retryDelaysMs ?? DEFAULT_RETRY_DELAYS_MS;
-    return async (backup: BackupDefinition, credential: BackupCredential | undefined, run: BackupRun, signal: AbortSignal, context: ExecutionContext = {}) => {
+    return async (backup: BackupDefinition, credential: BackupCredential | undefined, run: BackupRun & { archive: string }, signal: AbortSignal, context: ExecutionContext = {}) => {
         const lockWait = options.lockWaitSeconds?.() ?? DEFAULT_LOCK_WAIT_SECONDS;
         await fs.mkdir (path.resolve ('log/backups'), { recursive: true, mode: 0o700 });
         const log = new BackupLog (path.resolve ('log/backups', run.id + '.log'), credential?.passphrase);

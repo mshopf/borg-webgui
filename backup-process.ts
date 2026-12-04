@@ -130,6 +130,16 @@ export async function command (bin: string, args: string[], output: Writable, op
         child.stdout.unpipe (output); child.stderr.unpipe (output);
     }
 }
+/** Waits, unless the signal aborts first (then rejects with its reason). */
+export async function sleep (milliseconds: number, signal: AbortSignal): Promise<void> {
+    signal.throwIfAborted ();
+    await new Promise<void> ((resolve, reject) => {
+        const done = () => { signal.removeEventListener ('abort', abort); resolve (); };
+        const timer = setTimeout (done, milliseconds);
+        const abort = () => { clearTimeout (timer); reject (signal.reason instanceof Error ? signal.reason : Error ('Aborted')); };
+        signal.addEventListener ('abort', abort, { once: true });
+    });
+}
 export async function privateRunDirectory (id: string): Promise<string> {
     return fs.mkdtemp (path.join (os.tmpdir (), 'borg-webgui-' + id.slice (0, 8) + '-'));
 }

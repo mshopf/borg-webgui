@@ -10,6 +10,7 @@ const { BackupService } = require ('../dist/backup-runtime');
 const { ManagementStore } = require ('../dist/management-store');
 const { backupSchema } = require ('../dist/management-schema');
 const { createBackupExecutor } = require ('../dist/backup-engine');
+const { StateStore } = require ('../dist/state-store');
 
 const tick = () => new Promise (resolve => { setImmediate (resolve); });
 const delay = ms => new Promise (resolve => { setTimeout (resolve, ms); });
@@ -148,7 +149,9 @@ test ('service shows waiting runs, explains queued ones, starts the timeout with
         await delay (10);
         return signal.aborted ? 2 : 0;
     } };
-    const service = await BackupService.open (store, path.join (dir, 'var'), async (backup, _credential, _run, signal, context) =>
+    const state = await StateStore.open (path.join (dir, 'var'));
+    t.after (() => state.close ());
+    const service = new BackupService (store, state, async (backup, _credential, _run, signal, context) =>
         behaviour[backup.id] ? behaviour[backup.id] (signal, context) : 0, { minuteMs: 50 });
     t.after (() => service.stop ());
     const web = await service.enqueue ('web');
@@ -178,42 +181,68 @@ test ('service shows waiting runs, explains queued ones, starts the timeout with
     assert.equal (service.runs ().find (run => run.id === skipped.id).state, 'skipped');
 });
 
-test ('restores run one at a time per repository, in parallel across repositories, and wait visibly for backups', async () => {
+test ('restores run one at a time per repository, in parallel across repositories, and wait visibly for backups', async t => {
+    const dir = await fs.mkdtemp (path.join (os.tmpdir (), 'borg-restore-queue-'));
+    t.after (() => fs.rm (dir, { recursive: true, force: true }));
+    const state = await StateStore.open (dir);
+    t.after (() => state.close ());
     const locks = new RepositoryLocks ();
-    const jobs = [];
     const gates = new Map (), started = [];
     let lockedOnce = true;
     const runner = async (job, context) => {
-        started.push (job.handle);
+        started.push (job.id);
         if (context.repository === '/repo/locked' && lockedOnce) { lockedOnce = false; return { error: 'Exit code 2', lines: 1, target: 't', lockTimeout: true }; }
-        await new Promise (resolve => { gates.set (job.handle, resolve); });
-        return { lines: 1, target: '/restore/' + job.handle };
+        await new Promise (resolve => { gates.set (job.id, resolve); });
+        return { lines: 1, target: job.params.directory };
     };
-    const queue = new RestoreQueue (jobs, locks, { runner, retryDelaysMs: [20] });
-    const job = (handle, user = 'alice') => ({ handle, backup: 'b', archive: '2026-12-01-030000', list: ['x'], user, short: 'x', tschedule: Date.now (), texecute: null, tfinish: null, state: 'wait', info: 'queued' });
-    const context = repository => ({ repository, directory: '/restore', args: [], env: {} });
+    const queue = new RestoreQueue (state, locks, { runner, retryDelaysMs: [20] });
+    const request = (user = 'alice') => ({ backup: 'b', archive: '2026-12-01-030000', list: ['x'], user, directory: '/restore' });
+    const context = repository => ({ repository, args: [], env: {} });
+    const saved = item => state.job (item.id);
     const backup = await locks.acquire ('/repo/a', 'exclusive', 'backup Web to Local array (create archive)');
-    const first = job ('a1'), second = job ('a2', 'bob'), other = job ('b1'), locked = job ('l1');
-    queue.enqueue (first, context ('/repo/a'));
-    queue.enqueue (second, context ('/repo/a'));
-    queue.enqueue (other, context ('/repo/b'));
-    queue.enqueue (locked, context ('/repo/locked'));
-    await until (() => started.includes ('b1'), 'restore on another repository');
-    assert.equal (first.state, 'wait');
-    assert.equal (first.info, 'Waiting for the repository; in use by backup Web to Local array (create archive)');
-    assert.ok (first.twait);
-    assert.equal (second.info, 'Queued until restore a1 (alice) has finished');
-    await until (() => locked.tretry, 'outside lock retry');
-    assert.match (locked.info, /locked by a program outside this server/);
+    const first = queue.enqueue (request (), context ('/repo/a'));
+    const second = queue.enqueue (request ('bob'), context ('/repo/a'));
+    const other = queue.enqueue (request (), context ('/repo/b'));
+    const locked = queue.enqueue (request (), context ('/repo/locked'));
+    await until (() => started.includes (other.id), 'restore on another repository');
+    assert.equal (saved (first).state, 'waiting');
+    assert.equal (saved (first).message, 'Waiting for the repository; in use by backup Web to Local array (create archive)');
+    assert.ok (saved (first).waitingSince);
+    assert.equal (saved (second).state, 'queued');
+    assert.equal (saved (second).message, 'Queued until restore ' + first.handle + ' (alice) has finished');
+    await until (() => saved (locked).retryAt, 'outside lock retry');
+    assert.match (saved (locked).message, /locked by a program outside this server/);
     backup ();
-    await until (() => started.includes ('a1') && started.filter (handle => handle === 'l1').length === 2, 'restores after the backup');
-    assert.equal (first.state, 'run');
-    assert.equal (first.twait, null);
-    assert.equal (started.includes ('a2'), false);
-    gates.get ('a1') (); gates.get ('b1') (); gates.get ('l1') ();
-    await until (() => started.includes ('a2'), 'second restore of the lane');
-    gates.get ('a2') ();
+    await until (() => started.includes (first.id) && started.filter (id => id === locked.id).length === 2, 'restores after the backup');
+    assert.equal (saved (first).state, 'running');
+    assert.equal (saved (first).waitingSince, undefined);
+    assert.equal (started.includes (second.id), false);
+    gates.get (first.id) (); gates.get (other.id) (); gates.get (locked.id) ();
+    await until (() => started.includes (second.id), 'second restore of the lane');
+    gates.get (second.id) ();
     await queue.idle ();
-    assert.deepEqual ([first, second, other, locked].map (item => item.state), ['done', 'done', 'done', 'done']);
-    assert.equal (first.info, 'finished restoring 1 entries into /restore/a1');
+    assert.deepEqual ([first, second, other, locked].map (item => saved (item).state), ['done', 'done', 'done', 'done']);
+    assert.equal (saved (first).message, 'finished restoring 1 entries into /restore/2026-12-01-030000/alice-' + first.handle);
+    assert.equal (saved (first).requestedBy, 'alice');
+    assert.deepEqual (saved (first).params.list, ['x']);
+});
+
+test ('a restore that completes while being cancelled stays done; one that is cut short ends cancelled', async t => {
+    const dir = await fs.mkdtemp (path.join (os.tmpdir (), 'borg-restore-cancel-'));
+    t.after (() => fs.rm (dir, { recursive: true, force: true }));
+    const state = await StateStore.open (dir);
+    t.after (() => state.close ());
+    let queue;
+    // The cancellation arrives just as Borg exits: successfully the first time, terminated the second time.
+    const runner = async (job, _context, _lockWait, signal) => {
+        queue.cancel (job.id);
+        return signal.aborted && job.params.list[0] === 'cut' ? { error: 'Exit code 143, signal null', lines: 0, target: '' } : { lines: 3, target: job.params.directory };
+    };
+    queue = new RestoreQueue (state, new RepositoryLocks (), { runner });
+    const request = list => ({ backup: 'b', archive: 'a', list, user: 'alice', directory: '/restore' });
+    const completed = queue.enqueue (request (['complete']), { repository: '/repo', args: [], env: {} });
+    const cut = queue.enqueue (request (['cut']), { repository: '/repo', args: [], env: {} });
+    await queue.idle ();
+    assert.equal (state.job (completed.id).state, 'done');
+    assert.equal (state.job (cut.id).state, 'cancelled');
 });
