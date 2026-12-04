@@ -25,11 +25,20 @@ The primary files, relative to the server's working directory, are:
 
 | File | Purpose |
 | --- | --- |
-| `etc/server.json` | Ports, legacy restore trees, cache limits and client confirmation thresholds |
+| `etc/server.json` | Ports, legacy restore trees, cache limits, history retention and client confirmation thresholds |
 | `etc/management.json` | Backup definitions, schedules, users, grants and repository/SSH credentials |
-| `var/backup-state.json` | Scheduled-time claims and the last 500 run records |
+| `var/state.db` | SQLite database: backup, initialization and restore jobs, scheduled-slot records and the audit log |
 | `log/backups/RUN_ID.log` | Detailed Borg/SSH output and JSON statistics, with configured passphrases redacted |
+| `log/HANDLE.log` | Output of a restore request (`borg extract --list`) |
 | `data/managed/ID-data-tree.bin` | Automatically generated restore index |
+
+`var/state.db` is written in WAL mode; `state.db-wal` and `state.db-shm` belong to
+it and must be kept (or backed up) together with it. Stop the server before
+copying the files, or use `sqlite3 var/state.db ".backup copy.db"`. Earlier versions
+kept runs in `var/backup-state.json`; it is imported on the first start and renamed
+to `var/backup-state.json.migrated`, which can be deleted afterwards. Jobs,
+slot records and audit entries older than `job_history_days` in `server.json`
+(default 400) are removed; log files stay on disk.
 
 Configuration and state files are written as mode `0600`; newly created private
 directories use `0700`. Management saves are serialized, validated, and replaced
@@ -102,9 +111,10 @@ In **Run history**, filter by destination or open a run to watch its output.
 The viewer updates every three seconds while visible and shows the last 64 KiB.
 Use **Download log** to read the complete file. History includes run status,
 timing, archive size, compressed and deduplicated bytes, and file count when
-Borg reports them. Summary statistics cover the retained runs matching the
-current filter. The UI shows the most recent 500 run records and their logs.
-Older log files remain on disk for archival or retention.
+Borg reports them. Summary statistics cover the loaded runs matching the current
+filter. The page loads the newest 100 runs; **Older** fetches the next 100 once
+the loaded ones are exhausted. `GET /api/admin/runs?before=ISO-TIME&limit=N`
+(at most 500) pages the same way for scripts.
 
 Exit code 1 appears as a warning. A failed run leaves other queued destinations
 eligible to run. The server executes one destination at a time.
@@ -183,21 +193,35 @@ initial time is `03:00` in the server's timezone. The UI displays the next run i
 the viewer's local timezone. Weekly day numbers are Monday=1 through Sunday=7.
 Month days that do not exist in a particular month are skipped.
 
-The scheduler checks every ten seconds. It persists each minute's claim before
-queuing the run, so a normal process restart in that minute does not repeat it.
-Repeated DST wall-clock times run once at their first occurrence; missing times
-are skipped. Slots missed while the server is down, or while the same definition
-is still running past that slot's minute, are skipped. There is no automatic
-catch-up burst or automatic retry; use Run now after inspecting a failure.
+The scheduler checks every ten seconds. It records each slot before queuing the
+run, so a normal process restart in that minute does not repeat it. Repeated DST
+wall-clock times run once at their first occurrence; missing times are skipped.
+Every slot leaves a record in the run history:
+
+- A slot that was due while the server was not running appears as **Skipped**,
+  "Missed: the server was not running at 03:00 (Europe/Berlin)". The server looks
+  back at most seven days and never before it first saw the destination, so an
+  upgrade or a long outage does not produce a flood of records.
+- A slot that is due while the destination's previous run is still queued or
+  running appears as **Skipped**, "Skipped: the previous run was still active".
+- With **Catch-up window** (`catchUpHours` in the schedule, 0–48, default 0), the
+  latest missed slot runs once when the server starts within that many hours
+  after it, as a **Catch-up** run ("Catch-up for 03:00"). Older missed slots are
+  only recorded. No catch-up starts when a regular slot is due at the same time.
+
+There is no automatic retry of failed runs; use Run now after inspecting a failure.
 
 A backup run snapshots its definition and credential when queued. Restore requests
 also snapshot their repository, destination, arguments and credential environment
 when accepted, so later edits cannot redirect queued restores. Another run of the
 same definition is rejected until the queued/running operation finishes or is
 cancelled. Different backups queue behind each other. The per-backup timeout
-starts when the run first holds its repository. On restart, formerly queued/running entries become
-`interrupted`; inspect the repository before retrying. The service does not break
-Borg locks or assume that an interrupted archive is complete.
+starts when the run first holds its repository. On restart, backups,
+initializations and restores that were queued, waiting or running become
+**Interrupted**; inspect the repository before retrying. The service does not
+break Borg locks or assume that an interrupted archive is complete. A normal
+shutdown (SIGTERM) terminates running Borg processes with the same 60-second grace
+period as a cancellation.
 
 An index is bound to its repository identity. Changing a repository hides its old
 index immediately, and the next backup rebuilds it from scratch. Reusing a removed
@@ -226,14 +250,44 @@ Other accounts receive independent per-backup grants:
 | Permission | Allows |
 | --- | --- |
 | Browse | Read backup names, directory listings and the restore tree |
-| Restore | Request extraction and read that backup's live restore logs |
+| Restore | Request extraction; see, cancel and read the logs of that backup's restores |
 | Run | Start/cancel backup runs and read their run records/logs |
 | Administrator | All backup permissions plus configuration and user administration |
 
 A grant for `*` includes future backups. Web permissions do not change filesystem
-permissions on restored data. Historic restore logs without an in-memory ownership
-record are available only to administrators after a restart. Backup-run ownership
-is saved in the run journal and remains enforceable across restarts.
+permissions on restored data. Restores are saved as jobs, so these rules hold
+across restarts; the user who requested a restore can always see, cancel and read
+it. Restore logs written before `var/state.db` existed have no saved job and are
+available only to administrators.
+
+## Restores
+
+A restore request becomes a job. Restores run one at a time per repository and in
+parallel across repositories; each extracts into its own folder,
+`RESTORE_DIRECTORY/ARCHIVE/USER-HANDLE`. **Cancel** on the main page (or
+`POST /api/restores/JOB_ID/cancel`) is available to the requester, administrators
+and users with the Restore permission for that backup. A queued restore, or one
+waiting for its repository, is cancelled at once and leaves the queue. A running
+`borg extract` receives SIGTERM and is killed after 60 seconds if it has not
+exited; files extracted so far stay in the restore folder.
+
+## Audit log
+
+The access page shows the newest 100 audit entries (**Load more** for older ones);
+`GET /api/admin/audit?before=ISO-TIME&limit=N` returns them to administrators.
+Entries record the time, the acting user, the action and its target:
+
+| Action | Recorded details |
+| --- | --- |
+| `source.save`, `source.delete` | Destination IDs, added and removed destinations |
+| `destination.save`, `destination.delete` | Whether the destination was created |
+| `user.save`, `user.delete` | Created, administrator and enabled flags, added/removed grants, whether the password changed |
+| `credential.save`, `credential.delete` | Created, whether the passphrase changed or is set, SSH key file path |
+| `backup.run`, `backup.cancel`, `initialize.run`, `initialize.cancel` | Job ID |
+| `restore.request`, `restore.cancel` | Job ID and handle; for requests the archive, number of paths and first path |
+
+Passwords, password hashes and passphrases are never recorded. Scheduled and
+catch-up runs are not user actions and appear only in the run history.
 
 Exclusion templates cover Linux virtual filesystems/temp directories, rebuildable
 application caches, trash/recycle bins, optional development dependencies, and the

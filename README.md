@@ -64,7 +64,7 @@ lockfile and both TypeScript aliases so building and linting stay reproducible.
 
 Use `npm run setup -- admin` to create the first administrator, then open **Manage backups** or **Credentials & access** from the main page. New deployments keep runtime settings in `etc/server.json` and backup definitions, credentials, schedules and access grants in `etc/management.json`. Existing `config.js` deployments remain readable and their users are imported once.
 
-Configure shared source paths and separate destinations with their own schedules, credentials and retention. **Run history** shows live output, downloadable logs and per-destination statistics.
+Configure shared source paths and separate destinations with their own schedules, credentials and retention. **Run history** shows live output, downloadable logs and per-destination statistics, including scheduled slots that were missed while the server was down or skipped while the previous run was still active. Jobs and an audit log of administrative actions and restore requests are kept in `var/state.db`; keep it with the server's persistent data.
 
 See the [backup-management guide](docs/backup-management.md) for local/active and SSH pull modes, retention, exact scheduling, exclusion templates, account permissions, migration and operational details.
 
@@ -88,7 +88,11 @@ Basic configuration is contained in `config.js`. An example configuration `confi
 - `max_cache_entries`:\
   Maximum number of cache entries kept in server before purging
 - `max_status_entries`:\
-  Number of status entries from log and restoring process kept before truncating
+  Number of legacy log lines kept, and of finished restores shown on the main page
+- `lock_wait_seconds`:\
+  Seconds Borg waits for a repository lock held by a program outside this server (default 600)
+- `job_history_days`:\
+  Days of backup/restore job history, schedule records and audit entries kept in `var/state.db` (default 400)
 - `client_config`: Information sent to client for UI behavior
   - `max_restore_entries_trivial`: User has to explicitly confirm restoration when more files are to be restored
   - `max_restore_size_trivial`: User has to explicitly confirm restoration when larger data is to be restored
@@ -178,7 +182,7 @@ If too many entries are selected (e.g. all but one in a large directory), chance
 > [!IMPORTANT]
 > Humans consider dates, when they worked on a file, not when a backup is done. As backups are typically done during the night, often past midnight, all backups performed between 12am and 6am are considered to contain the state of the previous date and displayed accordingly. Tooltips reveal the true backup times and dates.
 
-After selecting the wanted items, one should select the backup date that should be used for restoration and start the process. Back on the entry page the restoration process will show up in the event log.
+After selecting the wanted items, one should select the backup date that should be used for restoration and start the process. Back on the entry page the restoration process will show up in the event log, where the requester (and administrators or other users allowed to restore from that backup) can cancel it while it is queued or running.
 
 When the process is finished, the restored entries will show up within the configured restore path in `BACKUP-DATE-TIME/USER-REQUEST`, for example `2024-05-02-031500/alice-3fa94c1e/`. Every restore request gets its own folder, so two restores from the same backup never overwrite each other. The entry in the event log shows the full path. It is up to the administrator to [remove leftover restoration directories](#Cleanup-restore-directories).
 
@@ -195,7 +199,7 @@ When the process is finished, the restored entries will show up within the confi
 
 - Files are considered to be different, if their sizes or modification times differ. borg-webgui does not check any checksums, because extracting those slows down `borg list` significantly.
 
-- `borg extract` is still a relatively slow operation. Requests are queued and processed one at a time. Future changes in borg might help, as the used `pp` and `pf` patterns could be optimized easier than others, but that requires changes to the borg archive structure.
+- `borg extract` is still a relatively slow operation. Requests are queued and processed one at a time per repository. Future changes in borg might help, as the used `pp` and `pf` patterns could be optimized easier than others, but that requires changes to the borg archive structure.
 
 
 ## Bugs
