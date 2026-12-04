@@ -37,17 +37,24 @@ async function refresh () {
     document.getElementById ('admin-content').hidden = false;
     for (const form of document.forms) if (page !== 'backups' && !form.dataset.editing && field (form, 'id')?.value === '') form.dataset.revision = configuration.revision;
     if (page === 'backups') {
-        runs = configuration.runs;
+        runs = mergeRuns (configuration.runs);
         renderBackups (); credentialOptions (); renderHistoryFilter ();
         if (destinations.length) renderDestinationActions ();
         if (view === 'history') renderHistory ();
     }
-    else { renderUsers (); renderCredentials (); }
+    else {
+        renderUsers (); renderCredentials ();
+        audit = await request ('/audit?limit=' + auditPageSize);
+        moreAudit = audit.length >= auditPageSize;
+        renderAudit ();
+    }
 }
 let sourceId;
 let destinationIndex = 0;
 let destinations = [];
 let runs = [];
+/** The server may hold runs older than the ones loaded. */
+let moreRuns = false;
 let historyPage = 0;
 let watchedRun;
 let watchVersion = 0;
@@ -57,6 +64,7 @@ let polling = false;
 const runActive = run => run.state === 'queued' || run.state === 'waiting' || run.state === 'running';
 const sourceKey = backup => backup.sourceId ?? backup.id;
 const historyPageSize = 12;
+const runPageSize = 100;
 const backupForm = () => document.getElementById ('backup-form');
 
 function sourceGroups () {
@@ -83,7 +91,8 @@ function destinationValues () {
         id: value ('id').trim (), name: value ('name').trim (), enabled: checked ('enabled'), repository: value ('repository').trim (),
         credentialId: value ('credentialId') || undefined,
         schedule: { frequency: value ('frequency'), timezone: value ('timezone').trim (), times: values (value ('times')),
-            weekdays: [...document.querySelectorAll ('#weekdays input:checked')].map (node => Number (node.value)), monthdays: values (value ('monthdays')).map (Number) },
+            weekdays: [...document.querySelectorAll ('#weekdays input:checked')].map (node => Number (node.value)), monthdays: values (value ('monthdays')).map (Number),
+            catchUpHours: Number (value ('catchUpHours')) },
         templates: [...document.querySelectorAll ('#templates input:checked')].map (node => node.value), exclusions: lines (value ('exclusions')),
         retention: { enabled: checked ('retentionEnabled'), daily: Number (value ('daily')), weekly: Number (value ('weekly')), monthly: Number (value ('monthly')), yearly: Number (value ('yearly')) },
         compact: checked ('compact'), compression: value ('compression'), oneFileSystem: checked ('oneFileSystem'),
@@ -95,7 +104,7 @@ function defaultDestination () {
         id: '', name: '', repository: '', enabled: false, compression: 'lz4', timeoutMinutes: 720, restoreDirectory: './restore',
         oneFileSystem: true, excludeCaches: true, index: true, compact: false, exclusions: [],
         templates: ['linux', 'caches', 'trash', 'webgui'],
-        schedule: { frequency: 'daily', timezone: configuration.serverTimezone, times: ['03:00'], monthdays: [1], weekdays: [1, 2, 3, 4, 5, 6, 7] },
+        schedule: { frequency: 'daily', timezone: configuration.serverTimezone, times: ['03:00'], monthdays: [1], weekdays: [1, 2, 3, 4, 5, 6, 7], catchUpHours: 0 },
         retention: { enabled: true, daily: 14, weekly: 8, monthly: 24, yearly: 10 }
     };
 }
@@ -158,6 +167,7 @@ function loadDestination (index) {
     for (const name of ['frequency', 'timezone']) field (form, name).value = draft.schedule[name];
     field (form, 'times').value = draft.schedule.times.join (', ');
     field (form, 'monthdays').value = draft.schedule.monthdays.join (', ');
+    field (form, 'catchUpHours').value = draft.schedule.catchUpHours ?? 0;
     for (const input of document.querySelectorAll ('#weekdays input')) input.checked = draft.schedule.weekdays.includes (Number (input.value));
     for (const input of document.querySelectorAll ('#templates input')) input.checked = draft.templates.includes (input.value);
     field (form, 'retentionEnabled').checked = draft.retention.enabled;
@@ -268,6 +278,23 @@ function duration (run) {
     if (seconds >= 3600) return Math.floor (seconds / 3600) + 'h ' + Math.floor ((seconds % 3600) / 60) + 'm';
     return seconds >= 60 ? Math.floor (seconds / 60) + 'm ' + (seconds % 60) + 's' : seconds + 's';
 }
+/** Polled pages replace the newest runs; older runs already shown (or loaded with Older) are kept. */
+function mergeRuns (latest) {
+    const from = latest[0]?.queuedAt;
+    const older = runs.filter (run => from !== undefined && run.queuedAt < from);
+    if (!older.length) moreRuns = latest.length >= runPageSize;
+    return [...older, ...latest];
+}
+async function loadOlderRuns () {
+    const page = await request ('/runs?limit=' + runPageSize + '&before=' + encodeURIComponent (runs[0].queuedAt));
+    moreRuns = page.length >= runPageSize;
+    runs = [...page, ...runs];
+    renderHistoryFilter ();
+}
+function origin (run) {
+    if (run.action === 'initialize') return 'Repository initialization';
+    return ({ scheduled: 'Scheduled', 'catch-up': 'Catch-up' })[run.origin] ?? 'Manual';
+}
 function runState (state) {
     return ({ done: 'Succeeded', error: 'Failed', warning: 'Warning', queued: 'Queued', waiting: 'Waiting', running: 'Running', cancelled: 'Cancelled', interrupted: 'Interrupted', skipped: 'Skipped' })[state] ?? state;
 }
@@ -276,7 +303,7 @@ function renderHistory () {
     const filtered = runs.filter (run => !destination || run.backupId === destination);
     const count = Math.ceil (filtered.length / historyPageSize);
     historyPage = Math.min (historyPage, Math.max (0, count - 1));
-    const completed = filtered.filter (run => run.action === 'backup' && !runActive (run));
+    const completed = filtered.filter (run => run.action === 'backup' && !runActive (run) && run.state !== 'skipped');
     const stored = completed.flatMap (run => run.statistics?.deduplicatedBytes === undefined ? [] : [run.statistics.deduplicatedBytes]);
     const metrics = document.getElementById ('history-metrics');
     metrics.replaceChildren ();
@@ -294,7 +321,7 @@ function renderHistory () {
             element ('strong', run.destinationName ?? run.backupId, dest);
             element ('small', run.sourceName ?? run.backupId, dest);
             const time = element ('td', stamp (run.startedAt ?? run.queuedAt), row);
-            element ('small', run.action === 'initialize' ? 'Repository initialization' : run.origin === 'scheduled' ? 'Scheduled' : 'Manual', time);
+            element ('small', origin (run), time);
             const state = element ('td', undefined, row);
             element ('span', runState (run.state), state, { className: 'status ' + run.state, title: run.message });
             // Delayed runs say why, without hovering: which job holds the repository, or what is ahead in the queue.
@@ -308,16 +335,17 @@ function renderHistory () {
             if (run.statistics?.compressedBytes !== undefined) element ('small', bytes (run.statistics.compressedBytes) + ' compressed', stats);
             if (run.statistics?.deduplicatedBytes !== undefined) element ('small', bytes (run.statistics.deduplicatedBytes) + ' deduplicated', stats);
             const actions = element ('div', undefined, element ('td', undefined, row), { className: 'actions' });
-            button (actions, runActive (run) ? 'Watch' : 'View log', () => watchRun (run.id));
+            // Missed and skipped slots never ran, so they have no output.
+            if (run.archive) button (actions, runActive (run) ? 'Watch' : 'View log', () => watchRun (run.id));
             if (runActive (run)) button (actions, 'Cancel', async () => {
                 if (!confirm ('Cancel this backup run?')) return;
                 await request ('/runs/' + encodeURIComponent (run.id) + '/cancel', 'POST', {}); await pollRuns ();
             });
         }
     }
-    document.getElementById ('history-pagination').hidden = count < 2;
+    document.getElementById ('history-pagination').hidden = count < 2 && !moreRuns;
     document.getElementById ('newer-runs').disabled = historyPage === 0;
-    document.getElementById ('older-runs').disabled = historyPage + 1 >= count;
+    document.getElementById ('older-runs').disabled = historyPage + 1 >= count && !moreRuns;
     document.getElementById ('run-page').textContent = 'Page ' + (historyPage + 1) + ' of ' + count;
 }
 function showView (name) {
@@ -355,7 +383,7 @@ async function updateOutput () {
     }
     const version = ++watchVersion;
     const url = '/runs/' + encodeURIComponent (run.id);
-    document.getElementById ('output-title').textContent = run.archive;
+    document.getElementById ('output-title').textContent = run.archive ?? run.destinationName ?? run.backupId;
     const status = document.getElementById ('output-status');
     const state = runState (run.state);
     status.textContent = run.message === state ? state : state + ' · ' + run.message;
@@ -380,7 +408,7 @@ async function pollRuns () {
     polling = true;
     try {
         const previous = runs.find (run => run.id === watchedRun);
-        const next = await request ('/runs');
+        const next = mergeRuns (await request ('/runs'));
         const runsChanged = JSON.stringify (next) !== JSON.stringify (runs);
         const scheduleElapsed = Object.values (configuration.nextRuns).some (time => time && Date.parse (time) <= Date.now ());
         if (runsChanged) {
@@ -430,7 +458,18 @@ function initializeBackups () {
     });
     document.getElementById ('history-filter').addEventListener ('change', () => { historyPage = 0; renderHistory (); });
     document.getElementById ('newer-runs').addEventListener ('click', () => { historyPage--; renderHistory (); });
-    document.getElementById ('older-runs').addEventListener ('click', () => { historyPage++; renderHistory (); });
+    document.getElementById ('older-runs').addEventListener ('click', event => {
+        // Past the loaded runs, fetch the next page; renderHistory then decides whether Older stays enabled.
+        void (async () => {
+            const destination = document.getElementById ('history-filter').value;
+            const shown = runs.filter (run => !destination || run.backupId === destination).length;
+            if ((historyPage + 1) * historyPageSize >= shown) {
+                event.target.disabled = true; message ('');
+                try { await loadOlderRuns (); } catch (error) { message (error.message, true); }
+            }
+            historyPage++; renderHistory ();
+        }) ();
+    });
     document.getElementById ('close-output').addEventListener ('click', () => {
         watchedRun = undefined; watchVersion++;
         document.getElementById ('run-output').hidden = true;
@@ -479,6 +518,25 @@ function initializeBackups () {
     });
     setInterval (() => { if (!document.hidden) void pollRuns ().catch (error => { message (error.message, true); }); }, 3000);
 }
+let audit = [];
+let moreAudit = false;
+const auditPageSize = 100;
+function auditDetail (detail) {
+    const text = value => Array.isArray (value) ? value.join (', ') || '—' : typeof value === 'boolean' ? (value ? 'yes' : 'no') : String (value);
+    return Object.entries (detail).filter (([, value]) => value !== null).map (([key, value]) => key + ': ' + text (value)).join ('; ');
+}
+function renderAudit () {
+    const root = document.getElementById ('audit-list');
+    if (!audit.length) { root.replaceChildren (); element ('p', 'No entries.', root, { className: 'empty' }); }
+    else {
+        const body = table (root, ['Time', 'User', 'Action', 'Target', 'Details']);
+        for (const entry of audit.slice ().reverse ()) {
+            const row = element ('tr', undefined, body);
+            for (const value of [stamp (entry.at), entry.user, entry.action, entry.target, auditDetail (entry.detail)]) element ('td', value, row);
+        }
+    }
+    document.getElementById ('older-audit').hidden = !moreAudit;
+}
 function renderUsers () {
     const body = table (document.getElementById ('user-list'), ['User', 'Access', 'Actions']);
     for (const user of configuration.users) {
@@ -526,6 +584,10 @@ async function initialize () {
         else {
             editUser (); editCredential ();
             document.getElementById ('new-user').addEventListener ('click', () => { editUser (); }); document.getElementById ('new-credential').addEventListener ('click', () => { editCredential (); });
+            document.getElementById ('older-audit').addEventListener ('click', event => { void perform (event.target, async () => {
+                const page = await request ('/audit?limit=' + auditPageSize + '&before=' + encodeURIComponent (audit[0].at));
+                moreAudit = page.length >= auditPageSize; audit = [...page, ...audit]; renderAudit ();
+            }); });
             const users = document.getElementById ('user-form'); const credentials = document.getElementById ('credential-form');
             users.addEventListener ('submit', event => { event.preventDefault (); void perform (users.querySelector ('button[type=submit]'), async () => {
                 const grants = [...document.querySelectorAll ('.grant')].map (row => ({ backup: row.dataset.backup, ...Object.fromEntries ([...row.querySelectorAll ('input')].map (input => [input.dataset.right, input.checked])) })).filter (grant => grant.browse || grant.restore || grant.run);

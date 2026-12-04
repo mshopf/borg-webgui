@@ -76,7 +76,10 @@
                                 <label>Frequency<select name="frequency"><option value="daily">Daily</option><option value="weekly">Selected weekdays</option><option value="monthly">Selected month days</option></select></label>
                                 <label>Run times<input name="times" required value="03:00" placeholder="03:00, 15:30"><small>24-hour times, separated by commas.</small></label>
                             </div>
-                            <label>Timezone<input name="timezone" required list="timezones"><datalist id="timezones"></datalist></label>
+                            <div class="row">
+                                <label>Timezone<input name="timezone" required list="timezones"><datalist id="timezones"></datalist></label>
+                                <label>Catch-up window (hours)<input name="catchUpHours" type="number" min="0" max="48" value="0" required><small>After a restart, run the latest missed slot once if it is at most this old. 0 = off.</small></label>
+                            </div>
                             <div id="weekdays" hidden class="row"></div>
                             <label id="monthdays-label" hidden>Days of month<input name="monthdays" value="1" placeholder="1, 15, 31"></label>
                         </fieldset>

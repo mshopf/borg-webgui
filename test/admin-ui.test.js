@@ -12,6 +12,8 @@ async function page (t, name) {
     const config = { revision: 0, backups: [], users: [{ id: 'admin', enabled: true, admin: true, grants: [] }], credentials: [{ id: 'key', name: 'Repository', hasPassphrase: true }], templates: exclusionTemplates, nextRuns: {}, runs: [], serverTimezone: 'Europe/Berlin', legacyBackups: ['legacy'] };
     const requests = [];
     const outputs = new Map ();
+    const audit = [];
+    const olderRuns = [];
     let poll;
     dom.window.setInterval = callback => { poll = callback; };
     dom.window.confirm = () => true;
@@ -22,6 +24,11 @@ async function page (t, name) {
         let value = {};
         if (url.endsWith ('/configuration')) value = config;
         else if (url.endsWith ('/runs')) value = config.runs;
+        else if (url.includes ('/runs?')) value = olderRuns.filter (run => run.queuedAt < new URL (url, 'http://localhost').searchParams.get ('before'));
+        else if (url.includes ('/audit?')) {
+            const query = new URL (url, 'http://localhost').searchParams;
+            value = audit.filter (entry => !query.has ('before') || entry.at < query.get ('before')).slice (-Number (query.get ('limit')));
+        }
         else if (url.endsWith ('/output')) value = outputs.get (url.split ('/').at (-2)) ?? { text: '', available: false, truncated: false };
         else if (url.endsWith ('/run')) {
             value = { id: 'live', backupId: url.split ('/').at (-2), action: 'backup', origin: 'manual', archive: 'live-archive', state: 'running', message: 'Running' };
@@ -42,7 +49,7 @@ async function page (t, name) {
     };
     dom.window.eval (script); await settle ();
     assert.equal (dom.window.document.getElementById ('admin-content').hidden, false);
-    return { window: dom.window, doc: dom.window.document, requests, config, outputs, poll };
+    return { window: dom.window, doc: dom.window.document, requests, config, outputs, poll, audit, olderRuns };
 }
 
 test ('backup admin edits schedules/exclusions and saves local or pull configurations', async t => {
@@ -222,4 +229,96 @@ test ('run history shows the waiting reason of a delayed run', async t => {
     assert.ok ([...doc.querySelectorAll ('#run-list button')].some (button => button.textContent === 'Cancel'));
     assert.match (doc.getElementById ('overview-metrics').textContent, /Active runs1/);
     void window;
+});
+
+async function mainPage (t, status, requests = []) {
+    const dom = new JSDOM (fs.readFileSync (require.resolve ('../public/index.html'), 'utf8'), { url: 'http://localhost/', runScripts: 'outside-only' });
+    t.after (() => dom.window.close ());
+    dom.window.confirm = () => true;
+    dom.window.fetch = async (url, options) => {
+        requests.push ({ url, options });
+        return { ok: true, json: async () => url.includes ('/cancel') ? { cancelled: true } : structuredClone (status) };
+    };
+    dom.window.eval (fs.readFileSync (require.resolve ('../public/index.js'), 'utf8'));
+    dom.window.fetch_status (); await settle ();
+    return dom.window.document;
+}
+
+test ('main page cancels restores the user may cancel and shows missed, skipped and catch-up runs', async t => {
+    const requests = [];
+    const restore = (id, handle, state, cancellable) => ({ id, handle, state, cancellable, archive: '2026-12-01-030000', short: 'etc/...', info: state, tschedule: 1, texecute: null, tfinish: null });
+    const doc = await mainPage (t, { admin: false, backups: {}, scheduled: [], state: [restore ('r-1', 'aaaa0001', 'run', true), restore ('r-2', 'aaaa0002', 'wait', false), restore ('r-3', 'aaaa0003', 'cancelled', false)],
+        backupRuns: [
+            { id: 'm', backupId: 'web', destinationName: 'Local', state: 'skipped', origin: 'scheduled', message: 'Missed: the server was not running at 03:00 (UTC)' },
+            { id: 'c', backupId: 'web', destinationName: 'Local', archive: 'web-2026-12-04-050000', state: 'done', origin: 'catch-up', message: 'Backup operation finished' }] }, requests);
+    const entries = [...doc.querySelectorAll ('#state li')];
+    assert.equal (entries[0].querySelector ('.entry').className, 'entry cancelled');
+    assert.deepEqual (entries.map (entry => entry.querySelectorAll ('button').length), [0, 0, 1]);
+    entries[2].querySelector ('button').click (); await settle ();
+    const cancel = requests.find (request => request.url === '/api/restores/r-1/cancel');
+    assert.equal (cancel.options.method, 'POST');
+    assert.equal (cancel.options.headers['Content-Type'], 'application/json');
+    const runs = [...doc.querySelectorAll ('#backup-runs p')];
+    assert.match (runs[0].textContent, /^Local \(catch-up\): Succeeded/);
+    assert.match (runs[1].textContent, /^Local: Skipped — Missed: the server was not running at 03:00 \(UTC\)/);
+    assert.deepEqual (runs.map (row => row.querySelectorAll ('a').length), [1, 0]);
+});
+
+test ('run history labels catch-up runs, explains missed slots and loads older pages from the server', async t => {
+    const { window, doc, config, olderRuns, requests } = await page (t, 'backups');
+    const run = (index, extra) => ({ id: 'run-' + index, backupId: 'web', destinationName: 'Local', sourceName: 'Web', archive: 'web-' + index, action: 'backup', origin: 'scheduled',
+        state: 'done', message: 'Backup operation finished', queuedAt: new Date (Date.parse ('2026-11-01T03:00:00Z') + index * 3600000).toISOString (), ...extra });
+    for (let index = 100; index < 200; index++) config.runs.push (run (index));
+    config.runs.push (run (200, { origin: 'catch-up', message: 'Catch-up for 03:00' }), run (201, { state: 'skipped', archive: undefined, message: 'Missed: the server was not running at 03:00 (UTC)' }));
+    for (let index = 90; index < 100; index++) olderRuns.push (run (index));
+    doc.getElementById ('refresh').click (); await settle ();
+    [...doc.querySelectorAll ('[data-view]')].find (button => button.dataset.view === 'history').click (); await settle ();
+    const rows = [...doc.querySelectorAll ('#run-list tbody tr')];
+    assert.match (rows[0].textContent, /Scheduled.*Skipped.*Missed: the server was not running at 03:00 \(UTC\)/);
+    assert.equal (rows[0].querySelectorAll ('button').length, 0);
+    assert.match (rows[1].querySelector ('td:nth-child(2) small').textContent, /^Catch-up$/);
+    assert.match (doc.getElementById ('history-metrics').textContent, /Completed backups101/);
+    const older = doc.getElementById ('older-runs');
+    for (let page = 1; page < 9; page++) { older.click (); await settle (); }
+    assert.equal (requests.some (request => request.url.includes ('/runs?')), false);
+    older.click (); await settle ();
+    const fetched = requests.find (request => request.url.includes ('/runs?'));
+    assert.match (fetched.url, /limit=100&before=2026-11-05T07%3A00%3A00.000Z$/);
+    assert.match (doc.getElementById ('run-page').textContent, /Page 10 of 10/);
+    const last = [...doc.querySelectorAll ('#run-list tbody tr')];
+    assert.equal (last.length, 112 - 9 * 12);
+    assert.match (last.at (-1).textContent, new RegExp ('^LocalWeb' + new Date ('2026-11-04T21:00:00Z').toLocaleString ().replace (/[.*+?^${}()|[\]\\]/g, '\\$&')));
+    assert.equal (older.disabled, true);
+    void window;
+});
+
+test ('destination schedules keep their catch-up window', async t => {
+    const { window, doc, requests, config } = await page (t, 'backups');
+    config.backups.push (backupSchema.parse ({ id: 'web', name: 'Local', sourceId: 'files', sourceName: 'Files', mode: 'local', repository: '/repo', sources: ['/srv'],
+        schedule: { timezone: 'UTC', times: ['03:00'], catchUpHours: 6 } }));
+    doc.getElementById ('refresh').click (); await settle ();
+    doc.querySelector ('.source-card').click ();
+    const form = doc.getElementById ('backup-form');
+    assert.equal (form.elements.namedItem ('catchUpHours').value, '6');
+    form.elements.namedItem ('catchUpHours').value = '12';
+    form.dispatchEvent (new window.Event ('submit', { cancelable: true })); await settle ();
+    assert.equal (requests.filter (item => item.options.method === 'PUT').at (-1).body.destinations[0].schedule.catchUpHours, 12);
+});
+
+test ('access page lists the newest audit entries first and loads older ones', async t => {
+    const { doc, audit, requests } = await page (t, 'access');
+    audit.push ({ id: 1, at: '2026-12-01T10:00:00.000Z', user: 'admin', action: 'user.save', target: 'alice', detail: { created: true, passwordChanged: true, grantsAdded: ['web: browse'], grantsRemoved: [] } });
+    for (let id = 2; id <= 100; id++) audit.push ({ id, at: new Date (Date.parse ('2026-12-02T00:00:00Z') + id * 60000).toISOString (), user: 'alice', action: 'restore.request', target: 'web', detail: { paths: 3, firstPath: 'etc/hosts' } });
+    audit.push ({ id: 101, at: '2026-12-03T10:00:00.000Z', user: 'admin', action: 'credential.save', target: 'key', detail: { passphraseChanged: false, sshIdentityFile: null } });
+    doc.getElementById ('refresh').click (); await settle ();
+    const rows = () => [...doc.querySelectorAll ('#audit-list tbody tr')].map (row => [...row.children].slice (1).map (cell => cell.textContent));
+    assert.equal (rows ().length, 100);
+    assert.deepEqual (rows ().slice (0, 2), [['admin', 'credential.save', 'key', 'passphraseChanged: no'], ['alice', 'restore.request', 'web', 'paths: 3; firstPath: etc/hosts']]);
+    const more = doc.getElementById ('older-audit');
+    assert.equal (more.hidden, false);
+    more.click (); await settle ();
+    assert.match (requests.at (-1).url, /\/audit\?limit=100&before=2026-12-02T00%3A02%3A00.000Z$/);
+    assert.equal (rows ().length, 101);
+    assert.deepEqual (rows ().at (-1), ['admin', 'user.save', 'alice', 'created: yes; passwordChanged: yes; grantsAdded: web: browse; grantsRemoved: —']);
+    assert.equal (more.hidden, true);
 });

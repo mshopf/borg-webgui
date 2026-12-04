@@ -58,12 +58,28 @@ async function update_state (state) {
         if (e.handle != null) {
             html += `<a href="log/${escapeHtml(e.handle)}.log"><b>${escapeHtml(e.handle)}</b></a> `;
         }
-        html += `(${escapeHtml(e.archive)}): ${escapeHtml(e.short)}</div></div></li>`;
+        html += `(${escapeHtml(e.archive)}): ${escapeHtml(e.short)}`;
+        if (e.cancellable && e.id) {
+            html += ` <button type=button data-cancel="${escapeHtml(e.id)}">Cancel</button>`;
+        }
+        html += '</div></div></li>';
     }
     if (state.length == 0) {
         html += '<li>None</li>'
     }
     html_state.innerHTML = html+'</ul>';
+    for (const button of html_state.querySelectorAll ('[data-cancel]')) {
+        button.addEventListener ('click', async () => {
+            if (!confirm ('Cancel this restore?')) return;
+            button.disabled = true;
+            try {
+                const response = await fetch ('/api/restores/' + encodeURIComponent (button.dataset.cancel) + '/cancel', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' });
+                const result = await response.json ();
+                if (!response.ok) throw Error (result.error);
+                fetch_status ();
+            } catch (error) { alert (error.message); button.disabled = false; }
+        });
+    }
 }
 
 const runStates = { queued: 'Queued', waiting: 'Waiting', running: 'Running', done: 'Succeeded', warning: 'Warning', error: 'Failed', cancelled: 'Cancelled', interrupted: 'Interrupted', skipped: 'Skipped' };
@@ -95,9 +111,13 @@ function update_scheduled (backups, runs) {
         const label = run.destinationName ? (run.sourceName ? run.sourceName + ' to ' : '') + run.destinationName : run.backupId;
         const since = run.state !== 'waiting' ? '' : (run.waitingSince ? ' (since ' + new Date (run.waitingSince).toLocaleTimeString () + ')' : '') +
             (run.retryAt ? ' — next attempt ' + new Date (run.retryAt).toLocaleTimeString () : '');
-        row.textContent = label + ': ' + (runStates[run.state] ?? run.state) + ' — ' + run.message + since + ' ';
+        row.textContent = label + (run.origin === 'catch-up' ? ' (catch-up)' : '') + ': ' + (runStates[run.state] ?? run.state) + ' — ' + run.message + since + ' ';
         if (['queued', 'waiting'].includes (run.state)) row.className = 'waiting';
-        const link = document.createElement ('a'); link.textContent = 'Log'; link.href = '/api/admin/runs/' + encodeURIComponent (run.id) + '/log'; row.appendChild (link); log.appendChild (row);
+        // Missed and skipped slots never ran, so they have no log.
+        if (run.archive) {
+            const link = document.createElement ('a'); link.textContent = 'Log'; link.href = '/api/admin/runs/' + encodeURIComponent (run.id) + '/log'; row.appendChild (link);
+        }
+        log.appendChild (row);
         if (['queued', 'waiting', 'running'].includes (run.state)) {
             const cancel = document.createElement ('button'); cancel.type = 'button'; cancel.textContent = 'Cancel';
             cancel.addEventListener ('click', async () => {
