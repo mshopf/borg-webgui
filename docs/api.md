@@ -36,7 +36,7 @@ the entry for `*`. Levels are cumulative; administrators have every level everyw
 | `browse` | See the source in the overview, its archives, directory listings, schedule and backup/index jobs (state, statistics, stages) |
 | `restore` | + request restores, see all restores of the source, cancel them and read their logs |
 | `operate` | + start and cancel backups and index refreshes, read their logs |
-| administrator | + `/api/admin`, repository initializations and their jobs |
+| administrator | + `/api/admin`, repository initializations, checks and compactions and their jobs |
 
 The requester of a restore can always see it, cancel it and read its log. Routes that
 take a destination ID check the level of the destination's source; an ID that is not
@@ -83,17 +83,21 @@ and `*` to levels, e.g. `{ "*": "browse", "fileserver": "restore" }`.
   }],
   "attention": [{
     "level": "error",                         // "error" first, then "warning"
-    "kind": "failed",                         // "failed" | "missed" | "stale"
+    "kind": "failed",                         // see below
     "message": "File server → Local array: the last run failed",
     "detail": "Backup operation failed; see log",
-    "target": { "sourceId": "fileserver", "destinationId": "fileserver-local", "jobId": "…" },
-    "actions": ["run", "log"]                 // what this user may do: run the destination, read the job's log
+    "target": { "sourceId": "fileserver", "destinationId": "fileserver-local", "jobId": "…" },   // repository items: { "repositoryId", "jobId"? }
+    "actions": ["run", "log"]                 // what this user may do: run the destination, read the job's log, "check" the repository, "key-export"
   }],
   "restores": [ /* the 10 newest restores the user may see, newest first, as jobs */ ],
   "repositories": [{                          // administrators only
     "id", "name", "location", "credential",   // credential ID or null
     "hasPassphrase": true, "borgId": "5d17…", // borgId null until a backup reported it
     "maintenance": { "compact": "never", "checkEveryDays": 0, "verifyData": false }, "keyExportedAt": null,
+    "lastCheckAt": "2026-12-01T05:42:10.000Z", "lastCheckResult": "ok",   // "ok" | "failed" | null (never checked)
+    "lastCheckJob": "…",                      // the job of the last check, or null
+    "sizeBytes": 812345678901, "sizeAt": "…", // deduplicated size of all archives, from the last backup's `borg create --json`; null before
+    "freeBytes": 1234567890, "totalBytes": 4000000000000, "spaceAt": "…",   // local repositories: their file system, read every 10 minutes; else null
     "destinations": [{ "id": "fileserver-local", "sourceId": "fileserver" }],
     "lock": { "holders": ["backup File server to Local array (create archive)"], "waiting": [] }
   }]
@@ -104,11 +108,18 @@ Day status: `running` (a job is active), else the best outcome of the day: `ok` 
 successful run, even after a failure), `warning` (exit code 1), `failed` (error,
 interrupted or cancelled), `missed` (only skipped or missed slots), `none`.
 
-Attention items: `failed` when the newest finished run ended with an error, was
-interrupted or timed out; `missed` when the newest job is a missed or skipped slot;
-`stale` when an enabled destination had no successful run for `stale_hours`
-(`server.json`, default 36) — counted from its last success, or from when the
-scheduler first saw it.
+Attention items of destinations: `failed` (error) when the newest finished run ended
+with an error, was interrupted or timed out; `missed` when the newest job is a missed or
+skipped slot; `stale` when an enabled destination had no successful run for
+`stale_hours` (`server.json`, default 36) — counted from its last success, or from when
+the scheduler first saw it.
+
+Attention items of repositories, for administrators only: `check-failed` (error) when
+the last check failed or found problems; `check-overdue` when `checkEveryDays` passed by
+more than a day since the last check (or since checks were enabled) and no check is
+active; `low-disk` when a local repository's file system has less than
+`low_disk_percent` (`server.json`, default 10) free; `key-not-exported` when the
+repository's credential has a passphrase and its key was never exported.
 
 ## Browsing and restoring
 
@@ -137,14 +148,14 @@ destinations and `backupRuns` (jobs).
 
 ## Jobs
 
-Backups, index refreshes (external sources), repository initializations and restores
-are jobs:
+Backups, index refreshes (external sources), repository initializations, checks and
+compactions, and restores are jobs:
 
 ```jsonc
 {
-  "id": "6f1c…", "kind": "backup",           // "backup" | "index" | "initialize" | "restore"
+  "id": "6f1c…", "kind": "backup",           // "backup" | "index" | "initialize" | "check" | "compact" | "restore"
   "destinationId": "fileserver-local",        // backup, index, restore
-  "repositoryId": "local-array",              // initialize
+  "repositoryId": "local-array",              // initialize, check, compact
   "sourceId": "fileserver", "sourceName": "File server", "destinationName": "Local array",
   "archive": "fileserver-local-2026-12-04-020000",   // backups only
   "origin": "scheduled",                      // "manual" | "scheduled" | "catch-up"
@@ -157,6 +168,7 @@ are jobs:
   "statistics": { "originalBytes", "compressedBytes", "deduplicatedBytes", "files" },
   "progress": { "files", "originalBytes", "compressedBytes", "deduplicatedBytes", "path", "updatedAt", "expectedFiles", "percent" },  // while a backup runs
   "stages": [{ "name": "create", "startedAt": "…", "finishedAt": "…", "exitCode": 0 }],
+  "details": { "verifyData": true },          // checks: whether data was verified
   "restore": { "handle": "3fa94c1e", "archive": "2026-12-01-030000", "paths": 2, "firstPath": "etc/hosts", "directory": "/restore/…" },  // restores
   "canOperate": true                          // the user may cancel it (while active) and read its log
 }
@@ -165,13 +177,15 @@ are jobs:
 `skipped` jobs are scheduled slots that did not run: missed while the server was
 stopped, or skipped because the previous run was still active or the repository was
 still in use at the next slot. They have no log. `interrupted` jobs were active when
-the server stopped.
+the server stopped. A check whose Borg reports problems (exit code 1) ends as `error`
+("Repository check found problems; see log"). Scheduled checks and compactions have
+`origin: "scheduled"`.
 
 | Route | Level | Result |
 | --- | --- | --- |
-| `GET /api/jobs?kind=K1,K2&destination=ID&before=TIME&limit=N` | as the job | the newest `limit` (1–500, default 100) visible jobs queued before `before`, oldest first; without `before` also every active one |
+| `GET /api/jobs?kind=K1,K2&destination=ID&before=TIME&limit=N` | as the job | the newest `limit` (1–500, default 100) visible jobs queued before `before`, oldest first; without `before` also every active one. `repository=ID` instead of `destination` selects the initializations, checks and compactions of a repository |
 | `GET /api/jobs/:id` | as the job | the job; `404` when unknown or not visible |
-| `POST /api/jobs/:id/cancel` | operate (backup, index), restore or requester (restore), admin (initialize) | body `{}` → `{ cancelled: true }`; `409` when not active |
+| `POST /api/jobs/:id/cancel` | operate (backup, index), restore or requester (restore), admin (initialize, check, compact) | body `{}` → `{ cancelled: true }`; `409` when not active |
 | `GET /api/jobs/:id/log` | as cancel | the log as `text/plain`; `404` when there is none |
 | `GET /api/jobs/:id/log/stream` | as cancel | Server-Sent Events: `output` `{ text, truncated, available }` (the last 64 KiB), then `append` `{ text }`, then `end` `{ state }` when the job has finished |
 | `POST /api/destinations/:id/run` | operate | body `{}` → `202` the queued job (a backup, or an index refresh for external sources); `409` when one is already queued or running |
@@ -179,7 +193,8 @@ the server stopped.
 
 Pages continue with `before` = the `queuedAt` of the oldest job received; jobs sharing
 that time are always delivered together. Backup, index and initialization jobs run one
-at a time; a queued one says which job it waits for in `message`.
+at a time, and so do checks and compactions, beside them; a queued one says which job
+it waits for in `message`.
 
 ## Event stream
 
@@ -267,18 +282,28 @@ indexes and logs stay.
 { "id": "local-array", "name": "Local array", "location": "/backup/borg/fileserver",   // path (relative to the server) or Borg SSH address
   "credential": "local-key",                  // optional
   "borgId": "5d17…",                          // recorded from Borg; send it back unchanged, or null to clear it
-  "maintenance": { "compact": "never", "checkEveryDays": 0, "verifyData": false },   // compact: never | after-prune
-  "keyExportedAt": null }
+  "maintenance": { "compact": "never", "checkEveryDays": 0, "verifyData": false },   // compact: never | after-prune | weekly
+  "keyExportedAt": null }                     // set by the key export; cleared when the location changes
 ```
 
 `borgId` is recorded from the first successful backup. A later backup that finds
 another repository at the location fails before pruning ("the repository at … is not
 the one this definition was created for"). Changing `location` clears it. Changing the
-location or credential while a job of the repository is active is `409`; deleting a
-repository used by a destination is `409`.
+location or credential while a job of the repository (a backup into it, an
+initialization, check or compaction) is active is `409`; deleting a repository used by
+a destination, or with an active job, is `409`.
 
-`POST /api/admin/repositories/:id/initialize` `{}` → `202` an `initialize` job: `borg
-init --encryption repokey-blake2`; the credential must have a passphrase.
+`maintenance`: `checkEveryDays` (0–3650, 0 = off) runs `borg check` (with `--verify-data`
+when `verifyData`) at the maintenance time (`maintenance_time` in `server.json`, default
+`05:00` server time) once that many calendar days passed since the last check started;
+`compact: "weekly"` runs `borg compact` at the maintenance time on Sundays,
+`"after-prune"` after every prune of a backup into it.
+
+| Route | Body | Result |
+| --- | --- | --- |
+| `POST /api/admin/repositories/:id/initialize` | `{}` | `202` an `initialize` job: `borg init --encryption repokey-blake2`; the credential must have a passphrase |
+| `POST /api/admin/repositories/:id/check` | `{ verifyData? }` | `202` a `check` job (default: the repository's `verifyData`); `409` when a check is active |
+| `POST /api/admin/repositories/:id/key-export` | `{}` | `200` the output of `borg key export` as `ID.key` (`text/plain` attachment) and sets `keyExportedAt`; `409` with Borg's message when it fails (e.g. an unencrypted repository) |
 
 **Credential**
 
@@ -324,7 +349,8 @@ and, for local sources, every absolute repository location (`pp:`).
 | `repository.save`, `repository.delete` | created, location, credential, whether the Borg ID was cleared |
 | `credential.save`, `credential.delete` | created, whether the passphrase changed or is set, SSH key file |
 | `user.save`, `user.delete` | created, admin, enabled, access entries added/removed, whether the password changed |
-| `backup.run`, `index.run`, `initialize.run`, `*.cancel` | job ID |
+| `backup.run`, `index.run`, `initialize.run`, `check.run`, `*.cancel` | job ID (checks: `verifyData`) |
+| `repository.key-export` | location, whether it was exported, Borg's message when not |
 | `restore.request`, `restore.cancel` | job ID, handle; archive, number of paths and first path |
 | `session.login`, `session.logout`, `session.failed`, `session.lockout` | client address (method, lockout end) |
 | `config.migrate` (user `system`) | version migrated from, sources, repositories, moved passphrases, legacy trees, conflicts |

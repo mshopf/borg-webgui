@@ -6,6 +6,7 @@ import type { StateStore } from './state-store';
 import type { AccessLevel, ManagedUser } from './management-schema';
 import { permits } from './management-schema';
 import { mayAccessRestore } from './restore';
+import { REPOSITORY_KINDS } from './state-store';
 import type { Job } from './state-store';
 import { LoginThrottle } from './login-throttle';
 import type { EventBus } from './events';
@@ -230,10 +231,10 @@ export class AccessControl {
     }
     /** The source of a job: recorded with it, or that of its destination. */
     jobSource (job: Job): string | undefined { return job.sourceId ?? this.sourceOf (job.target); }
-    /** Backups and index refreshes: browse; restores: the requester or restore; initializations: administrators. */
+    /** Backups and index refreshes: browse; restores: the requester or restore; repository jobs: administrators. */
     mayView (user: ManagedUser, job: Job): boolean {
         if (job.kind === 'restore') return mayAccessRestore (user, job, this.jobSource (job));
-        if (job.kind === 'initialize') return user.enabled && user.admin;
+        if (REPOSITORY_KINDS.includes (job.kind)) return user.enabled && user.admin;
         return permits (user, this.jobSource (job), 'browse');
     }
     /** Cancelling and reading the log: operate for backups and index refreshes, as `mayView` otherwise. */

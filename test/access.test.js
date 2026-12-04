@@ -21,6 +21,7 @@ const { recordIndexRepository } = require ('../dist/backup-index');
 const { managementRouter } = require ('../dist/management-api');
 const { statusRoutes } = require ('../dist/http/status');
 const { overviewRoutes } = require ('../dist/http/overview');
+const { Maintenance } = require ('../dist/maintenance');
 const { browseRoutes } = require ('../dist/http/browse');
 const { restoreRoutes } = require ('../dist/http/restore');
 const { jobRoutes } = require ('../dist/http/jobs');
@@ -78,7 +79,7 @@ async function fixture (t) {
         return 2;
     }, { clock: () => NOW, events });
     const restores = new RestoreQueue (state, locks, { runner: async job => ({ lines: 1, target: job.params.directory }) });
-    const config = () => ({ max_status_entries: 30, max_cache_entries: 100, stale_hours: 36, client_config: {} });
+    const config = () => ({ max_status_entries: 30, max_cache_entries: 100, stale_hours: 36, maintenance_time: '05:00', low_disk_percent: 10, client_config: {} });
     const app = express ();
     app.use (express.json ());
     app.use (logRoutes ({ access, state }));
@@ -86,7 +87,7 @@ async function fixture (t) {
     app.use ('/api', protectMutation);
     app.use ('/api/admin', managementRouter ({ store, service, access, state, onChanged: () => trees.sync () }));
     app.use ('/api', statusRoutes ({ access, config, service, state, store, trees }));
-    app.use ('/api', overviewRoutes ({ access, config, locks, service, state, store, trees, clock: () => NOW }));
+    app.use ('/api', overviewRoutes ({ access, config, locks, maintenance: new Maintenance (store, state, service, { config }), service, state, store, trees, clock: () => NOW }));
     app.use ('/api', browseRoutes ({ access, config, trees }));
     app.use ('/api', restoreRoutes ({ access, restores, state, store, trees }));
     app.use ('/api', jobRoutes ({ access, restores, service, state }));
@@ -173,10 +174,17 @@ test ('every route checks the access level of the source', { timeout: 60000 }, a
     // Administration.
     assert.deepEqual (await statuses (call, '/api/admin/config'), [403, 403, 403, 403, 200]);
     assert.deepEqual (await statuses (call, '/api/admin/audit'), [403, 403, 403, 403, 200]);
+    // The repository does not exist, so Borg cannot export its key.
+    assert.deepEqual (await statuses (call, '/api/admin/repositories/web-repo/key-export', 'POST', {}), [403, 403, 403, 403, 409]);
     // No response contains the passphrase.
     for (const route of ['/api/admin/config', '/api/overview', '/api/jobs', '/api/status']) {
         assert.equal ((await (await call ('admin', route)).text ()).includes ('matrix-repository-secret'), false, route);
     }
+    // Repository checks and their jobs belong to administrators.
+    assert.deepEqual (await statuses (call, '/api/admin/repositories/web-repo/check', 'POST', {}), [403, 403, 403, 403, 202]);
+    const check = state.activeJobs (['check'])[0];
+    assert.deepEqual (await statuses (call, '/api/jobs/' + check.id), [404, 404, 404, 404, 200]);
+    assert.deepEqual (await statuses (call, '/api/jobs/' + check.id + '/cancel', 'POST', {}), [404, 404, 404, 404, 200]);
 });
 
 test ('the overview shows each destination\'s state, 30 days, what needs attention and the latest restores', { timeout: 60000 }, async t => {
@@ -208,8 +216,10 @@ test ('the overview shows each destination\'s state, 30 days, what needs attenti
     assert.equal (overview.sources.find (source => source.id === 'legacy').destinations[0].kind, 'index');
     assert.equal (overview.sources.find (source => source.id === 'mail').destinations[0].archives, null);
     // Failed last run, missed slot, and no success for more than stale_hours; disabled destinations are never stale.
-    assert.deepEqual (overview.attention.map (item => [item.level, item.kind, item.target.destinationId, item.actions]), [
-        ['error', 'failed', 'web-local', ['run', 'log']], ['warning', 'missed', 'web-local', ['run']], ['warning', 'stale', 'web-local', ['run']]]);
+    // Administrators also see that the encrypted repository's key was never exported.
+    assert.deepEqual (overview.attention.map (item => [item.level, item.kind, item.target.destinationId ?? item.target.repositoryId, item.actions]), [
+        ['error', 'failed', 'web-local', ['run', 'log']], ['warning', 'missed', 'web-local', ['run']], ['warning', 'stale', 'web-local', ['run']],
+        ['warning', 'key-not-exported', 'web-repo', ['key-export']]]);
     assert.equal (overview.attention[0].message, 'Web → Local: the last run failed');
     assert.equal (overview.attention[0].detail, 'Backup operation failed; see log');
     assert.equal (overview.attention[0].target.jobId, failure.id);
@@ -226,6 +236,7 @@ test ('the overview shows each destination\'s state, 30 days, what needs attenti
     state.putJob (job ({ queuedAt: '2026-12-04T09:00:00.000Z', finishedAt: '2026-12-04T09:30:00.000Z' }));
     const later = await (await call ('operate', '/api/overview')).json ();
     assert.deepEqual (later.attention, []);
+    assert.deepEqual ((await (await call ('admin', '/api/overview')).json ()).attention.map (item => item.kind), ['key-not-exported']);
     assert.equal (later.sources[0].destinations[0].days.at (-1).status, 'ok');
     // Disabling it ends the stale check.
     await store.update (draft => { draft.sources[0].destinations[0].enabled = false; });

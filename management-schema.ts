@@ -114,7 +114,9 @@ export const repositorySchema = z.strictObject ({
     /** Borg's repository ID, recorded from the first successful backup. */
     borgId: z.string ().regex (/^[0-9a-f]{64}$/).optional (),
     maintenance: z.strictObject ({
-        compact: z.enum (['never', 'after-prune']).default ('never'),
+        /** After every prune, or weekly at the maintenance time on Sundays. */
+        compact: z.enum (['never', 'after-prune', 'weekly']).default ('never'),
+        /** Scheduled `borg check` at the maintenance time when this many days passed since the last one; 0 = off. */
         checkEveryDays: z.number ().int ().min (0).max (3650).default (0),
         verifyData: z.boolean ().default (false)
     }).default (() => ({ compact: 'never' as const, checkEveryDays: 0, verifyData: false })),

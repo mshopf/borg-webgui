@@ -9,6 +9,8 @@ import type { StateStore } from './state-store';
 import { credentialSchema, idSchema, publicCredential, publicUser, repositorySchema, sourceSchema, userIdSchema, userSchema } from './management-schema';
 import type { ManagedUser, ManagementDocument } from './management-schema';
 import { exclusionTemplates, effectiveExclusions } from './exclusion-templates';
+import { repositoryPlan, withSecrets } from './destinations';
+import { exportKey } from './maintenance';
 
 /** The revision the client read; null creates the object. */
 const revision = z.number ().int ().min (1).nullable ();
@@ -115,9 +117,11 @@ export function managementRouter ({ store, service, access, state, onChanged }: 
             // The Borg ID is recorded from Borg: it can be kept or cleared, never set.
             if (borgId !== undefined && borgId !== null && borgId !== previous?.borgId) failure ('borgId is recorded from Borg; send it unchanged or null to clear it', 400);
             if (previous?.borgId !== undefined && borgId !== null && !moved) repository.borgId = previous.borgId;
+            // Another location is another repository, whose key was not exported.
+            if (moved) repository.keyExportedAt = null;
             if (moved || repository.credential !== previous?.credential) {
                 const users = draft.sources.flatMap (source => source.destinations).filter (destination => destination.repository === id && service.busy (destination.id));
-                if (users.length || service.initializing (id)) failure ('Cancel or finish the active runs of this repository before changing its location or credential', 409);
+                if (users.length || service.repositoryBusy (id)) failure ('Cancel or finish the active runs of this repository before changing its location or credential', 409);
             }
             draft.repositories = previous ? draft.repositories.map (item => item.id === id ? repository : item) : [...draft.repositories, repository];
             detail = { created: !previous, location: repository.location, credential: repository.credential ?? null, borgIdCleared: previous?.borgId !== undefined && repository.borgId === undefined };
@@ -135,7 +139,7 @@ export function managementRouter ({ store, service, access, state, onChanged }: 
             expectRevision (draft.repositories, id, input.revision, 'Repository');
             const users = draft.sources.flatMap (source => source.destinations).filter (destination => destination.repository === id).map (destination => destination.id);
             if (users.length) failure ('Repository ' + id + ' is used by ' + users.join (', '), 409);
-            if (service.initializing (id)) failure ('Cancel or finish the initialization of this repository first', 409);
+            if (service.repositoryBusy (id)) failure ('Cancel or finish the active jobs of this repository first', 409);
             draft.repositories = draft.repositories.filter (repository => repository.id !== id);
         });
         audit (req, 'repository.delete', id);
@@ -147,6 +151,35 @@ export function managementRouter ({ store, service, access, state, onChanged }: 
         const job = service.enqueue (id, 'initialize', { requestedBy: access.principal (req).id });
         audit (req, 'initialize.run', id, { job: job.id });
         return res.status (202).json ({ ...job, canOperate: true });
+    });
+    router.post ('/repositories/:id/check', (req, res) => {
+        const id = idSchema.parse (req.params.id);
+        const input = z.strictObject ({ verifyData: z.boolean ().optional () }).parse (req.body);
+        const job = service.enqueue (id, 'check', { requestedBy: access.principal (req).id, ...input.verifyData === undefined ? {} : { verifyData: input.verifyData } });
+        audit (req, 'check.run', id, { job: job.id, verifyData: job.details?.verifyData ?? false });
+        return res.status (202).json ({ ...job, canOperate: true });
+    });
+    /** The repository key as a file; afterwards the repository records when it was exported. */
+    router.post ('/repositories/:id/key-export', async (req, res) => {
+        const id = idSchema.parse (req.params.id);
+        z.strictObject ({}).parse (req.body);
+        const found = repositoryPlan (store.snapshot (), id);
+        if (!found) failure ('Unknown repository', 404);
+        const repository = withSecrets ({ repository: found }, credential => store.passphrase (credential)).repository ?? found;
+        const result = await exportKey (repository);
+        if ('error' in result) {
+            audit (req, 'repository.key-export', id, { location: repository.location, exported: false, error: result.error });
+            failure ('Borg cannot export the key: ' + result.error, 409);
+        }
+        const exportedAt = new Date ().toISOString ();
+        await store.update (draft => {
+            const current = draft.repositories.find (item => item.id === id);
+            if (current?.location === repository.location) current.keyExportedAt = exportedAt;
+        });
+        audit (req, 'repository.key-export', id, { location: repository.location, exported: true });
+        res.setHeader ('Cache-Control', 'no-store');
+        res.setHeader ('Content-Disposition', 'attachment; filename="' + id + '.key"');
+        return res.type ('text/plain; charset=utf-8').send (result.key);
     });
 
     router.put ('/credentials/:id', async (req, res) => {

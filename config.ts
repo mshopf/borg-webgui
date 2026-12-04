@@ -19,6 +19,16 @@ function positive (value: unknown, label: string, fallback: number): number {
     if (result < 1) throw Error (label + ' must be at least 1');
     return result;
 }
+function percent (value: unknown, label: string, fallback: number): number {
+    const result = number (value, label, fallback);
+    if (result > 100) throw Error (label + ' must be at most 100');
+    return result;
+}
+function time (value: unknown, label: string, fallback: string): string {
+    if (value === undefined) return fallback;
+    if (typeof value !== 'string' || !/^(?:[01]\d|2[0-3]):[0-5]\d$/.test (value)) throw Error (label + ' must be a time HH:MM');
+    return value;
+}
 function port (value: unknown, label: string): number | undefined {
     if (value === undefined) return undefined;
     const result = number (value, label);
@@ -27,7 +37,8 @@ function port (value: unknown, label: string): number | undefined {
 }
 
 export const DEFAULT_SETTINGS = { httpPort: 8080, max_cache_entries: 5000, max_status_entries: 30, lock_wait_seconds: 600, job_history_days: 400,
-    session_idle_minutes: 480, session_max_days: 7, login_lockout_failures: 10, login_lockout_minutes: 15, stale_hours: 36 };
+    session_idle_minutes: 480, session_max_days: 7, login_lockout_failures: 10, login_lockout_minutes: 15, stale_hours: 36,
+    maintenance_time: '05:00', low_disk_percent: 10 };
 
 /** server.json. Legacy keys (data, borg_repo, borg_backup_log) are migrated into management.json before this is read. */
 export function parseConfigValue (input: unknown): Config {
@@ -44,6 +55,8 @@ export function parseConfigValue (input: unknown): Config {
         login_lockout_failures: positive (value.login_lockout_failures, 'login_lockout_failures', 10),
         login_lockout_minutes: positive (value.login_lockout_minutes, 'login_lockout_minutes', 15),
         stale_hours: positive (value.stale_hours, 'stale_hours', 36),
+        maintenance_time: time (value.maintenance_time, 'maintenance_time', '05:00'),
+        low_disk_percent: percent (value.low_disk_percent, 'low_disk_percent', 10),
         client_config: {
             max_restore_entries_trivial: number (client.max_restore_entries_trivial, 'max_restore_entries_trivial', 1000),
             max_restore_size_trivial: number (client.max_restore_size_trivial, 'max_restore_size_trivial', 100 * 1024 * 1024)

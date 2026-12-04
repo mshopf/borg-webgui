@@ -5,12 +5,14 @@ import path from 'node:path';
 import { z } from 'zod';
 
 
-export const jobKinds = ['backup', 'index', 'initialize', 'restore'] as const;
+export const jobKinds = ['backup', 'index', 'initialize', 'restore', 'check', 'compact'] as const;
 export const jobStates = ['queued', 'waiting', 'running', 'done', 'warning', 'error', 'cancelled', 'interrupted', 'skipped'] as const;
 export const jobOrigins = ['manual', 'scheduled', 'catch-up'] as const;
 export type JobKind = typeof jobKinds[number];
 export type JobState = typeof jobStates[number];
 export type JobOrigin = typeof jobOrigins[number];
+/** Jobs whose target is a repository ID. */
+export const REPOSITORY_KINDS: readonly JobKind[] = ['initialize', 'check', 'compact'];
 /** What happened to a scheduled slot: run, rejected while the previous run was active, missed while stopped, or run late. */
 export type SlotOutcome = 'queued' | 'skipped-busy' | 'missed' | 'caught-up';
 const activeStates: readonly JobState[] = ['queued', 'waiting', 'running'];
@@ -38,6 +40,21 @@ export const restoreParamsSchema = z.strictObject ({
     archive: z.string (), list: z.array (z.string ()).min (1), short: z.string (), directory: z.string ()
 });
 export type RestoreParams = z.infer<typeof restoreParamsSchema>;
+/** What a job did beyond its statistics: e.g. whether a check verified the data. */
+export const jobDetailsSchema = z.strictObject ({
+    verifyData: z.boolean ().optional ()
+});
+export type JobDetails = z.infer<typeof jobDetailsSchema>;
+/** Runtime facts about a repository, bound to its location: size from `borg create --json` and the last check. */
+export const repositoryStatusSchema = z.strictObject ({
+    /** Deduplicated, compressed size of all archives (`cache.stats.unique_csize`). */
+    sizeBytes: count.optional (), sizeAt: z.string ().optional (),
+    lastCheckAt: z.string ().optional (), lastCheckQueuedAt: z.string ().optional (),
+    lastCheckResult: z.enum (['ok', 'failed']).optional (), lastCheckJob: z.string ().optional (),
+    /** When scheduled checks were first seen enabled; the reference for "overdue" before the first check. */
+    checkingSince: z.string ().optional ()
+});
+export type RepositoryStatus = z.infer<typeof repositoryStatusSchema>;
 
 /** One unit of work: a backup run, an index refresh, a repository initialization or a restore. */
 export interface Job {
@@ -67,6 +84,7 @@ export interface Job {
     /** Last saved progress of a backup's create step. */
     progress?: BackupProgress;
     stages?: JobStage[];
+    details?: JobDetails;
 }
 export interface AuditEntry {
     id: number;
@@ -127,7 +145,7 @@ const jobRowSchema = z.object ({
     state: z.enum (jobStates), queued_at: z.string (), started_at: text, finished_at: text, waiting_since: text, retry_at: text,
     message: z.string (), exit_code: z.number ().int ().nullable ().transform (value => value ?? undefined),
     archive: text, slot: text, handle: text, statistics: json (backupStatisticsSchema), params: json (restoreParamsSchema),
-    progress: json (backupProgressSchema), stages: json (z.array (jobStageSchema))
+    progress: json (backupProgressSchema), stages: json (z.array (jobStageSchema)), details: json (jobDetailsSchema)
 });
 type JobRow = z.infer<typeof jobRowSchema>;
 const auditRowSchema = z.object ({
@@ -144,7 +162,7 @@ function toJob (row: JobRow): Job {
         destinationName: row.destination_name, origin: row.origin, requestedBy: row.requested_by, state: row.state,
         queuedAt: row.queued_at, startedAt: row.started_at, finishedAt: row.finished_at, waitingSince: row.waiting_since,
         retryAt: row.retry_at, message: row.message, exitCode: row.exit_code, archive: row.archive, slot: row.slot,
-        handle: row.handle, statistics: row.statistics, params: row.params, progress: row.progress, stages: row.stages });
+        handle: row.handle, statistics: row.statistics, params: row.params, progress: row.progress, stages: row.stages, details: row.details });
 }
 function toRow (job: Job): Record<string, SQLInputValue> {
     return { id: job.id, kind: job.kind, target: job.target, source_id: job.sourceId ?? null, source_name: job.sourceName ?? null,
@@ -153,7 +171,8 @@ function toRow (job: Job): Record<string, SQLInputValue> {
         waiting_since: job.waitingSince ?? null, retry_at: job.retryAt ?? null, message: job.message, exit_code: job.exitCode ?? null,
         archive: job.archive ?? null, slot: job.slot ?? null, handle: job.handle ?? null,
         statistics: job.statistics ? JSON.stringify (job.statistics) : null, params: job.params ? JSON.stringify (job.params) : null,
-        progress: job.progress ? JSON.stringify (job.progress) : null, stages: job.stages ? JSON.stringify (job.stages) : null };
+        progress: job.progress ? JSON.stringify (job.progress) : null, stages: job.stages ? JSON.stringify (job.stages) : null,
+        details: job.details ? JSON.stringify (job.details) : null };
 }
 
 const SCHEMA = `
@@ -186,11 +205,13 @@ const MIGRATIONS = [
         address TEXT NOT NULL, user_agent TEXT NOT NULL
     ) STRICT, WITHOUT ROWID;
     CREATE INDEX sessions_user ON sessions (user);`,
-    'ALTER TABLE jobs ADD COLUMN progress TEXT; ALTER TABLE jobs ADD COLUMN stages TEXT'
+    'ALTER TABLE jobs ADD COLUMN progress TEXT; ALTER TABLE jobs ADD COLUMN stages TEXT',
+    `ALTER TABLE jobs ADD COLUMN details TEXT;
+    CREATE TABLE repository_status (repository_id TEXT PRIMARY KEY, location TEXT NOT NULL, status TEXT NOT NULL) STRICT, WITHOUT ROWID;`
 ];
 const SCHEMA_VERSION = 1 + MIGRATIONS.length;
 const JOB_COLUMNS = 'rowid AS seq, id, kind, target, source_id, source_name, destination_name, origin, requested_by, state, queued_at, started_at, ' +
-    'finished_at, waiting_since, retry_at, message, exit_code, archive, slot, handle, statistics, params, progress, stages';
+    'finished_at, waiting_since, retry_at, message, exit_code, archive, slot, handle, statistics, params, progress, stages, details';
 const JOB_FILTER = `kind IN (SELECT value FROM json_each ($kinds))
     AND ($targets IS NULL OR target IN (SELECT value FROM json_each ($targets)) OR requested_by = $user)`;
 
@@ -224,16 +245,16 @@ export class StateStore {
             begin: db.prepare ('BEGIN IMMEDIATE'), commit: db.prepare ('COMMIT'), rollback: db.prepare ('ROLLBACK'),
             getMeta, setMeta: db.prepare ('INSERT INTO meta VALUES (?, ?) ON CONFLICT (key) DO UPDATE SET value = excluded.value'),
             putJob: db.prepare (`INSERT INTO jobs (id, kind, target, source_id, source_name, destination_name, origin, requested_by, state,
-                queued_at, started_at, finished_at, waiting_since, retry_at, message, exit_code, archive, slot, handle, statistics, params, progress, stages)
+                queued_at, started_at, finished_at, waiting_since, retry_at, message, exit_code, archive, slot, handle, statistics, params, progress, stages, details)
                 VALUES ($id, $kind, $target, $source_id, $source_name, $destination_name, $origin, $requested_by, $state,
-                $queued_at, $started_at, $finished_at, $waiting_since, $retry_at, $message, $exit_code, $archive, $slot, $handle, $statistics, $params, $progress, $stages)
+                $queued_at, $started_at, $finished_at, $waiting_since, $retry_at, $message, $exit_code, $archive, $slot, $handle, $statistics, $params, $progress, $stages, $details)
                 ON CONFLICT (id) DO UPDATE SET state = excluded.state, started_at = excluded.started_at, finished_at = excluded.finished_at,
                 waiting_since = excluded.waiting_since, retry_at = excluded.retry_at, message = excluded.message, exit_code = excluded.exit_code,
-                archive = excluded.archive, statistics = excluded.statistics, progress = excluded.progress, stages = excluded.stages`),
+                archive = excluded.archive, statistics = excluded.statistics, progress = excluded.progress, stages = excluded.stages, details = excluded.details`),
             importJob: db.prepare (`INSERT INTO jobs (id, kind, target, source_id, source_name, destination_name, origin, requested_by, state,
-                queued_at, started_at, finished_at, waiting_since, retry_at, message, exit_code, archive, slot, handle, statistics, params, progress, stages)
+                queued_at, started_at, finished_at, waiting_since, retry_at, message, exit_code, archive, slot, handle, statistics, params, progress, stages, details)
                 VALUES ($id, $kind, $target, $source_id, $source_name, $destination_name, $origin, $requested_by, $state,
-                $queued_at, $started_at, $finished_at, $waiting_since, $retry_at, $message, $exit_code, $archive, $slot, $handle, $statistics, $params, $progress, $stages)
+                $queued_at, $started_at, $finished_at, $waiting_since, $retry_at, $message, $exit_code, $archive, $slot, $handle, $statistics, $params, $progress, $stages, $details)
                 ON CONFLICT (id) DO NOTHING`),
             getJob: db.prepare (`SELECT ${JOB_COLUMNS} FROM jobs WHERE id = ?`),
             getByHandle: db.prepare (`SELECT ${JOB_COLUMNS} FROM jobs WHERE handle = ?`),
@@ -270,7 +291,10 @@ export class StateStore {
             touchSession: db.prepare ('UPDATE sessions SET last_seen = ? WHERE id_hash = ?'),
             deleteSession: db.prepare ('DELETE FROM sessions WHERE id_hash = ?'),
             deleteUserSessions: db.prepare ('DELETE FROM sessions WHERE user = ? AND id_hash IS NOT ?'),
-            pruneSessions: db.prepare ('DELETE FROM sessions WHERE expires <= ? OR last_seen <= ?')
+            pruneSessions: db.prepare ('DELETE FROM sessions WHERE expires <= ? OR last_seen <= ?'),
+            getRepositoryStatus: db.prepare ('SELECT location, status FROM repository_status WHERE repository_id = ?'),
+            putRepositoryStatus: db.prepare (`INSERT INTO repository_status VALUES (?, ?, ?)
+                ON CONFLICT (repository_id) DO UPDATE SET location = excluded.location, status = excluded.status`)
         };
     }
 
@@ -441,6 +465,21 @@ export class StateStore {
     }
     /** Removes sessions past their absolute end or idle since `idleBefore`. */
     pruneSessions (now: Date, idleBefore: Date): void { this.statements.pruneSessions.run (now.toISOString (), idleBefore.toISOString ()); }
+
+    /** What is known about the repository at `location`; facts recorded for another location do not count. */
+    repositoryStatus (id: string, location: string): RepositoryStatus {
+        const row = this.statements.getRepositoryStatus.get (id);
+        if (row?.location !== location || typeof row.status !== 'string') return {};
+        return repositoryStatusSchema.parse (JSON.parse (row.status));
+    }
+    updateRepositoryStatus (id: string, location: string, change: (status: RepositoryStatus) => void): RepositoryStatus {
+        return this.transaction (() => {
+            const status = this.repositoryStatus (id, location);
+            change (status);
+            this.statements.putRepositoryStatus.run (id, location, JSON.stringify (defined (status)));
+            return status;
+        });
+    }
 
     private one (statement: StatementSync, key: string): Job | undefined {
         const row = statement.get (key);

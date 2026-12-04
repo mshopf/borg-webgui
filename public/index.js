@@ -138,7 +138,7 @@ function update_scheduled (backups, runs) {
         const since = run.state !== 'waiting' ? '' : (run.waitingSince ? ' (since ' + new Date (run.waitingSince).toLocaleTimeString () + ')' : '') +
             (run.retryAt ? ' — next attempt ' + new Date (run.retryAt).toLocaleTimeString () : '');
         const progress = run.state !== 'running' || !run.progress ? '' : ' — ' + (run.progress.percent === undefined ? run.progress.files.toLocaleString () + ' files' : run.progress.percent + '%');
-        row.textContent = label + (run.kind === 'index' ? ' (index)' : run.kind === 'initialize' ? ' (initialize)' : '') + (run.origin === 'catch-up' ? ' (catch-up)' : '') + ': ' + (runStates[run.state] ?? run.state) + ' — ' + run.message + progress + since + ' ';
+        row.textContent = label + (run.kind === 'backup' ? '' : ' (' + run.kind + ')') + (run.origin === 'catch-up' ? ' (catch-up)' : '') + ': ' + (runStates[run.state] ?? run.state) + ' — ' + run.message + progress + since + ' ';
         if (['queued', 'waiting'].includes (run.state)) row.className = 'waiting';
         // Missed and skipped slots never ran, so they have no log.
         if (run.canOperate !== false && run.state !== 'skipped') {

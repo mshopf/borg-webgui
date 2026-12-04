@@ -28,7 +28,7 @@ The primary files, relative to the server's working directory, are:
 | `etc/management.json` | Version 2: sources with their destinations, repositories, credentials (without passphrases) and users with their access levels |
 | `etc/secrets/credential-ID` | The passphrase of a credential, exactly as entered (directory `0700`, files `0600`) |
 | `etc/management.v1.json`, `etc/server.v1.json` | The originals of a migrated configuration |
-| `var/state.db` | SQLite database: backup, index, initialization and restore jobs, scheduled-slot records, the audit log and web sessions |
+| `var/state.db` | SQLite database: jobs (backups, index refreshes, repository initializations, checks and compactions, restores), scheduled-slot records, repository sizes and check results, the audit log and web sessions |
 | `log/backups/JOB_ID.log` | Readable Borg/SSH output (one progress summary a minute) and JSON statistics, with the passphrase redacted |
 | `log/HANDLE.log` | Output of a restore request (`borg extract --list`) |
 | `data/managed/ID-data-tree.bin` | Restore index of a destination (`TREE.repository.json` binds it to its repository) |
@@ -111,7 +111,8 @@ the older `X-Borg-Admin: 1` is still accepted.
   destination's archives. Two destinations of one source use different repositories.
 - A **repository** is a Borg repository (`location`: a path, relative to the server's
   working directory, or a Borg SSH address) with an optional credential and
-  maintenance settings (`compact` after pruning). Several sources may share one.
+  maintenance settings (scheduled checks, compaction; see
+  [repository maintenance](#repository-maintenance)). Several sources may share one.
 - A **credential** holds a passphrase and/or an SSH identity file. A repository's
   credential provides the Borg passphrase (and the SSH key for remote repositories); an
   SSH pull source's credential provides the key for the source host.
@@ -122,8 +123,9 @@ New destinations start with scheduling disabled. **Run now**
 configuration. Repository initialization is a separate action on the repository
 (`POST /api/admin/repositories/ID/initialize`) and requires a stored passphrase; new
 repositories use `repokey-blake2` encryption. Existing repositories, including ones
-with another encryption mode, are used without reinitialization. Repository keys must
-be exported and kept separately according to your Borg recovery procedures.
+with another encryption mode, are used without reinitialization. Export the key of an
+encrypted repository (**Export key**, see [repository maintenance](#repository-maintenance))
+and keep it separately according to your Borg recovery procedures.
 
 The administration pages of earlier versions are replaced by the new web UI; every
 setting is also available through the API described in [api.md](api.md).
@@ -140,7 +142,8 @@ The local/active workflow replaces `borg.sh`:
    `ID-YYYY-MM-DD-hhmmss`. The defaults keep 14 daily, 8 weekly, 24 monthly and
    10 yearly archives. A failed create skips pruning and indexing.
 5. Optionally compact the repository to reclaim space (repository setting
-   `maintenance.compact: "after-prune"`, off by default).
+   `maintenance.compact: "after-prune"`, off by default; `"weekly"` compacts at the
+   maintenance time on Sundays instead).
 6. Refresh the binary restore tree through `tree.js -c -a`; newly indexed backups
    appear in both restore views. Index failure makes the run fail even if the
    archive itself was created successfully. Logs distinguish these stages.
@@ -171,6 +174,41 @@ clear the repository's Borg ID (`borgId: null`); changing the location clears it
 Index jobs of external sources do not check it. Restore indexes are bound to the
 repository location separately, as before.
 
+### Repository maintenance
+
+Repository jobs run at the **maintenance time**, `maintenance_time` in `server.json`
+(`HH:MM`, server timezone, default `05:00`): choose a time after the nightly backups.
+They run one at a time, beside backups, and wait for the repository like any other job
+(an exclusive lock, so a backup into the same repository waits for them and vice versa).
+A maintenance time missed while the server was not running is not caught up; the jobs
+run at the next one.
+
+- **Checks**: with `maintenance.checkEveryDays` (0 = off), `borg check` runs once that
+  many calendar days passed since the last check started; `verifyData` adds
+  `--verify-data` (reads and decrypts every chunk: slow, but it finds corrupted data).
+  Borg reports problems it found with exit code 1; such a check fails ("Repository check
+  found problems; see log"). **Run check** (`POST /api/admin/repositories/ID/check`) starts
+  one now. The result is recorded per repository (`lastCheckAt`, `lastCheckResult` in
+  the overview) and counts as the last check for the schedule. Checks time out after 7
+  days.
+- **Compaction**: `maintenance.compact: "weekly"` runs `borg compact` at the maintenance
+  time on Sundays.
+- **Size**: every backup records the repository's deduplicated size (`unique_csize` of
+  `borg create --json`).
+- **Free space**: the free space of the file system holding a local repository is read
+  every 10 minutes (remote repositories have none).
+- **Key export**: **Export key** (`POST /api/admin/repositories/ID/key-export`) downloads
+  the output of `borg key export` as `ID.key` and records `keyExportedAt` (audited as
+  `repository.key-export`). For `repokey` repositories the key is still protected by the
+  passphrase; keep both, separately.
+
+The overview shows administrators what needs attention: a failed check, a check overdue
+by more than a day (`checkEveryDays` + 1 days since the last check, or since checks were
+enabled), less than `low_disk_percent` (`server.json`, default 10; 0 = off) free space,
+and an encrypted repository (its credential has a passphrase) whose key was never
+exported. Changing a repository's location starts afresh: its recorded size, check
+result and key export belong to the old location.
+
 ### Run history
 
 Every job has a log; `GET /api/jobs/JOB_ID/log/stream` sends the last 64 KiB and
@@ -183,7 +221,7 @@ run, a missed slot, or no success for `stale_hours`, default 36).
 
 Exit code 1 appears as a warning. A failed run leaves other queued destinations
 eligible to run. The server executes one backup, index refresh or initialization at
-a time.
+a time, and one check or compaction at a time beside them.
 
 ### Repository locks and waiting jobs
 
@@ -374,7 +412,9 @@ existed have no saved job and are available only to administrators.
 ### Exclusions
 
 A source's exclusions apply to all its destinations; a destination adds its own
-`extraPatterns`. ## Migration to configuration version 2
+`extraPatterns`.
+
+## Migration to configuration version 2
 
 The server migrates once at startup, before it reads `server.json`:
 

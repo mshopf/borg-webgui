@@ -4,10 +4,12 @@ import { accessLevel, permits } from '../management-schema';
 import { destinationPlans, scheduleSummary } from '../destinations';
 import { DESTINATION_KINDS } from '../backup-runtime';
 import { activeJob } from '../state-store';
+import { formatBytes } from '../borg-log';
 import type { AccessControl } from '../access-control';
 import type { BackupService } from '../backup-runtime';
 import type { DestinationPlan } from '../destinations';
 import type { JobView } from '../job-view';
+import type { Maintenance, RepositoryHealth, SpaceInfo } from '../maintenance';
 import type { ManagementDocument } from '../management-schema';
 import type { ManagementStore } from '../management-store';
 import type { RepositoryLocks } from '../repository-lock';
@@ -19,6 +21,7 @@ export interface OverviewDependencies {
     access: AccessControl;
     config: () => Config;
     locks: RepositoryLocks;
+    maintenance: Maintenance;
     service: BackupService;
     state: StateStore;
     store: ManagementStore;
@@ -28,12 +31,12 @@ export interface OverviewDependencies {
 export type DayStatus = 'ok' | 'warning' | 'failed' | 'missed' | 'running' | 'none';
 export interface Attention {
     level: 'error' | 'warning';
-    kind: 'failed' | 'missed' | 'stale';
+    kind: 'failed' | 'missed' | 'stale' | 'check-failed' | 'check-overdue' | 'low-disk' | 'key-not-exported';
     message: string;
     detail: string;
-    target: { sourceId: string; destinationId: string; jobId?: string };
-    /** What the user may do about it: `run` the destination now, read the job's `log`. */
-    actions: ('run' | 'log')[];
+    target: { sourceId: string; destinationId: string; jobId?: string } | { repositoryId: string; jobId?: string };
+    /** What the user may do about it: `run` the destination now, read the job's `log`, `check` the repository, export its key. */
+    actions: ('run' | 'log' | 'check' | 'key-export')[];
 }
 const DAYS = 30;
 const RESTORES = 10;
@@ -59,7 +62,7 @@ const timedOut = (job: Job) => job.state === 'cancelled' && job.message.startsWi
  * `GET /overview`: the sources a user can see with the state of their destinations, what needs attention,
  * the latest restores and, for administrators, the repositories.
  */
-export function overviewRoutes ({ access, config, locks, service, state, store, trees, clock = () => new Date () }: OverviewDependencies): express.Router {
+export function overviewRoutes ({ access, config, locks, maintenance, service, state, store, trees, clock = () => new Date () }: OverviewDependencies): express.Router {
     const router = express.Router ();
     router.get ('/overview', (req, res) => {
         const user = access.principal (req);
@@ -117,19 +120,57 @@ export function overviewRoutes ({ access, config, locks, service, state, store, 
             .map (job => ({ ...service.present (job), canOperate: access.mayOperate (user, job) }));
         const result: Record<string, unknown> = { user: { id: user.id, admin: user.admin }, serverTimezone: timezone, sources,
             attention: attention.sort ((a, b) => (a.level === b.level ? 0 : a.level === 'error' ? -1 : 1)), restores };
-        if (user.admin) result.repositories = repositories (document, locks, store);
+        if (user.admin) {
+            const health = new Map (document.repositories.map (repository => [repository.id, maintenance.health (repository, now)]));
+            result.repositories = repositories (document, locks, store, health);
+            attention.push (...repositoryAttention (document, health));
+            attention.sort ((a, b) => (a.level === b.level ? 0 : a.level === 'error' ? -1 : 1));
+        }
         res.setHeader ('Cache-Control', 'no-store');
         res.json (result);
     });
     return router;
 }
-/** Repositories for administrators: their destinations, whether their credential has a passphrase, and who uses them now. */
-function repositories (document: ManagementDocument, locks: RepositoryLocks, store: ManagementStore) {
+function percent (space: SpaceInfo): string { return String (Math.floor (space.freeBytes * 100 / space.totalBytes)) + '%'; }
+/** Repository problems, for administrators. */
+function repositoryAttention (document: ManagementDocument, health: Map<string, RepositoryHealth>): Attention[] {
+    const items: Attention[] = [];
+    for (const repository of document.repositories) {
+        const state = health.get (repository.id);
+        if (!state) continue;
+        const label = 'Repository ' + repository.name;
+        const target = { repositoryId: repository.id };
+        const { status, space } = state;
+        if (state.checkFailed) {
+            items.push ({ level: 'error', kind: 'check-failed', message: label + ': the last check failed', detail: 'Checked ' + String (status.lastCheckAt) + '; see the log',
+                target: status.lastCheckJob ? { ...target, jobId: status.lastCheckJob } : target, actions: ['check', 'log'] });
+        }
+        if (state.checkOverdue) {
+            items.push ({ level: 'warning', kind: 'check-overdue', message: label + ': check overdue',
+                detail: 'Checked every ' + String (repository.maintenance.checkEveryDays) + ' days; ' + (status.lastCheckAt ? 'last check ' + status.lastCheckAt : 'never checked'), target, actions: ['check'] });
+        }
+        if (state.lowDisk && space) {
+            items.push ({ level: 'warning', kind: 'low-disk', message: label + ': ' + percent (space) + ' disk space free',
+                detail: formatBytes (space.freeBytes) + ' of ' + formatBytes (space.totalBytes) + ' free', target, actions: [] });
+        }
+        if (state.keyNotExported) {
+            items.push ({ level: 'warning', kind: 'key-not-exported', message: label + ': key never exported',
+                detail: 'Without the key, the passphrase cannot open this repository if its key is lost', target, actions: ['key-export'] });
+        }
+    }
+    return items;
+}
+/** Repositories for administrators: their destinations, whether their credential has a passphrase, health, and who uses them now. */
+function repositories (document: ManagementDocument, locks: RepositoryLocks, store: ManagementStore, health: Map<string, RepositoryHealth>) {
     return document.repositories.map (repository => {
         const lock = locks.state (repository.location);
+        const { status, space } = health.get (repository.id) ?? { status: {} };
         return { id: repository.id, name: repository.name, location: repository.location, credential: repository.credential ?? null,
             hasPassphrase: repository.credential !== undefined && store.hasPassphrase (repository.credential), borgId: repository.borgId ?? null,
             maintenance: repository.maintenance, keyExportedAt: repository.keyExportedAt,
+            lastCheckAt: status.lastCheckAt ?? null, lastCheckResult: status.lastCheckResult ?? null, lastCheckJob: status.lastCheckJob ?? null,
+            sizeBytes: status.sizeBytes ?? null, sizeAt: status.sizeAt ?? null,
+            freeBytes: space?.freeBytes ?? null, totalBytes: space?.totalBytes ?? null, spaceAt: space?.at ?? null,
             destinations: document.sources.flatMap (source => source.destinations.filter (item => item.repository === repository.id).map (item => ({ id: item.id, sourceId: source.id }))),
             lock: { holders: lock.holders.map (party => party.owner), waiting: lock.waiting.map (party => party.owner) } };
     });

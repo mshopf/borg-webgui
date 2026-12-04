@@ -98,12 +98,23 @@ export function pullInvocation (plan: DestinationPlan, run: { id: string; archiv
     return { args, input };
 }
 
-/** Statistics and the repository ID from the JSON report of `borg create --json`. */
-function createReport (stdout: Buffer[]): { statistics?: BackupStatistics; repositoryId?: string } {
+export function checkArguments (location: string, verifyData: boolean, lockWait = DEFAULT_LOCK_WAIT_SECONDS): string[] {
+    return ['check', '--info', '--show-rc', '--lock-wait', String (lockWait), ...(verifyData ? ['--verify-data'] : []), '--', location];
+}
+export function compactArguments (location: string, lockWait = DEFAULT_LOCK_WAIT_SECONDS): string[] {
+    return ['compact', '--lock-wait', String (lockWait), '--', location];
+}
+
+interface CreateReport { statistics?: BackupStatistics; repositoryId?: string; repositoryBytes?: number }
+/** Statistics, the repository ID and the repository's deduplicated size from the JSON report of `borg create --json`. */
+function createReport (stdout: Buffer[]): CreateReport {
     try {
-        const result = JSON.parse (Buffer.concat (stdout).toString ()) as { archive?: { stats?: Record<string, unknown> }; repository?: { id?: unknown } };
-        const report: { statistics?: BackupStatistics; repositoryId?: string } = {};
+        const result = JSON.parse (Buffer.concat (stdout).toString ()) as { archive?: { stats?: Record<string, unknown> }; repository?: { id?: unknown };
+            cache?: { stats?: { unique_csize?: unknown } } };
+        const report: CreateReport = {};
         if (typeof result?.repository?.id === 'string' && /^[0-9a-f]{64}$/.test (result.repository.id)) report.repositoryId = result.repository.id;
+        const unique = result?.cache?.stats?.unique_csize;
+        if (typeof unique === 'number' && Number.isSafeInteger (unique) && unique >= 0) report.repositoryBytes = unique;
         const stats = result?.archive?.stats;
         if (!stats) return report;
         const parsed = backupStatisticsSchema.safeParse ({
@@ -127,11 +138,17 @@ export interface ExecutorOptions {
     retryDelaysMs?: readonly number[];
 }
 const DEFAULT_RETRY_DELAYS_MS = [60000, 120000, 300000, 600000];
-/** What a job does: back up or index a destination, or initialize a repository. */
-export type ExecutionPlan = { kind: 'backup' | 'index'; destination: DestinationPlan } | { kind: 'initialize'; repository: RepositoryPlan };
+/** What a job does: back up or index a destination, or initialize, check or compact a repository. */
+export type ExecutionPlan = { kind: 'backup'; destination: DestinationPlan } | { kind: 'index'; destination: DestinationPlan }
+    | { kind: 'initialize'; repository: RepositoryPlan } | { kind: 'compact'; repository: RepositoryPlan }
+    | { kind: 'check'; repository: RepositoryPlan; verifyData: boolean };
+/** The repository a job works on. */
+export function planRepository (plan: ExecutionPlan): RepositoryPlan {
+    return 'destination' in plan ? plan.destination.repository : plan.repository;
+}
 function label (plan: ExecutionPlan): string {
-    if (plan.kind === 'initialize') return 'initialize ' + plan.repository.name;
-    return plan.kind + ' ' + plan.destination.sourceName + ' to ' + plan.destination.name;
+    if ('destination' in plan) return plan.kind + ' ' + plan.destination.sourceName + ' to ' + plan.destination.name;
+    return plan.kind + ' ' + plan.repository.name;
 }
 export function repositoryMismatch (location: string, reported: string, expected: string): string {
     return 'The repository at ' + location + ' is not the one this definition was created for: Borg reports ID ' + reported.slice (0, 12) +
@@ -146,7 +163,7 @@ export function createBackupExecutor (onIndexed: (plan: DestinationPlan) => Prom
     const retryDelays = options.retryDelaysMs ?? DEFAULT_RETRY_DELAYS_MS;
     return async (plan: ExecutionPlan, run: RunRef, signal: AbortSignal, context: ExecutionContext = {}): Promise<number> => {
         const lockWait = options.lockWaitSeconds?.() ?? DEFAULT_LOCK_WAIT_SECONDS;
-        const repository = plan.kind === 'initialize' ? plan.repository : plan.destination.repository;
+        const repository = planRepository (plan);
         await fs.mkdir (path.resolve ('log/backups'), { recursive: true, mode: 0o700 });
         const log = new BackupLog (path.resolve ('log/backups', run.id + '.log'), repository.credential?.passphrase);
         const env = credentialEnvironment (repository.credential);
@@ -248,6 +265,14 @@ export function createBackupExecutor (onIndexed: (plan: DestinationPlan) => Prom
                 if (!repository.credential?.passphrase) throw Error ('Set a repository passphrase before initialization');
                 return await withRepository ('exclusive', 'initialize repository', () => stage ('Initialize repository', 'borg', ['init', '--encryption', 'repokey-blake2', '--', repository.location], { name: 'initialize' }));
             }
+            if (plan.kind === 'check') {
+                log.write (JSON.stringify ({ repository: plan.repository.id, action: 'check', verifyData: plan.verifyData }) + '\n');
+                return await withRepository ('exclusive', 'check', () => stage ('Borg check', 'borg', checkArguments (repository.location, plan.verifyData, lockWait), { name: 'check' }));
+            }
+            if (plan.kind === 'compact') {
+                log.write (JSON.stringify ({ repository: plan.repository.id, action: 'compact' }) + '\n');
+                return await withRepository ('exclusive', 'compact', () => stage ('Borg compact', 'borg', compactArguments (repository.location, lockWait), { name: 'compact' }));
+            }
             const destination = plan.destination;
             log.write (JSON.stringify ({ destination: destination.id, archive: run.archive, action: plan.kind, origin: destination.origin.type }) + '\n');
             if (plan.kind === 'index') return await refreshIndex (destination);
@@ -297,16 +322,17 @@ export function createBackupExecutor (onIndexed: (plan: DestinationPlan) => Prom
                 });
             }
             if (createCode > 1) { log.write ('Create failed; skipping prune, compact, and indexing\n'); return createCode; }
-            const { statistics, repositoryId } = createReport (stdout);
+            const { statistics, repositoryId, repositoryBytes } = createReport (stdout);
             // Pruning a different repository with this prefix could delete another installation's archives.
             if (repositoryId !== undefined && repository.borgId !== undefined && repositoryId !== repository.borgId) {
                 throw Error (repositoryMismatch (repository.location, repositoryId, repository.borgId));
             }
             if (repositoryId !== undefined && repository.borgId === undefined) context.recordBorgId?.(repositoryId);
             if (statistics) context.record?.(statistics);
+            if (repositoryBytes !== undefined) context.recordSize?.(repositoryBytes);
             let result = createCode;
             if (destination.retention?.enabled !== false) result = Math.max (result, await withRepository ('exclusive', 'prune', () => stage ('Borg prune', 'borg', pruneArguments (destination, lockWait), { name: 'prune' })));
-            if (repository.compact && result < 2) result = Math.max (result, await withRepository ('exclusive', 'compact', () => stage ('Borg compact', 'borg', ['compact', '--lock-wait', String (lockWait), '--', repository.location], { name: 'compact' })));
+            if (repository.compact && result < 2) result = Math.max (result, await withRepository ('exclusive', 'compact', () => stage ('Borg compact', 'borg', compactArguments (repository.location, lockWait), { name: 'compact' })));
             if (destination.index) result = Math.max (result, await refreshIndex (destination));
             return result;
         } catch (error) {

@@ -25,6 +25,10 @@ export interface Config {
     login_lockout_minutes: number;
     /** An enabled destination without a successful run for this long needs attention. */
     stale_hours: number;
+    /** HH:MM in the server's timezone: scheduled checks, weekly compaction and restore cleanup start then. */
+    maintenance_time: string;
+    /** A local repository with less free space (percent of its file system) needs attention; 0 = never. */
+    low_disk_percent: number;
     client_config: ClientConfig;
 }
 /** An open restore tree (`ID-data-tree.bin`). */

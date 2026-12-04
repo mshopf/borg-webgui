@@ -217,9 +217,10 @@ test ('an older state.db is migrated in place and a newer one is refused', async
     const first = await open ();
     first.putJob (job ({}));
     first.close ();
-    // Version 1 had no sessions table and no job progress or stages.
+    // Version 1 had no sessions table, no job progress, stages or details, and no repository status.
     const db = new DatabaseSync (path.join (dir, 'var/state.db'));
-    db.exec ("DROP TABLE sessions; ALTER TABLE jobs DROP COLUMN progress; ALTER TABLE jobs DROP COLUMN stages; UPDATE meta SET value = '1' WHERE key = 'schema_version'");
+    db.exec (`DROP TABLE sessions; ALTER TABLE jobs DROP COLUMN progress; ALTER TABLE jobs DROP COLUMN stages; ALTER TABLE jobs DROP COLUMN details;
+        DROP TABLE repository_status; UPDATE meta SET value = '1' WHERE key = 'schema_version'`);
     db.close ();
     const migrated = await open ();
     assert.equal (runs (migrated).length, 1);
@@ -227,8 +228,10 @@ test ('an older state.db is migrated in place and a newer one is refused', async
     assert.equal (migrated.session ('h').user, 'alice');
     migrated.updateJob (runs (migrated)[0].id, item => { item.stages = [{ name: 'create', startedAt: 's', finishedAt: 'f', exitCode: 0 }]; });
     assert.deepEqual (runs (migrated)[0].stages, [{ name: 'create', startedAt: 's', finishedAt: 'f', exitCode: 0 }]);
+    migrated.updateRepositoryStatus ('repo', '/backup/repo', status => { status.sizeBytes = 5; });
+    assert.equal (migrated.repositoryStatus ('repo', '/backup/repo').sizeBytes, 5);
     const version = Number (migrated.meta ('schema_version'));
-    assert.equal (version, 3);
+    assert.equal (version, 4);
     migrated.setMeta ('schema_version', String (version + 1));
     migrated.close ();
     await assert.rejects (open (), /schema version \d+; this server supports up to version \d+/);
