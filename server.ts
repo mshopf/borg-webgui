@@ -20,6 +20,7 @@ import { statusRoutes } from './http/status';
 import { browseRoutes } from './http/browse';
 import { restoreRoutes } from './http/restore';
 import { logRoutes } from './http/logs';
+import { sessionRoutes } from './http/session';
 import type { Config } from './types';
 
 function background (task: Promise<unknown>): void {
@@ -71,13 +72,14 @@ async function main (): Promise<void> {
     const settings = new LiveConfig (readConfig ());
     const config = () => settings.current;
     const store = await ManagementStore.open (configurationDirectory (), config ());
-    const access = new AccessControl (store);
+    // Jobs that were active when the server stopped become interrupted here.
+    const state = await StateStore.open (path.resolve ('var'));
+    const access = new AccessControl (store, state, { settings: () => ({ idleMinutes: config ().session_idle_minutes, maxDays: config ().session_max_days,
+        lockoutFailures: config ().login_lockout_failures, lockoutMinutes: config ().login_lockout_minutes }) });
     // One lock table for every Borg process this server starts: backups, index refreshes and restores.
     const locks = new RepositoryLocks ();
     const lockWaitSeconds = () => config ().lock_wait_seconds;
     const trees = new RestoreTrees (() => store.snapshot ().backups);
-    // Jobs that were active when the server stopped become interrupted here.
-    const state = await StateStore.open (path.resolve ('var'));
     const service = new BackupService (store, state, createBackupExecutor (() => trees.syncManaged (), { locks, lockWaitSeconds }),
         { historyDays: () => config ().job_history_days });
     const legacyLog = new LegacyLog (config);
@@ -93,6 +95,7 @@ async function main (): Promise<void> {
     app.use (express.urlencoded ({ extended: true }));
     app.use (express.static (path.join (__dirname, '..', 'public')));
     app.use (logRoutes ({ access, state }));
+    app.use ('/api', sessionRoutes ({ access }));
     app.use ('/api/', access.authenticate);
     app.use ('/api/', protectMutation);
     app.use ('/api/admin', managementRouter ({ store, service, access, state, onChanged: () => trees.syncManaged (),

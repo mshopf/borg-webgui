@@ -2,9 +2,9 @@ const html_root  = document.getElementById ('root');
 const html_state = document.getElementById ('state');
 var config = {};
 
+/* global apiJson */
 function fetch_status () {
-    fetch ('/api/status', { headers : { 'Content-Type': 'application/json', 'Accept': 'application/json' }, cache: "no-store"})
-    .then (res => { if (!res.ok) throw Error ('Authentication required or request failed'); return res.json(); })
+    return apiJson ('/api/status')
     .then (json => {
         update_backups (json.backups);
         update_state   (json.state?.reverse());
@@ -73,9 +73,7 @@ async function update_state (state) {
             if (!confirm ('Cancel this restore?')) return;
             button.disabled = true;
             try {
-                const response = await fetch ('/api/restores/' + encodeURIComponent (button.dataset.cancel) + '/cancel', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' });
-                const result = await response.json ();
-                if (!response.ok) throw Error (result.error);
+                await apiJson ('/api/restores/' + encodeURIComponent (button.dataset.cancel) + '/cancel', { method: 'POST', body: '{}' });
                 fetch_status ();
             } catch (error) { alert (error.message); button.disabled = false; }
         });
@@ -94,9 +92,7 @@ function update_scheduled (backups, runs) {
                 if (!confirm ('Run ' + backup.name + ' now?')) return;
                 button.disabled = true;
                 try {
-                    const response = await fetch ('/api/admin/backups/' + encodeURIComponent (backup.id) + '/run', { method: 'POST', headers: { 'Content-Type': 'application/json', 'X-Borg-Admin': '1' }, body: '{}' });
-                    const result = await response.json ();
-                    if (!response.ok) throw Error (result.error);
+                    await apiJson ('/api/admin/backups/' + encodeURIComponent (backup.id) + '/run', { method: 'POST', body: '{}' });
                     fetch_status ();
                 } catch (error) { alert (error.message); }
                 finally { button.disabled = false; }
@@ -123,9 +119,7 @@ function update_scheduled (backups, runs) {
             cancel.addEventListener ('click', async () => {
                 cancel.disabled = true;
                 try {
-                    const response = await fetch ('/api/admin/runs/' + encodeURIComponent (run.id) + '/cancel', { method: 'POST', headers: { 'Content-Type': 'application/json', 'X-Borg-Admin': '1' }, body: '{}' });
-                    const result = await response.json ();
-                    if (!response.ok) throw Error (result.error);
+                    await apiJson ('/api/admin/runs/' + encodeURIComponent (run.id) + '/cancel', { method: 'POST', body: '{}' });
                     fetch_status ();
                 } catch (error) { alert (error.message); }
                 finally { cancel.disabled = false; }

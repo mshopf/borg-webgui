@@ -5,6 +5,7 @@ const { JSDOM } = require ('jsdom');
 const { backupSchema } = require ('../dist/management-schema');
 const { exclusionTemplates } = require ('../dist/exclusion-templates');
 const script = fs.readFileSync (require.resolve ('../public/admin.js'), 'utf8');
+const sessionScript = fs.readFileSync (require.resolve ('../public/session.js'), 'utf8');
 const settle = async () => { for (let i = 0; i < 20; i++) await new Promise (resolve => { setImmediate (resolve); }); };
 async function page (t, name) {
     const dom = new JSDOM (fs.readFileSync (require.resolve ('../public/admin-' + name + '.html'), 'utf8'), { url: 'http://localhost/admin-' + name + '.html', runScripts: 'outside-only', pretendToBeVisual: true });
@@ -47,7 +48,7 @@ async function page (t, name) {
         } else if (options.method === 'DELETE') { config.backups = []; config.revision++; }
         return { ok: true, json: async () => JSON.parse (JSON.stringify (value)) };
     };
-    dom.window.eval (script); await settle ();
+    dom.window.eval (sessionScript); dom.window.eval (script); await settle ();
     assert.equal (dom.window.document.getElementById ('admin-content').hidden, false);
     return { window: dom.window, doc: dom.window.document, requests, config, outputs, poll, audit, olderRuns };
 }
@@ -107,7 +108,7 @@ test ('access admin saves user grants and write-only credentials', async t => {
     const credential = requests.find (item => item.url.endsWith ('/credentials/key')).body.credential;
     assert.equal (credential.passphrase, 'repository-secret');
     assert.equal (credentials.elements.namedItem ('passphrase').value, '');
-    assert.ok (requests.every (item => item.options.headers['X-Borg-Admin'] === '1'));
+    assert.ok (requests.every (item => item.options.headers['X-Requested-With'] === 'borg-webgui'));
     assert.equal (doc.body.textContent.includes ('repository-secret'), false);
 });
 
@@ -148,14 +149,14 @@ test ('main-page Run users can cancel queued or running backups without admin ac
         requests.push ({ url, options });
         return { ok: true, json: async () => url.includes ('/cancel') ? { cancelled: true } : { admin: false, backups: {}, state: [], scheduled: [], backupRuns: [{ id: 'run-id', backupId: 'job', state: 'running', message: 'Running' }] } };
     };
-    dom.window.eval (fs.readFileSync (require.resolve ('../public/index.js'), 'utf8'));
+    dom.window.eval (sessionScript); dom.window.eval (fs.readFileSync (require.resolve ('../public/index.js'), 'utf8'));
     dom.window.fetch_status (); await settle ();
     assert.equal (dom.window.document.getElementById ('admin-nav').hidden, true);
     const cancel = dom.window.document.querySelector ('#backup-runs button'); assert.ok (cancel);
     cancel.click (); await settle ();
     const request = requests.find (item => item.url === '/api/admin/runs/run-id/cancel');
     assert.equal (request.options.method, 'POST');
-    assert.equal (request.options.headers['X-Borg-Admin'], '1');
+    assert.equal (request.options.headers['X-Requested-With'], 'borg-webgui');
 });
 
 test ('backup console starts a specific destination, follows live output and filters completed statistics', async t => {
@@ -205,7 +206,7 @@ test ('delayed restores and backups say why they wait, on the main page and in t
         backupRuns: [
             { id: 'r1', backupId: 'web', sourceName: 'Web', destinationName: 'Local array', state: 'waiting', message: 'Waiting for the repository; in use by restore for jmeyer (a1b2c3d4)', waitingSince: '2026-12-03T02:00:00Z' },
             { id: 'r2', backupId: 'mail', sourceName: 'Mail', destinationName: 'Local array', state: 'queued', message: 'Queued until Local array (waiting) has finished' }] }) });
-    dom.window.eval (fs.readFileSync (require.resolve ('../public/index.js'), 'utf8'));
+    dom.window.eval (sessionScript); dom.window.eval (fs.readFileSync (require.resolve ('../public/index.js'), 'utf8'));
     dom.window.fetch_status (); await settle ();
     const doc = dom.window.document;
     const restore = doc.querySelector ('#state .entry');
@@ -239,7 +240,7 @@ async function mainPage (t, status, requests = []) {
         requests.push ({ url, options });
         return { ok: true, json: async () => url.includes ('/cancel') ? { cancelled: true } : structuredClone (status) };
     };
-    dom.window.eval (fs.readFileSync (require.resolve ('../public/index.js'), 'utf8'));
+    dom.window.eval (sessionScript); dom.window.eval (fs.readFileSync (require.resolve ('../public/index.js'), 'utf8'));
     dom.window.fetch_status (); await settle ();
     return dom.window.document;
 }

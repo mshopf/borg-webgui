@@ -27,7 +27,7 @@ The primary files, relative to the server's working directory, are:
 | --- | --- |
 | `etc/server.json` | Ports, legacy restore trees, cache limits, history retention and client confirmation thresholds |
 | `etc/management.json` | Backup definitions, schedules, users, grants and repository/SSH credentials |
-| `var/state.db` | SQLite database: backup, initialization and restore jobs, scheduled-slot records and the audit log |
+| `var/state.db` | SQLite database: backup, initialization and restore jobs, scheduled-slot records, the audit log and web sessions |
 | `log/backups/RUN_ID.log` | Detailed Borg/SSH output and JSON statistics, with configured passphrases redacted |
 | `log/HANDLE.log` | Output of a restore request (`borg extract --list`) |
 | `data/managed/ID-data-tree.bin` | Automatically generated restore index |
@@ -60,11 +60,46 @@ backups and gain no backup-run permissions. After import, user changes belong in
 the access page, not the legacy authentication object. Invalid JSON or an invalid
 management document stops startup instead of resetting permissions.
 
-Use HTTPS for deployments that are accessed over a network: the existing HTTP
-Basic authentication sends the browser's credentials on authenticated requests.
-The status endpoint, backup listings, and logs now require authentication and are
-filtered by permissions. Legacy extensions that accessed status anonymously must
-send credentials.
+Use HTTPS for deployments that are accessed over a network. The status endpoint,
+backup listings, and logs require authentication and are filtered by permissions.
+Legacy extensions that accessed status anonymously must send credentials.
+
+### Sign-in and sessions
+
+The web UI signs in at `/login.html`; every page goes there when it gets a 401 and
+returns to the page afterwards. **Sign out** is in the navigation of every page.
+A sign-in creates a session: the browser receives the cookie `borg_session`
+(`HttpOnly`, `SameSite=Strict`, `Path=/`, and `Secure` when served over HTTPS), and
+`var/state.db` stores only a SHA-256 hash of it with the user, times, client address
+and user agent. A session ends after `session_idle_minutes` without a request
+(default 480) and at the latest `session_max_days` after sign-in (default 7); the
+cookie itself lasts until the browser is closed. Disabling or deleting a user ends
+all of their sessions; a new password ends the user's other sessions.
+
+Scripts keep using HTTP Basic authentication on every request
+(`curl -u user:password https://host/api/status`). A successful Basic verification is
+remembered for five minutes. The API answers requests of the web UI (header
+`X-Requested-With: borg-webgui`) and event streams with a plain 401, so the browser
+never shows its own Basic-auth dialog.
+
+Failed sign-ins, by form or Basic authentication, are counted per user name and per
+client address in memory. From the fifth failure on, the next attempt must wait
+1, 2, 4, … seconds (at most a minute); earlier attempts get `429` with
+`Retry-After` without checking the password. `login_lockout_failures` failures
+(default 10) lock the user for `login_lockout_minutes` (default 15), also for the
+correct password and for scripts. Counters are forgotten after a restart or when
+no failure happened for the lockout period.
+
+| API | Purpose |
+| --- | --- |
+| `POST /api/session` `{ "user", "password" }` | Sign in; returns the user (ID, administrator flag, grants) |
+| `GET /api/session` | The signed-in user, or 401 |
+| `DELETE /api/session` `{}` | Sign out |
+
+Every write must be JSON and, when the browser sends an `Origin`, come from the same
+origin. Writes authenticated by the session cookie, and all `/api/admin` writes,
+also need the header `X-Requested-With: borg-webgui`, which other sites cannot send;
+the older `X-Borg-Admin: 1` is still accepted.
 
 ## Backup administration
 
@@ -240,8 +275,9 @@ Open `/admin-access.html` to add/edit/remove users and repository credentials.
 New web passwords require at least twelve characters. A blank password or
 passphrase field retains an existing secret; a separate checkbox explicitly
 removes a stored repository passphrase. The browser clears secret fields after a
-successful save. All management writes require JSON, a same-origin check and a
-custom header. Revision numbers protect concurrent configuration edits.
+successful save. All management writes require JSON, a same-origin check and the
+`X-Requested-With: borg-webgui` header. Revision numbers protect concurrent
+configuration edits.
 
 Administrators can configure sources, repositories, credentials and arbitrary
 absolute paths available to the service account. This is a trusted operator role.
@@ -285,6 +321,9 @@ Entries record the time, the acting user, the action and its target:
 | `credential.save`, `credential.delete` | Created, whether the passphrase changed or is set, SSH key file path |
 | `backup.run`, `backup.cancel`, `initialize.run`, `initialize.cancel` | Job ID |
 | `restore.request`, `restore.cancel` | Job ID and handle; for requests the archive, number of paths and first path |
+| `session.login`, `session.logout` | Client address (sign-in only) |
+| `session.failed` | Client address and method (`password` or `basic`); user and target are the name that was tried |
+| `session.lockout` | Client address and the end of the lockout |
 
 Passwords, password hashes and passphrases are never recorded. Scheduled and
 catch-up runs are not user actions and appear only in the run history.

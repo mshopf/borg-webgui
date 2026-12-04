@@ -5,6 +5,7 @@ const { JSDOM } = require ('jsdom');
 
 const html = fs.readFileSync (require.resolve ('../public/listing.html'), 'utf8');
 const script = fs.readFileSync (require.resolve ('../public/listing.js'), 'utf8');
+const sessionScript = fs.readFileSync (require.resolve ('../public/session.js'), 'utf8');
 const settle = async () => { for (let i = 0; i < 20; i++) await new Promise (resolve => { setImmediate (resolve); }); };
 
 test ('backup-first selection, paging, lazy directories, special names and restore', async t => {
@@ -25,7 +26,7 @@ test ('backup-first selection, paging, lazy directories, special names and resto
         else data = { c: { 'history': { a: [-1, 2], s: 3 } } };
         return { ok: true, json: async () => data };
     };
-    window.eval (script);
+    window.eval (sessionScript); window.eval (script);
     await settle ();
     const doc = window.document;
     assert.equal (doc.querySelector ('#archive').value, '2');
@@ -76,7 +77,7 @@ test ('files-first restore needs a deliberate backup choice and reports refused 
         else data = { c: { 'history': { a: [-1, 2], s: 3 } } };
         return { ok: true, json: async () => data };
     };
-    window.eval (script);
+    window.eval (sessionScript); window.eval (script);
     await settle ();
     const doc = window.document;
     doc.querySelector ('#root > ul > li:nth-child(1) > .entry').click ();

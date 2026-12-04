@@ -3,12 +3,9 @@ const page = document.body.dataset.page;
 const notice = document.getElementById ('notice');
 let configuration;
 function message (text, error = false) { notice.textContent = text; notice.className = error ? 'error' : ''; }
-async function request (route, method = 'GET', body) {
-    const response = await fetch ('/api/admin' + route, { method, cache: 'no-store',
-        headers: { 'Content-Type': 'application/json', 'X-Borg-Admin': '1' }, body: body === undefined ? undefined : JSON.stringify (body) });
-    const json = await response.json ();
-    if (!response.ok) throw Error (json.error ?? 'Request failed (' + response.status + ')');
-    return json;
+/* global apiJson */
+function request (route, method = 'GET', body) {
+    return apiJson ('/api/admin' + route, { method, body: body === undefined ? undefined : JSON.stringify (body) });
 }
 function element (tag, text, parent, attributes = {}) {
     const node = document.createElement (tag); if (text !== undefined) node.textContent = text;

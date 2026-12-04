@@ -4,7 +4,6 @@ import { promises as fs } from 'node:fs';
 import path from 'node:path';
 import { z } from 'zod';
 
-const SCHEMA_VERSION = 1;
 
 export const jobKinds = ['backup', 'initialize', 'restore'] as const;
 export const jobStates = ['queued', 'waiting', 'running', 'done', 'warning', 'error', 'cancelled', 'interrupted', 'skipped'] as const;
@@ -61,6 +60,21 @@ export interface AuditEntry {
     target: string;
     detail: Record<string, unknown>;
 }
+/** A signed-in browser. Only a SHA-256 hash of the cookie value is stored. */
+export interface Session {
+    idHash: string;
+    user: string;
+    created: string;
+    lastSeen: string;
+    /** Absolute end of the session. */
+    expires: string;
+    address: string;
+    userAgent: string;
+}
+const sessionRowSchema = z.object ({
+    id_hash: z.string (), user: z.string (), created: z.string (), last_seen: z.string (), expires: z.string (), address: z.string (), user_agent: z.string ()
+}).transform (row => ({ idHash: row.id_hash, user: row.user, created: row.created, lastSeen: row.last_seen, expires: row.expires,
+    address: row.address, userAgent: row.user_agent }));
 export interface JobQuery {
     kinds: readonly JobKind[];
     /** Restrict to these targets (null: all) ... */
@@ -147,6 +161,15 @@ CREATE TABLE audit (
 ) STRICT;
 CREATE INDEX audit_time ON audit (at);
 `;
+/** Applied in order to reach the next schema version; a new database runs all of them after SCHEMA. */
+const MIGRATIONS = [
+    `CREATE TABLE sessions (
+        id_hash TEXT PRIMARY KEY, user TEXT NOT NULL, created TEXT NOT NULL, last_seen TEXT NOT NULL, expires TEXT NOT NULL,
+        address TEXT NOT NULL, user_agent TEXT NOT NULL
+    ) STRICT, WITHOUT ROWID;
+    CREATE INDEX sessions_user ON sessions (user);`
+];
+const SCHEMA_VERSION = 1 + MIGRATIONS.length;
 const JOB_COLUMNS = 'rowid AS seq, id, kind, target, source_id, source_name, destination_name, origin, requested_by, state, queued_at, started_at, ' +
     'finished_at, waiting_since, retry_at, message, exit_code, archive, slot, handle, statistics, params';
 const JOB_FILTER = `kind IN (SELECT value FROM json_each ($kinds))
@@ -162,11 +185,18 @@ export class StateStore {
         db.exec ('PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL; PRAGMA busy_timeout = 5000;');
         db.exec ('CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL) STRICT');
         const getMeta = db.prepare ('SELECT value FROM meta WHERE key = ?');
-        const version = getMeta.get ('schema_version')?.value;
-        if (version === undefined) {
-            db.exec ('BEGIN IMMEDIATE; ' + SCHEMA + ` INSERT INTO meta VALUES ('schema_version', '${SCHEMA_VERSION}'); COMMIT;`);
-        } else if (Number (version) !== SCHEMA_VERSION) {
-            throw Error ('var/state.db has schema version ' + String (version) + '; this server needs version ' + SCHEMA_VERSION);
+        const stored = getMeta.get ('schema_version')?.value;
+        if (stored === undefined) db.exec ('BEGIN IMMEDIATE; ' + SCHEMA + ` INSERT INTO meta VALUES ('schema_version', '1'); COMMIT;`);
+        const version = stored === undefined ? 1 : Number (stored);
+        if (!Number.isSafeInteger (version) || version < 1 || version > SCHEMA_VERSION) {
+            throw Error ('var/state.db has schema version ' + String (stored) + '; this server supports up to version ' + SCHEMA_VERSION);
+        }
+        for (let next = version + 1; next <= SCHEMA_VERSION; next++) {
+            db.exec ('BEGIN IMMEDIATE');
+            try {
+                db.exec (String (MIGRATIONS[next - 2]) + `; UPDATE meta SET value = '${next}' WHERE key = 'schema_version'`);
+                db.exec ('COMMIT');
+            } catch (error) { db.exec ('ROLLBACK'); throw error; }
         }
         this.statements = {
             begin: db.prepare ('BEGIN IMMEDIATE'), commit: db.prepare ('COMMIT'), rollback: db.prepare ('ROLLBACK'),
@@ -206,7 +236,13 @@ export class StateStore {
             sameAuditTime: db.prepare ('SELECT id, at, user, action, target, detail FROM audit WHERE at = ? AND id < ? ORDER BY id DESC'),
             pruneJobs: db.prepare (`DELETE FROM jobs WHERE queued_at < ? AND state NOT IN ('queued', 'waiting', 'running')`),
             pruneSlots: db.prepare ('DELETE FROM schedule_slots WHERE slot < ?'),
-            pruneAudit: db.prepare ('DELETE FROM audit WHERE at < ?')
+            pruneAudit: db.prepare ('DELETE FROM audit WHERE at < ?'),
+            putSession: db.prepare ('INSERT INTO sessions VALUES (?, ?, ?, ?, ?, ?, ?)'),
+            getSession: db.prepare ('SELECT * FROM sessions WHERE id_hash = ?'),
+            touchSession: db.prepare ('UPDATE sessions SET last_seen = ? WHERE id_hash = ?'),
+            deleteSession: db.prepare ('DELETE FROM sessions WHERE id_hash = ?'),
+            deleteUserSessions: db.prepare ('DELETE FROM sessions WHERE user = ? AND id_hash IS NOT ?'),
+            pruneSessions: db.prepare ('DELETE FROM sessions WHERE expires <= ? OR last_seen <= ?')
         };
     }
 
@@ -323,6 +359,22 @@ export class StateStore {
             this.statements.pruneAudit.run (time);
         });
     }
+
+    createSession (session: Session): void {
+        this.statements.putSession.run (session.idHash, session.user, session.created, session.lastSeen, session.expires, session.address, session.userAgent);
+    }
+    session (idHash: string): Session | undefined {
+        const row = this.statements.getSession.get (idHash);
+        return row === undefined ? undefined : sessionRowSchema.parse (row);
+    }
+    touchSession (idHash: string, at: Date): void { this.statements.touchSession.run (at.toISOString (), idHash); }
+    deleteSession (idHash: string): void { this.statements.deleteSession.run (idHash); }
+    /** Ends every session of `user`, except the one with hash `except`; returns how many ended. */
+    deleteUserSessions (user: string, except?: string): number {
+        return Number (this.statements.deleteUserSessions.run (user, except ?? null).changes);
+    }
+    /** Removes sessions past their absolute end or idle since `idleBefore`. */
+    pruneSessions (now: Date, idleBefore: Date): void { this.statements.pruneSessions.run (now.toISOString (), idleBefore.toISOString ()); }
 
     private one (statement: StatementSync, key: string): Job | undefined {
         const row = statement.get (key);

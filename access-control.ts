@@ -1,22 +1,76 @@
 import argon2 from 'argon2';
-import { createHmac, randomBytes } from 'node:crypto';
+import { createHash, createHmac, randomBytes } from 'node:crypto';
 import type { Request, Response, NextFunction } from 'express';
 import type { ManagementStore } from './management-store';
+import type { StateStore } from './state-store';
 import type { ManagedUser, AccessRight } from './management-schema';
 import { allowed } from './management-schema';
+import { LoginThrottle } from './login-throttle';
 
 const VERIFIED_TTL_MS = 5 * 60 * 1000;
 const VERIFIED_MAX = 1000;
+const DAY_MS = 24 * 3600000;
+/** `last_seen` is written at most this often per session. */
+const TOUCH_INTERVAL_MS = 60000;
+const PRUNE_INTERVAL_MS = 3600000;
+export const SESSION_COOKIE = 'borg_session';
+
+export interface SessionSettings {
+    idleMinutes: number;
+    maxDays: number;
+    lockoutFailures: number;
+    lockoutMinutes: number;
+}
+export interface AccessOptions {
+    settings?: () => SessionSettings;
+    /** Current time for sessions and sign-in throttling; tests inject one. */
+    clock?: () => Date;
+}
+const DEFAULT_SETTINGS: SessionSettings = { idleMinutes: 480, maxDays: 7, lockoutFailures: 10, lockoutMinutes: 15 };
+
+/** How a request was authenticated: by a session cookie (with that session's hash) or by HTTP Basic. */
+export interface Principal { user: ManagedUser; session?: string }
+export type SignInResult = { user: ManagedUser } | { status: 401 | 429; error: string; retryAfter?: number };
+
+/** Session-authenticated requests: the browser attaches the cookie on its own, so their writes need the UI header. */
+const cookieRequests = new WeakSet<Request> ();
+
+function sessionHash (token: string): string { return createHash ('sha256').update (token).digest ('hex'); }
+function cookie (req: Request, name: string): string | undefined {
+    for (const part of (req.headers.cookie ?? '').split (';')) {
+        const index = part.indexOf ('=');
+        if (index >= 0 && part.slice (0, index).trim () === name) return part.slice (index + 1).trim ();
+    }
+    return undefined;
+}
+function basicCredentials (req: Request): { user: string; password: string } | undefined {
+    const match = /^Basic ([A-Za-z0-9+/=]+)$/i.exec (req.headers.authorization ?? '');
+    const decoded = match?.[1] ? Buffer.from (match[1], 'base64').toString ('utf8') : '';
+    const colon = decoded.indexOf (':');
+    return colon < 0 ? undefined : { user: decoded.slice (0, colon), password: decoded.slice (colon + 1) };
+}
+/** Requests of the web UI (and event streams) get a plain 401, never the browser's Basic-auth dialog. */
+export function uiRequest (req: Request): boolean {
+    return req.headers['x-requested-with'] === 'borg-webgui' || (req.headers.accept ?? '').includes ('text/event-stream');
+}
+function address (req: Request): string { return req.ip ?? req.socket.remoteAddress ?? ''; }
 
 export class AccessControl {
-    private principals = new WeakMap<Request, ManagedUser> ();
+    private principals = new WeakMap<Request, Principal> ();
     // HMAC(user, password) -> hash it was verified against. Holds no passwords; the key never leaves the process.
     private verified = new Map<string, { passwordHash: string; expires: number }> ();
     private verifiedKey = randomBytes (32);
-    constructor (private store: ManagementStore) {}
+    private throttle = new LoginThrottle (() => ({ failures: this.settings ().lockoutFailures, minutes: this.settings ().lockoutMinutes }));
+    /** Verified instead of a real hash for unknown or disabled users, so they take as long as wrong passwords. */
+    private decoy?: Promise<string>;
+    private prunedAt = 0;
+    constructor (private store: ManagementStore, private state: StateStore, private options: AccessOptions = {}) {}
+
+    private settings (): SessionSettings { return this.options.settings?.() ?? DEFAULT_SETTINGS; }
+    private now (): Date { return this.options.clock?.() ?? new Date (); }
     /**
      * Basic authentication sends the password with every request. Re-running Argon2 (64 MiB, tens of
-     * milliseconds) for every poll is wasteful, so a successful verification is remembered for a few
+     * milliseconds) for every request is wasteful, so a successful verification is remembered for a few
      * minutes. A changed password hash or a disabled account invalidates it immediately.
      */
     private async verify (user: ManagedUser, password: string): Promise<boolean> {
@@ -33,22 +87,107 @@ export class AccessControl {
         }
         return verified;
     }
-    authenticate = async (req: Request, res: Response, next: NextFunction): Promise<void> => {
-        const match = /^Basic ([A-Za-z0-9+/=]+)$/i.exec (req.headers.authorization ?? '');
-        const decoded = match?.[1] ? Buffer.from (match[1], 'base64').toString ('utf8') : '';
-        const colon = decoded.indexOf (':');
-        const user = colon >= 0 ? this.store.snapshot ().users.find (item => item.id === decoded.slice (0, colon)) : undefined;
-        const verified = user?.enabled === true && await this.verify (user, decoded.slice (colon + 1));
-        if (!verified || !user) {
-            res.setHeader ('WWW-Authenticate', 'Basic realm="borg-backup", charset="UTF-8"');
-            res.status (401).json ({ error: 'Authentication required' }); return;
+    /**
+     * Checks a sign-in (form or Basic). Throttled attempts are rejected before Argon2 runs; failures and
+     * lockouts are audited under the attempted name, never with the password.
+     */
+    private async checkPassword (name: string, password: string, from: string, method: 'password' | 'basic'): Promise<SignInResult> {
+        // User IDs have at most 64 characters; longer names cannot match and must not fill memory or the audit log.
+        const attempted = name.slice (0, 65);
+        const now = this.now ().getTime ();
+        const wait = this.throttle.wait (attempted, from, now);
+        if (wait > 0) return { status: 429, error: 'Too many failed sign-ins; try again later', retryAfter: Math.ceil (wait / 1000) };
+        const user = this.store.user (name);
+        if (user?.enabled === true && await this.verify (user, password)) {
+            this.throttle.success (attempted, from);
+            return { user };
         }
-        this.principals.set (req, user); next ();
+        if (user?.enabled !== true) {
+            this.decoy ??= argon2.hash (randomBytes (16));
+            await argon2.verify (await this.decoy, password).catch (() => false);
+        }
+        const lockedUntil = this.throttle.failure (attempted, from, now);
+        this.state.audit (attempted, 'session.failed', attempted, { address: from, method });
+        if (lockedUntil !== undefined) this.state.audit (attempted, 'session.lockout', attempted, { address: from, until: new Date (lockedUntil).toISOString () });
+        return { status: 401, error: 'Invalid user name or password' };
+    }
+    /** The principal of a valid session cookie; an ended or invalid session is removed and its cookie cleared. */
+    private sessionPrincipal (req: Request, res: Response): Principal | undefined {
+        const token = cookie (req, SESSION_COOKIE);
+        if (!token) return undefined;
+        const idHash = sessionHash (token);
+        const session = this.state.session (idHash);
+        const now = this.now ().getTime ();
+        const { idleMinutes, maxDays } = this.settings ();
+        const current = session !== undefined && now < Date.parse (session.expires) && now < Date.parse (session.created) + maxDays * DAY_MS &&
+            now < Date.parse (session.lastSeen) + idleMinutes * 60000;
+        const user = current ? this.store.user (session.user) : undefined;
+        if (!session || !user?.enabled) {
+            if (session) this.state.deleteSession (idHash);
+            this.clearCookie (req, res);
+            return undefined;
+        }
+        if (now - Date.parse (session.lastSeen) >= TOUCH_INTERVAL_MS) this.state.touchSession (idHash, new Date (now));
+        return { user, session: idHash };
+    }
+    private clearCookie (req: Request, res: Response): void {
+        res.clearCookie (SESSION_COOKIE, { httpOnly: true, sameSite: 'strict', path: '/', secure: req.secure });
+    }
+
+    /** Session cookie first, then HTTP Basic (for scripts). */
+    authenticate = async (req: Request, res: Response, next: NextFunction): Promise<void> => {
+        const session = this.sessionPrincipal (req, res);
+        if (session) {
+            this.principals.set (req, session); cookieRequests.add (req); next (); return;
+        }
+        const credentials = basicCredentials (req);
+        if (credentials) {
+            const result = await this.checkPassword (credentials.user, credentials.password, address (req), 'basic');
+            if ('user' in result) { this.principals.set (req, { user: result.user }); next (); return; }
+            if (result.status === 429) {
+                res.setHeader ('Retry-After', String (result.retryAfter));
+                res.status (429).json ({ error: result.error }); return;
+            }
+        }
+        if (!uiRequest (req)) res.setHeader ('WWW-Authenticate', 'Basic realm="borg-backup", charset="UTF-8"');
+        res.status (401).json ({ error: 'Authentication required' });
     };
+    /** Verifies the password and starts a session: a random cookie value, of which only a hash is stored. */
+    async signIn (req: Request, res: Response, name: string, password: string): Promise<SignInResult> {
+        const from = address (req);
+        const result = await this.checkPassword (name, password, from, 'password');
+        if (!('user' in result)) return result;
+        const token = randomBytes (32).toString ('base64url');
+        const now = this.now ();
+        this.state.createSession ({ idHash: sessionHash (token), user: result.user.id, created: now.toISOString (), lastSeen: now.toISOString (),
+            expires: new Date (now.getTime () + this.settings ().maxDays * DAY_MS).toISOString (), address: from,
+            userAgent: (req.headers['user-agent'] ?? '').slice (0, 512) });
+        res.cookie (SESSION_COOKIE, token, { httpOnly: true, sameSite: 'strict', path: '/', secure: req.secure });
+        this.state.audit (result.user.id, 'session.login', result.user.id, { address: from });
+        if (now.getTime () - this.prunedAt >= PRUNE_INTERVAL_MS) {
+            this.prunedAt = now.getTime ();
+            this.state.pruneSessions (now, new Date (now.getTime () - this.settings ().idleMinutes * 60000));
+        }
+        return result;
+    }
+    /** Ends the request's session, if it has one, and clears the cookie. */
+    signOut (req: Request, res: Response): void {
+        const principal = this.principals.get (req);
+        if (principal?.session) {
+            this.state.deleteSession (principal.session);
+            this.state.audit (principal.user.id, 'session.logout', principal.user.id);
+        }
+        this.clearCookie (req, res);
+    }
+    /** Ends the sessions of `user`; when that user made the request `keep`, its own session continues. */
+    endSessions (user: string, keep?: Request): void {
+        const current = keep ? this.principals.get (keep) : undefined;
+        this.state.deleteUserSessions (user, current?.user.id === user ? current.session : undefined);
+    }
     principal (req: Request): ManagedUser {
-        const user = this.principals.get (req);
-        if (!user) throw Object.assign (Error ('Authentication required'), { status: 401 });
-        return user;
+        const principal = this.principals.get (req);
+        if (!principal) throw Object.assign (Error ('Authentication required'), { status: 401 });
+        return principal.user;
     }
     requireAdmin (req: Request): ManagedUser {
         const user = this.principal (req);
@@ -61,12 +200,19 @@ export class AccessControl {
         return user;
     }
 }
-/** JSON + a non-simple header prevents cookie/basic-auth cross-site form submissions. */
+/**
+ * Writes must be JSON from this origin; that alone stops cross-site forms. Cookie-authenticated writes
+ * and administration writes also need the UI header `X-Requested-With: borg-webgui`, which other sites
+ * cannot send. The older `X-Borg-Admin: 1` is still accepted.
+ */
 export function protectMutation (req: Request, _res: Response, next: NextFunction): void {
     if (['GET', 'HEAD', 'OPTIONS'].includes (req.method)) { next (); return; }
     if (!req.is ('application/json')) { next (Object.assign (Error ('JSON content type required'), { status: 415 })); return; }
     const origin = req.headers.origin;
     if (origin && origin !== req.protocol + '://' + req.get ('host')) { next (Object.assign (Error ('Cross-origin writes are not allowed'), { status: 403 })); return; }
-    if (req.path.startsWith ('/admin/') && req.headers['x-borg-admin'] !== '1') { next (Object.assign (Error ('Admin request header required'), { status: 403 })); return; }
+    const marked = req.headers['x-requested-with'] === 'borg-webgui' || req.headers['x-borg-admin'] === '1';
+    if (!marked && (cookieRequests.has (req) || req.path.startsWith ('/admin/'))) {
+        next (Object.assign (Error ('Request header X-Requested-With: borg-webgui required'), { status: 403 })); return;
+    }
     next ();
 }

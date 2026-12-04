@@ -46,7 +46,6 @@ setInterval(() => {}, 1000);
     const store = await ManagementStore.open (path.join (dir, 'etc'));
     const user = (id, grant) => ({ id, enabled: true, admin: id === 'admin', passwordHash: hash, grants: grant ? [{ backup: 'b', browse: true, restore: grant === 'restore', run: false }] : [] });
     await store.update (draft => { draft.users.push (user ('admin'), user ('alice', 'restore'), user ('bob', 'restore'), user ('carol', 'browse')); });
-    const access = new AccessControl (store);
     const locks = new RepositoryLocks ();
     const trees = {
         get: name => name === 'b' ? { archives: [null, '2026-12-01-030000'], restore: path.join (dir, 'restore'), borg_repo: '/repo/b' } : undefined,
@@ -54,6 +53,7 @@ setInterval(() => {}, 1000);
     };
     const config = () => ({ max_status_entries: 30, client_config: {} });
     const serve = async state => {
+        const access = new AccessControl (store, state);
         const restores = new RestoreQueue (state, locks, { lockWaitSeconds: () => 1 });
         const service = new BackupService (store, state, async () => 0);
         const app = express ();

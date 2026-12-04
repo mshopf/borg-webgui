@@ -189,6 +189,9 @@ export function managementRouter ({ store, service, access, state, onChanged, le
                 grantsAdded: after.filter (grant => !before.includes (grant)), grantsRemoved: before.filter (grant => !after.includes (grant)) };
         }, input.revision);
         audit (req, 'user.save', input.user.id, detail);
+        // A disabled account loses every session; a new password ends the account's other sessions.
+        if (!input.user.enabled) access.endSessions (input.user.id);
+        else if (passwordHash !== undefined) access.endSessions (input.user.id, req);
         return res.json ({ revision: result.revision });
     });
     router.delete ('/users/:id', async (req, res) => {
@@ -199,6 +202,7 @@ export function managementRouter ({ store, service, access, state, onChanged, le
             draft.users = draft.users.filter (user => user.id !== req.params.id);
         }, input.revision);
         if (removed) audit (req, 'user.delete', req.params.id);
+        access.endSessions (req.params.id);
         return res.json ({ revision: result.revision });
     });
     router.put ('/credentials/:id', async (req, res) => {

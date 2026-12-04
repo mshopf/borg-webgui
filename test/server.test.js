@@ -74,6 +74,14 @@ if (fs.existsSync(hold) && args.at(-1).includes(fs.readFileSync(hold, 'utf8'))) 
     }
     assert.equal ((await request ('/api/data/api/missing?archive=1')).status, 404);
     assert.equal ((await fetch (url + '/listing.html')).status, 200);
+    assert.equal ((await fetch (url + '/login.html')).status, 200);
+    // The web UI signs in once and then uses the session cookie.
+    const ui = { 'X-Requested-With': 'borg-webgui' };
+    assert.equal ((await fetch (url + '/api/status', { headers: ui })).headers.get ('www-authenticate'), null);
+    const signIn = await fetch (url + '/api/session', { method: 'POST', headers: { ...ui, 'Content-Type': 'application/json' }, body: JSON.stringify ({ user: 'test', password: 'password' }) });
+    assert.equal (signIn.status, 200);
+    const sessionCookie = signIn.headers.get ('set-cookie').split (';')[0];
+    assert.equal ((await (await fetch (url + '/api/archives/api', { headers: { ...ui, Cookie: sessionCookie } })).json ()).length, 2);
     const post = body => fetch (url + '/api/restore/api', { method: 'POST',
         headers: { ...headers, 'Content-Type': 'application/json' }, body: JSON.stringify (body) });
     for (const body of [null, {}, [], { archive: 1, list: ['file'] },

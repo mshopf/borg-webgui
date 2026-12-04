@@ -209,3 +209,24 @@ test ('history older than job_history_days is removed, active jobs and recent en
     assert.equal (state.slotOutcome ('web', '2026-10-01T03:00:00.000Z'), undefined);
     assert.deepEqual (state.auditEntries (undefined, 100).map (entry => entry.target), ['bob']);
 });
+
+test ('an older state.db is migrated in place and a newer one is refused', async t => {
+    const { DatabaseSync } = require ('node:sqlite');
+    const { dir, open } = await sandbox (t);
+    const first = await open ();
+    first.putJob (job ({}));
+    first.close ();
+    // Version 1 had no sessions table.
+    const db = new DatabaseSync (path.join (dir, 'var/state.db'));
+    db.exec ("DROP TABLE sessions; UPDATE meta SET value = '1' WHERE key = 'schema_version'");
+    db.close ();
+    const migrated = await open ();
+    assert.equal (runs (migrated).length, 1);
+    migrated.createSession ({ idHash: 'h', user: 'alice', created: 'c', lastSeen: 'l', expires: 'e', address: 'a', userAgent: 'u' });
+    assert.equal (migrated.session ('h').user, 'alice');
+    const version = Number (migrated.meta ('schema_version'));
+    assert.ok (version >= 2);
+    migrated.setMeta ('schema_version', String (version + 1));
+    migrated.close ();
+    await assert.rejects (open (), /schema version \d+; this server supports up to version \d+/);
+});

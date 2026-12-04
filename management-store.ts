@@ -2,7 +2,7 @@ import { promises as fs } from 'node:fs';
 import path from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { managementSchema } from './management-schema';
-import type { ManagementDocument } from './management-schema';
+import type { ManagedUser, ManagementDocument } from './management-schema';
 import type { Config } from './types';
 
 export function configurationDirectory (): string {
@@ -30,6 +30,8 @@ export class ManagementStore {
         return new ManagementStore (filename, document);
     }
     snapshot (): ManagementDocument { return structuredClone (this.document); }
+    /** The current account without copying the whole document (once per request); callers must not modify it. */
+    user (id: string): ManagedUser | undefined { return this.document.users.find (user => user.id === id); }
     async update (mutate: (draft: ManagementDocument) => void, expectedRevision?: number): Promise<ManagementDocument> {
         const operation = this.pending.catch (() => {}).then (async () => {
             if (expectedRevision !== undefined && expectedRevision !== this.document.revision) throw Object.assign (Error ('Configuration changed; reload before saving'), { status: 409 });
