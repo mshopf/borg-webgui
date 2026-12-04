@@ -16,7 +16,8 @@ test ('authenticated API serves snapshots, union trees and rejects invalid queri
     await fs.writeFile (path.join (dir, 'config.js'), configSource);
     await fs.writeFile (path.join (dir, 'borg.log'), 'legacy start\n');
     const filename = '2024-01-01-120000.json';
-    await fs.writeFile (path.join (dir, filename), JSON.stringify ({ type: '-', path: 'dir/file', size: 5, isomtime: '2024-01-01T12:00:00' }));
+    await fs.writeFile (path.join (dir, filename), [{ type: '-', path: 'dir/file', size: 5, isomtime: '2024-01-01T12:00:00' },
+        { type: '-', path: 'dir/sub dir/deep', size: 3, isomtime: '2024-01-01T12:00:00' }].map (entry => JSON.stringify (entry)).join ('\n') + '\n');
     const build = spawnSync (process.execPath, [path.resolve (__dirname, '../tree.js'), '-c', '-m', 'api-data-tree.bin', '+' + filename], { cwd: dir, encoding: 'utf8' });
     assert.equal (build.status, 0, build.stderr);
     await fs.mkdir (path.join (dir, 'log'));
@@ -63,6 +64,9 @@ if (fs.existsSync(hold) && args.at(-1).includes(fs.readFileSync(hold, 'utf8'))) 
     assert.equal (snapshot.c['/dir'].o, undefined);
     const nested = await (await request ('/api/data/api/dir?archive=1')).json ();
     assert.equal (nested.c.file.s, 5);
+    // Multi-segment paths reach the handler as one path, in both views.
+    assert.equal ((await (await request ('/api/data/api/dir/sub%20dir?archive=1')).json ()).c.deep.s, 3);
+    assert.equal ((await (await request ('/api/data/api/dir/sub%20dir/')).json ()).c.deep.s, 3);
     const union = await (await request ('/api/data/api/')).json ();
     assert.deepEqual (union.c['/dir'].a, [-1]);
     for (const query of ['archive=0', 'archive=2', 'archive=nope', 'archive=1&cursor=-1', 'archive=1&cursor=1.2']) {

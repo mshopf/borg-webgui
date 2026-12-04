@@ -1,4 +1,5 @@
-import { readFileSync, existsSync } from 'node:fs';
+import { readFileSync, existsSync, watch } from 'node:fs';
+import type { FSWatcher } from 'node:fs';
 import { promises as fs } from 'node:fs';
 import path from 'node:path';
 import type { Config, DataConfig } from './types';
@@ -82,6 +83,30 @@ export function readConfig (): Config {
         return parseConfigValue (value);
     }
     return parseConfig (readFileSync (filename, 'utf8'));
+}
+
+/** The current settings, re-read when the configuration file changes. Ports, data trees and hooks need a restart. */
+export class LiveConfig {
+    private watcher?: FSWatcher;
+    private retry?: ReturnType<typeof setTimeout>;
+    constructor (public current: Config) {}
+    watch (): void {
+        this.watcher?.close ();
+        this.watcher = watch (configurationFile (), { persistent: false }, () => { this.reload (); });
+    }
+    private reload (): void {
+        clearTimeout (this.retry);
+        try {
+            this.current = readConfig ();
+            console.log ('re-loaded config');
+            // Editors replace the file; the old watcher would observe the unlinked inode.
+            this.watch ();
+        } catch {
+            this.retry = setTimeout (() => { this.reload (); }, 5000);
+            this.retry.unref ();
+        }
+    }
+    close (): void { this.watcher?.close (); clearTimeout (this.retry); }
 }
 
 /**
