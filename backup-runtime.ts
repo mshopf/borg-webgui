@@ -152,6 +152,7 @@ export class BackupService {
         } else {
             const found = destinationPlan (document, id);
             if (!found) throw Object.assign (Error ('Unknown destination'), { status: 404 });
+            if (found.origin.type === 'external' && !found.index) throw conflict ('Destination ' + id + ' keeps no restore index; enable its index to refresh it');
             destination = withSecrets (found, passphrase);
             plan = { kind: destination.origin.type === 'external' ? 'index' : 'backup', destination };
         }
@@ -303,7 +304,8 @@ export class BackupService {
         const checked = this.state.meta (CHECKED_UNTIL);
         for (const plan of destinationPlans (this.store.snapshot ())) {
             const firstSeen = this.state.firstSeen (plan.id, now);
-            if (!plan.enabled) continue;
+            // An external destination without an index has nothing to run.
+            if (!plan.enabled || (plan.origin.type === 'external' && !plan.index)) continue;
             const due = dueOccurrence (plan.schedule, now)?.toISOString ();
             const pending = due !== undefined && this.state.slotOutcome (plan.id, due) === undefined ? due : undefined;
             if (checked !== undefined) this.recordMissed (plan, now, Math.max (Date.parse (checked), Date.parse (firstSeen)), pending === undefined);

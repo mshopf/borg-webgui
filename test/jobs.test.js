@@ -261,7 +261,14 @@ test ('external destinations refresh their index on schedule, as index jobs with
         ['index', 'legacy', undefined, 'done', 'Restore index refreshed', 'scheduled']);
     // Missed slots of an external destination are index jobs too.
     service.tick (new Date ('2026-12-06T10:00:00Z'));
-    assert.ok (service.runs ().filter (run => run.state === 'skipped').every (run => run.kind === 'index'));
+    const skipped = service.runs ().filter (run => run.state === 'skipped');
+    assert.ok (skipped.length > 0 && skipped.every (run => run.kind === 'index'));
+    // Without an index there is nothing to refresh.
+    await store.update (draft => { draft.sources[0].destinations[0].index = false; });
+    assert.throws (() => service.enqueue ('legacy'), error => error.status === 409 && /keeps no restore index/.test (error.message));
+    const before = service.runs ().length;
+    service.tick (new Date ('2026-12-07T03:00:05Z'));
+    assert.equal (service.runs ().length, before);
 });
 
 test ('the service records the Borg repository ID once and keeps a recorded one', async t => {
