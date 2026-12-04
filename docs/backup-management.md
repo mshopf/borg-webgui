@@ -143,7 +143,8 @@ repository address. A repository's SSH host key must already be trusted by the
 service account. Repository initialization is never automatic during a backup.
 
 In **Run history**, filter by destination or open a run to watch its output.
-The viewer updates every three seconds while visible and shows the last 64 KiB.
+The viewer shows the last 64 KiB and then follows the log as it is written
+(`GET /api/runs/RUN_ID/log/stream`, same permission as the log itself).
 Use **Download log** to read the complete file. History includes run status,
 timing, archive size, compressed and deduplicated bytes, and file count when
 Borg reports them. Summary statistics cover the loaded runs matching the current
@@ -183,6 +184,25 @@ Scheduled backups stop retrying at their next slot, restores after 12 hours.
 Cancelling a Borg process gives it 60 seconds to release its lock before it is
 killed, and `BORG_HOSTNAME_IS_UNIQUE=yes` lets Borg remove locks left by dead
 processes of this host.
+
+### Live updates
+
+The pages do not poll. They load their data once and then follow one
+Server-Sent-Events stream, `GET /api/events` (cookie or Basic authentication):
+
+| Event | Data | Sent to |
+| --- | --- | --- |
+| `job` | `{ kind, run }` for backups and initializations, `{ kind: "restore", restore }` for restores, after every change of state or message | Users who may run the destination, or see the restore |
+| `progress` | `{ id, progress }` of a running backup, at most once per second | Users who may run the destination |
+| `schedule` | `{ nextRuns }` when next run times change | Their destinations a user may browse or run |
+| `config` | `{ revision }` after every configuration change | Everyone |
+| `legacy` | `{ entry }`, a new line of `borg_backup_log` | Administrators |
+
+Permissions are checked for every event, with the user's current grants. A
+comment line every 25 seconds keeps proxies from closing the stream; the stream
+ends when its session ends. After a reconnect the page reloads its data, and it
+refreshes it every five minutes in case anything was missed. A reverse proxy must
+not buffer these responses (they carry `X-Accel-Buffering: no` for nginx).
 
 ## Remote/pull mode
 

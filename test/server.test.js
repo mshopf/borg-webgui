@@ -82,6 +82,21 @@ if (fs.existsSync(hold) && args.at(-1).includes(fs.readFileSync(hold, 'utf8'))) 
     assert.equal (signIn.status, 200);
     const sessionCookie = signIn.headers.get ('set-cookie').split (';')[0];
     assert.equal ((await (await fetch (url + '/api/archives/api', { headers: { ...ui, Cookie: sessionCookie } })).json ()).length, 2);
+    // Restores requested in the browser arrive on the event stream; cookie writes need the UI header.
+    const live = new AbortController ();
+    t.after (() => { live.abort (); });
+    const eventStream = await fetch (url + '/api/events', { headers: { Accept: 'text/event-stream', Cookie: sessionCookie }, signal: live.signal });
+    assert.equal (eventStream.headers.get ('content-type'), 'text/event-stream; charset=utf-8');
+    const cookieRestore = headers => fetch (url + '/api/restore/api', { method: 'POST', headers: { 'Content-Type': 'application/json', Cookie: sessionCookie, ...headers },
+        body: JSON.stringify ({ archive: '2024-01-01-120000', list: ['dir/file'] }) });
+    assert.equal ((await cookieRestore ({})).status, 403);
+    const restoreHandle = await (await cookieRestore (ui)).json ();
+    let streamed = '';
+    for await (const chunk of eventStream.body) {
+        streamed += Buffer.from (chunk).toString ();
+        if (streamed.includes ('"handle":"' + restoreHandle + '","state":"done"')) break;
+    }
+    live.abort ();
     const post = body => fetch (url + '/api/restore/api', { method: 'POST',
         headers: { ...headers, 'Content-Type': 'application/json' }, body: JSON.stringify (body) });
     for (const body of [null, {}, [], { archive: 1, list: ['file'] },

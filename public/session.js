@@ -30,3 +30,35 @@ document.addEventListener ('click', event => {
     event.preventDefault ();
     void signOut ();
 });
+/**
+ * Live updates from /api/events. `reload` loads a snapshot from the REST endpoints whenever the stream
+ * (re)connects; events that arrive meanwhile are applied after it, in order. A refresh every five
+ * minutes covers anything else.
+ */
+function liveUpdates (handlers, reload) {
+    let pending;
+    const refresh = () => Promise.resolve ().then (reload).catch (() => {});
+    const connect = () => {
+        const source = new EventSource ('/api/events');
+        source.addEventListener ('open', () => {
+            const queue = pending = [];
+            void refresh ().then (() => {
+                if (pending !== queue) return;
+                pending = undefined;
+                for (const [type, data] of queue) handlers[type] (data);
+            });
+        });
+        for (const type of Object.keys (handlers)) source.addEventListener (type, event => {
+            const data = JSON.parse (event.data);
+            if (pending) pending.push ([type, data]); else handlers[type] (data);
+        });
+        source.addEventListener ('error', () => {
+            // The browser reconnects by itself, unless the server refused the stream (e.g. after sign-out).
+            if (source.readyState !== EventSource.CLOSED) return;
+            void apiFetch ('/api/session').catch (() => {});
+            setTimeout (connect, 5000);
+        });
+    };
+    connect ();
+    setInterval (() => { if (!document.hidden) void refresh (); }, 300000);
+}

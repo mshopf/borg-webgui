@@ -4,6 +4,7 @@ import type { BackupDefinition, BackupCredential } from './management-schema';
 import { archiveTimestamp, dueOccurrence, nextOccurrence, slotTime } from './backup-schedule';
 import { activeJob } from './state-store';
 import type { BackupStatistics, Job, JobKind, JobOrigin, JobState, StateStore } from './state-store';
+import type { EventBus } from './events';
 
 export interface ServiceOptions {
     /** Length of a timeout minute; tests shorten it. */
@@ -12,6 +13,8 @@ export interface ServiceOptions {
     clock?: () => Date;
     /** Days of job history to keep (`job_history_days`). */
     historyDays?: () => number;
+    /** Receives schedule changes. */
+    events?: EventBus;
 }
 
 /** A backup or initialization job as the API and UI see it. */
@@ -85,6 +88,7 @@ export class BackupService {
     private controllers = new Map<string, AbortController> ();
     private stopped = false;
     private prunedAt = 0;
+    private publishedSchedule = '';
     constructor (readonly store: ManagementStore, readonly state: StateStore, private execute: BackupExecutor, private options: ServiceOptions = {}) {}
 
     private now (): Date { return this.options.clock?.() ?? new Date (); }
@@ -102,15 +106,17 @@ export class BackupService {
             jobs.sort ((a, b) => a.queuedAt < b.queuedAt ? -1 : a.queuedAt > b.queuedAt ? 1 : 0);
         }
         const current = active.find (job => job.state === 'running' || job.state === 'waiting');
-        return jobs.map (job => {
-            const run = toRun (job);
-            if (current && run.state === 'queued') run.message = 'Queued until ' + (current.destinationName ?? current.target) + ' (' + current.state + ') has finished';
-            return run;
-        });
+        return jobs.map (job => this.present (job, current));
     }
     run (id: string): BackupRun | undefined {
         const job = this.state.job (id);
-        return job && BACKUP_KINDS.includes (job.kind) ? toRun (job) : undefined;
+        return job && BACKUP_KINDS.includes (job.kind) ? this.present (job) : undefined;
+    }
+    /** A backup or initialization job as the API shows it: a queued run says which run it waits for. */
+    present (job: Job, current = this.state.activeJobs (BACKUP_KINDS).find (item => item.state === 'running' || item.state === 'waiting')): BackupRun {
+        const run = toRun (job);
+        if (current && run.state === 'queued') run.message = 'Queued until ' + (current.destinationName ?? current.target) + ' (' + current.state + ') has finished';
+        return run;
     }
     busy (backupId: string): boolean { return this.state.hasActive (backupId, BACKUP_KINDS); }
     nextRuns (now = this.now ()): Record<string, string | null> {
@@ -226,10 +232,19 @@ export class BackupService {
             else this.enqueue (backup.id, 'backup', { slot: pending, now });
         }
         if (checked === undefined || Date.parse (checked) < now.getTime ()) this.state.setMeta (CHECKED_UNTIL, now.toISOString ());
+        this.publishSchedule (now);
         if (now.getTime () - this.prunedAt >= 3600000) {
             this.prunedAt = now.getTime ();
             this.state.prune (new Date (now.getTime () - (this.options.historyDays?.() ?? 400) * DAY_MS));
         }
+    }
+    /** Sends the next run times when they differ from the ones sent last (a slot passed, or the configuration changed). */
+    publishSchedule (now = this.now ()): void {
+        const nextRuns = this.nextRuns (now);
+        const serialized = JSON.stringify (nextRuns);
+        if (serialized === this.publishedSchedule) return;
+        this.publishedSchedule = serialized;
+        this.options.events?.emit ({ type: 'schedule', nextRuns });
     }
     /** Slots after `since` that are no longer due and have no record; the latest may run once as a catch-up. */
     private recordMissed (backup: BackupDefinition, now: Date, since: number, mayCatchUp: boolean): void {

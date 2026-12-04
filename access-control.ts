@@ -6,6 +6,8 @@ import type { StateStore } from './state-store';
 import type { ManagedUser, AccessRight } from './management-schema';
 import { allowed } from './management-schema';
 import { LoginThrottle } from './login-throttle';
+import type { EventBus } from './events';
+import type { Session } from './state-store';
 
 const VERIFIED_TTL_MS = 5 * 60 * 1000;
 const VERIFIED_MAX = 1000;
@@ -25,6 +27,8 @@ export interface AccessOptions {
     settings?: () => SessionSettings;
     /** Current time for sessions and sign-in throttling; tests inject one. */
     clock?: () => Date;
+    /** Hears of ended sessions, so open event streams close. */
+    events?: EventBus;
 }
 const DEFAULT_SETTINGS: SessionSettings = { idleMinutes: 480, maxDays: 7, lockoutFailures: 10, lockoutMinutes: 15 };
 
@@ -118,10 +122,7 @@ export class AccessControl {
         const idHash = sessionHash (token);
         const session = this.state.session (idHash);
         const now = this.now ().getTime ();
-        const { idleMinutes, maxDays } = this.settings ();
-        const current = session !== undefined && now < Date.parse (session.expires) && now < Date.parse (session.created) + maxDays * DAY_MS &&
-            now < Date.parse (session.lastSeen) + idleMinutes * 60000;
-        const user = current ? this.store.user (session.user) : undefined;
+        const user = session && this.current (session, now) ? this.store.user (session.user) : undefined;
         if (!session || !user?.enabled) {
             if (session) this.state.deleteSession (idHash);
             this.clearCookie (req, res);
@@ -129,6 +130,10 @@ export class AccessControl {
         }
         if (now - Date.parse (session.lastSeen) >= TOUCH_INTERVAL_MS) this.state.touchSession (idHash, new Date (now));
         return { user, session: idHash };
+    }
+    private current (session: Session, now: number): boolean {
+        const { idleMinutes, maxDays } = this.settings ();
+        return now < Date.parse (session.expires) && now < Date.parse (session.created) + maxDays * DAY_MS && now < Date.parse (session.lastSeen) + idleMinutes * 60000;
     }
     private clearCookie (req: Request, res: Response): void {
         res.clearCookie (SESSION_COOKIE, { httpOnly: true, sameSite: 'strict', path: '/', secure: req.secure });
@@ -176,13 +181,26 @@ export class AccessControl {
         if (principal?.session) {
             this.state.deleteSession (principal.session);
             this.state.audit (principal.user.id, 'session.logout', principal.user.id);
+            this.options.events?.emit ({ type: 'revoked', session: principal.session });
         }
         this.clearCookie (req, res);
     }
     /** Ends the sessions of `user`; when that user made the request `keep`, its own session continues. */
     endSessions (user: string, keep?: Request): void {
         const current = keep ? this.principals.get (keep) : undefined;
-        this.state.deleteUserSessions (user, current?.user.id === user ? current.session : undefined);
+        const kept = current?.user.id === user ? current.session : undefined;
+        this.state.deleteUserSessions (user, kept);
+        this.options.events?.emit ({ type: 'revoked', user, keep: kept });
+    }
+    /** The session hash of a cookie-authenticated request. */
+    session (req: Request): string | undefined { return this.principals.get (req)?.session; }
+    /** Whether an authenticated request still holds: its user is enabled and its session (if any) current. Long-lived streams check it. */
+    stillValid (req: Request): boolean {
+        const principal = this.principals.get (req);
+        if (!principal || this.store.user (principal.user.id)?.enabled !== true) return false;
+        if (principal.session === undefined) return true;
+        const session = this.state.session (principal.session);
+        return session !== undefined && this.current (session, this.now ().getTime ());
     }
     principal (req: Request): ManagedUser {
         const principal = this.principals.get (req);

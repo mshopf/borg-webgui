@@ -181,6 +181,9 @@ const JOB_FILTER = `kind IN (SELECT value FROM json_each ($kinds))
  */
 export class StateStore {
     private statements;
+    private observers = new Set<(job: Job) => void> ();
+    /** Jobs saved in the open transaction; observers hear of them after it commits. */
+    private uncommitted?: Job[];
     private constructor (private db: DatabaseSync) {
         db.exec ('PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL; PRAGMA busy_timeout = 5000;');
         db.exec ('CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL) STRICT');
@@ -267,13 +270,26 @@ export class StateStore {
     transaction<T> (action: () => T): T {
         if (this.db.isTransaction) return action ();
         this.statements.begin.run ();
+        const saved: Job[] = this.uncommitted = [];
+        let result: T;
         try {
-            const result = action ();
+            result = action ();
             this.statements.commit.run ();
-            return result;
         } catch (error) {
             this.statements.rollback.run ();
             throw error;
+        } finally { this.uncommitted = undefined; }
+        for (const job of saved) this.notify (job);
+        return result;
+    }
+    /** Called with every saved job (after its transaction commits); returns the unsubscribe function. */
+    onJob (observer: (job: Job) => void): () => void {
+        this.observers.add (observer);
+        return () => { this.observers.delete (observer); };
+    }
+    private notify (job: Job): void {
+        for (const observer of this.observers) {
+            try { observer (job); } catch (error) { console.error ('Job observer failed', error); }
         }
     }
 
@@ -284,7 +300,12 @@ export class StateStore {
     setMeta (key: string, value: string): void { this.statements.setMeta.run (key, value); }
 
     /** Inserts or updates a job; kind, target and request details never change after insertion. */
-    putJob (job: Job): void { this.statements.putJob.run (toRow (job)); }
+    putJob (job: Job): void {
+        this.statements.putJob.run (toRow (job));
+        // A copy: the caller may keep changing its object before the transaction commits.
+        if (this.uncommitted) this.uncommitted.push (structuredClone (job));
+        else this.notify (structuredClone (job));
+    }
     job (id: string): Job | undefined { return this.one (this.statements.getJob, id); }
     jobByHandle (handle: string): Job | undefined { return this.one (this.statements.getByHandle, handle); }
     /** Applies `change` to an existing job and saves it; returns the saved job. */
