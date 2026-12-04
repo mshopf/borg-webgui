@@ -233,3 +233,48 @@ test ('an older state.db is migrated in place and a newer one is refused', async
     migrated.close ();
     await assert.rejects (open (), /schema version \d+; this server supports up to version \d+/);
 });
+
+test ('external destinations refresh their index on schedule, as index jobs without an archive', async t => {
+    const { store, open } = await sandbox (t, []);
+    const { migrateDocument } = require ('../dist/management-migrate');
+    const external = migrateDocument (undefined, { data: [{ file: 'data/legacy-data-tree.bin', restore: '/restore', enable: true }], borg_repo: '/backup/legacy' }).document;
+    await store.update (draft => {
+        draft.repositories = external.repositories;
+        draft.sources = external.sources;
+        draft.sources[0].destinations[0].enabled = true;
+        draft.sources[0].destinations[0].schedule = { timezone: 'UTC', times: ['03:00'] };
+    });
+    const state = await open ();
+    const plans = [];
+    let release;
+    const gate = new Promise (resolve => { release = resolve; });
+    const service = new BackupService (store, state, async (plan) => { plans.push (plan); await gate; return 0; });
+    service.tick (new Date ('2026-12-04T03:00:05Z'));
+    assert.equal (service.busy ('legacy'), true);
+    assert.throws (() => service.enqueue ('legacy'), /already queued or running/);
+    release ();
+    await service.idle ();
+    assert.deepEqual (plans.map (plan => [plan.kind, plan.destination.id, plan.destination.origin.type, plan.destination.indexFile, plan.destination.repository.location]),
+        [['index', 'legacy', 'external', 'data/legacy-data-tree.bin', '/backup/legacy']]);
+    const [refresh] = service.runs ();
+    assert.deepEqual ([refresh.kind, refresh.destinationId, refresh.archive, refresh.state, refresh.message, refresh.origin],
+        ['index', 'legacy', undefined, 'done', 'Restore index refreshed', 'scheduled']);
+    // Missed slots of an external destination are index jobs too.
+    service.tick (new Date ('2026-12-06T10:00:00Z'));
+    assert.ok (service.runs ().filter (run => run.state === 'skipped').every (run => run.kind === 'index'));
+});
+
+test ('the service records the Borg repository ID once and keeps a recorded one', async t => {
+    const { store, open } = await sandbox (t);
+    const state = await open ();
+    const reported = ['a'.repeat (64), 'b'.repeat (64)];
+    const service = new BackupService (store, state, async (_plan, _run, _signal, { recordBorgId }) => { recordBorgId (reported.shift ()); return 0; });
+    service.enqueue ('web');
+    await service.idle ();
+    assert.equal (store.snapshot ().repositories[0].borgId, 'a'.repeat (64));
+    assert.equal (store.snapshot ().repositories[0].revision, 2);
+    // The engine only reports an ID when none was recorded; even if it did, the recorded one stays.
+    service.enqueue ('web');
+    await service.idle ();
+    assert.equal (store.snapshot ().repositories[0].borgId, 'a'.repeat (64));
+});

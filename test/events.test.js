@@ -180,7 +180,8 @@ test ('the log stream sends the last 64 KiB, then appended text, and ends with t
     } });
     const run = service.enqueue ('web');
     await running;
-    assert.equal ((await open ('bob', '/api/jobs/' + run.id + '/log/stream')).response.status, 403);
+    // Bob cannot see web's jobs at all; alice may see and operate them.
+    assert.equal ((await open ('bob', '/api/jobs/' + run.id + '/log/stream')).response.status, 404);
     assert.equal ((await open ('alice', '/api/jobs/unknown/log/stream')).response.status, 404);
     const client = await open ('alice', '/api/jobs/' + run.id + '/log/stream');
     await until (() => ofType (client, 'output').length === 1, 'initial output');

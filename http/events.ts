@@ -117,9 +117,11 @@ export function eventRoutes ({ access, events, service, state, store, heartbeatM
         });
     });
     router.get ('/jobs/:id/log/stream', (req, res) => {
+        const user = access.principal (req);
         const run = state.job (req.params.id);
-        if (!run) return res.status (404).json ({ error: 'Unknown job' });
-        if (!access.mayOperate (access.principal (req), run)) return res.status (403).json ({ error: 'Access denied' });
+        // Jobs the user may not see do not exist for them.
+        if (!run || !access.mayView (user, run)) return res.status (404).json ({ error: 'Unknown job' });
+        if (!access.mayOperate (user, run)) return res.status (403).json ({ error: 'Access denied' });
         const filename = jobLogFile (run);
         let timer: ReturnType<typeof setTimeout> | undefined;
         const stream = openStream (res, heartbeatMs, () => access.stillValid (req), () => { clearTimeout (timer); });
