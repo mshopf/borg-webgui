@@ -12,7 +12,8 @@ import type { BackupCredential } from './management-schema';
 
 export function shellQuote (value: string): string { return "'" + value.replaceAll ("'", "'\\''") + "'"; }
 export function credentialEnvironment (credential?: BackupCredential): NodeJS.ProcessEnv {
-    const env: NodeJS.ProcessEnv = { ...process.env, LC_ALL: 'C' };
+    // Lets Borg remove locks left by dead processes of this host (it never breaks another host's locks).
+    const env: NodeJS.ProcessEnv = { ...process.env, LC_ALL: 'C', BORG_HOSTNAME_IS_UNIQUE: 'yes' };
     if (credential?.passphrase !== undefined) { env.BORG_PASSPHRASE = credential.passphrase; delete env.BORG_PASSCOMMAND; delete env.BORG_PASSPHRASE_FD; }
     if (credential?.sshIdentityFile) env.BORG_RSH = 'ssh -o BatchMode=yes -o IPQoS=af11 -i ' + shellQuote (credential.sshIdentityFile);
     return env;
@@ -70,7 +71,29 @@ export function terminate (child: ChildProcess, signal: NodeJS.Signals = 'SIGTER
         else if (child.exitCode === null && child.signalCode === null) child.kill (signal);
     } catch (error) { if (!(error instanceof Error) || !('code' in error) || error.code !== 'ESRCH') throw error; }
 }
-export async function command (bin: string, args: string[], output: Writable, options: { env?: NodeJS.ProcessEnv; signal: AbortSignal; input?: string; onStdout?: (chunk: Buffer) => void } ): Promise<number> {
+/** Borg needs time after SIGTERM to write a checkpoint and release its repository lock. */
+export const BORG_TERMINATION_GRACE_MS = 60000;
+export interface CommandOptions {
+    env?: NodeJS.ProcessEnv;
+    signal: AbortSignal;
+    input?: string;
+    onStdout?: (chunk: Buffer) => void;
+    onStderr?: (chunk: Buffer) => void;
+    /** Time between SIGTERM and SIGKILL after cancellation (default 5 s). */
+    killGraceMs?: number;
+}
+/** Keeps the last few KiB of a stream, e.g. to recognize Borg's lock timeout message. */
+export class OutputTail {
+    private chunks: Buffer[] = [];
+    private size = 0;
+    constructor (private limit = 8192) {}
+    readonly push = (chunk: Buffer): void => {
+        this.chunks.push (chunk); this.size += chunk.length;
+        while (this.size - (this.chunks[0]?.length ?? 0) >= this.limit) this.size -= this.chunks.shift ()?.length ?? 0;
+    };
+    get text (): string { return Buffer.concat (this.chunks).toString ('utf8'); }
+}
+export async function command (bin: string, args: string[], output: Writable, options: CommandOptions): Promise<number> {
     options.signal.throwIfAborted ();
     if (output.destroyed) throw output.errored ?? Error ('Backup log is closed');
     const child = spawn (bin, args, { env: options.env, stdio: ['pipe', 'pipe', 'pipe'], detached: process.platform !== 'win32' });
@@ -79,7 +102,7 @@ export async function command (bin: string, args: string[], output: Writable, op
     const abort = () => {
         terminate (child);
         if (killTimer) return;
-        killTimer = setTimeout (() => { terminate (child, 'SIGKILL'); }, 5000); killTimer.unref ();
+        killTimer = setTimeout (() => { terminate (child, 'SIGKILL'); }, options.killGraceMs ?? 5000); killTimer.unref ();
     };
     const failedOutput = (error: Error) => { outputFailure = error; abort (); };
     output.once ('error', failedOutput);
@@ -90,6 +113,7 @@ export async function command (bin: string, args: string[], output: Writable, op
         child.once ('close', (code, signal) => { resolve (signal ? 2 : code ?? 2); });
     });
     if (options.onStdout) child.stdout.on ('data', options.onStdout);
+    if (options.onStderr) child.stderr.on ('data', options.onStderr);
     child.stdout.pipe (output, { end: false }); child.stderr.pipe (output, { end: false });
     // EPIPE means the remote command exited before consuming its script.
     child.stdin.on ('error', error => { if (!('code' in error) || error.code !== 'EPIPE') terminate (child); });

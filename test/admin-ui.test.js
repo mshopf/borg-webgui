@@ -188,3 +188,38 @@ test ('backup console starts a specific destination, follows live output and fil
     doc.getElementById ('close-output').click ();
     assert.equal (doc.getElementById ('run-output').hidden, true);
 });
+
+test ('delayed restores and backups say why they wait, on the main page and in the run history', async t => {
+    const dom = new JSDOM (fs.readFileSync (require.resolve ('../public/index.html'), 'utf8'), { url: 'http://localhost/', runScripts: 'outside-only' });
+    t.after (() => dom.window.close ());
+    const since = Date.parse ('2026-12-03T02:05:00Z');
+    dom.window.fetch = async () => ({ ok: true, json: async () => ({ admin: true, backups: {}, scheduled: [],
+        state: [{ handle: 'a1b2c3d4', state: 'wait', archive: '2026-12-01-030000', short: 'thesis...', info: 'Waiting for the repository; in use by backup Web to Local array (create archive)', tschedule: since, texecute: null, tfinish: null, twait: since, tretry: null }],
+        backupRuns: [
+            { id: 'r1', backupId: 'web', sourceName: 'Web', destinationName: 'Local array', state: 'waiting', message: 'Waiting for the repository; in use by restore for jmeyer (a1b2c3d4)', waitingSince: '2026-12-03T02:00:00Z' },
+            { id: 'r2', backupId: 'mail', sourceName: 'Mail', destinationName: 'Local array', state: 'queued', message: 'Queued until Local array (waiting) has finished' }] }) });
+    dom.window.eval (fs.readFileSync (require.resolve ('../public/index.js'), 'utf8'));
+    dom.window.fetch_status (); await settle ();
+    const doc = dom.window.document;
+    const restore = doc.querySelector ('#state .entry');
+    assert.equal (restore.className, 'entry waiting');
+    assert.match (restore.textContent, /in use by backup Web to Local array \(create archive\) - Waiting since /);
+    const runs = [...doc.querySelectorAll ('#backup-runs p')].map (row => row.textContent);
+    assert.match (runs[0], /^Mail to Local array: Queued — Queued until Local array \(waiting\) has finished/);
+    assert.match (runs[1], /^Web to Local array: Waiting — Waiting for the repository; in use by restore for jmeyer \(a1b2c3d4\) \(since /);
+    assert.equal (doc.querySelectorAll ('#backup-runs button').length, 2);
+});
+
+test ('run history shows the waiting reason of a delayed run', async t => {
+    const { window, doc, config } = await page (t, 'backups');
+    config.runs.push ({ id: 'wait-1', backupId: 'web', destinationName: 'Local array', sourceName: 'Web', archive: 'web-2026-12-03-010000', action: 'backup', origin: 'scheduled',
+        state: 'waiting', queuedAt: '2026-12-03T01:00:00Z', startedAt: '2026-12-03T01:00:00Z', waitingSince: '2026-12-03T01:00:05Z', message: 'Waiting for the repository; in use by restore for jmeyer (a1b2c3d4)' });
+    doc.getElementById ('refresh').click (); await settle ();
+    [...doc.querySelectorAll ('[data-view]')].find (button => button.dataset.view === 'history').click (); await settle ();
+    const cell = doc.querySelector ('#run-list tbody td:nth-child(3)');
+    assert.match (cell.textContent, /^Waiting/);
+    assert.match (cell.querySelector ('small.reason').textContent, /in use by restore for jmeyer \(a1b2c3d4\), since /);
+    assert.ok ([...doc.querySelectorAll ('#run-list button')].some (button => button.textContent === 'Cancel'));
+    assert.match (doc.getElementById ('overview-metrics').textContent, /Active runs1/);
+    void window;
+});

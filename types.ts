@@ -24,6 +24,8 @@ export interface Config {
     auth: Record<string, { pwd: string }>;
     max_cache_entries: number;
     max_status_entries: number;
+    /** Seconds Borg waits for a repository lock held by a program outside this server. */
+    lock_wait_seconds: number;
     client_config: ClientConfig;
     hook_preroutes?: (app: Express) => void;
     hook_postroutes?: (app: Express) => void;
@@ -61,6 +63,9 @@ export interface StatusEntry {
     tschedule: number | null;
     texecute: number | null;
     tfinish: number | null;
+    /** Since when the job waits for its repository, and when it retries after an outside lock. */
+    twait?: number | null;
+    tretry?: number | null;
 }
 export interface RestoreInput {
     backup: string;

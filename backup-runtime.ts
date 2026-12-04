@@ -6,6 +6,11 @@ import type { ManagementStore } from './management-store';
 import type { BackupDefinition, BackupCredential } from './management-schema';
 import { archiveTimestamp, dueOccurrence, nextOccurrence } from './backup-schedule';
 
+export interface ServiceOptions {
+    /** Length of a timeout minute; tests shorten it. */
+    minuteMs?: number;
+}
+
 const metric = z.number ().int ().min (0).optional ();
 export const backupStatisticsSchema = z.strictObject ({
     originalBytes: metric, compressedBytes: metric, deduplicatedBytes: metric, files: metric
@@ -15,16 +20,32 @@ export const runSchema = z.strictObject ({
     id: z.string ().uuid (), backupId: z.string (), archive: z.string (),
     sourceId: z.string ().optional (), sourceName: z.string ().optional (), destinationName: z.string ().optional (),
     action: z.enum (['backup', 'initialize']), origin: z.enum (['manual', 'scheduled']),
-    state: z.enum (['queued', 'running', 'done', 'warning', 'error', 'cancelled', 'interrupted']),
-    queuedAt: z.string (), startedAt: z.string ().optional (), finishedAt: z.string ().optional (),
+    state: z.enum (['queued', 'waiting', 'running', 'done', 'warning', 'error', 'cancelled', 'interrupted', 'skipped']),
+    queuedAt: z.string (), startedAt: z.string ().optional (), finishedAt: z.string ().optional (), waitingSince: z.string ().optional (), retryAt: z.string ().optional (),
     exitCode: z.number ().int ().optional (), message: z.string (), slot: z.string ().optional (),
     statistics: backupStatisticsSchema.optional ()
 });
 const runtimeSchema = z.strictObject ({ version: z.literal (1), slots: z.record (z.string (), z.string ()), runs: z.array (runSchema).max (500) });
 export type BackupRun = z.infer<typeof runSchema>;
 type Runtime = z.infer<typeof runtimeSchema>;
+/** Live state the executor reports while a run is active; "waiting" means it waits for its repository. */
+export interface RunUpdate { state: 'waiting' | 'running'; message: string; waitingSince?: string; retryAt?: string }
+export interface ExecutionContext {
+    record?: (statistics: BackupStatistics) => void;
+    /** Repositories of all destinations, for automatic exclusions. */
+    repositories?: readonly string[];
+    report?: (update: RunUpdate) => void;
+    /** Called when the run first holds its repository: the timeout counts from here, not from the queue. */
+    started?: () => void;
+    /** Epoch milliseconds; a scheduled run gives up waiting for its repository at its next slot. */
+    waitUntil?: number;
+}
 export type BackupExecutor = (backup: BackupDefinition, credential: BackupCredential | undefined, run: BackupRun, signal: AbortSignal,
-    record: (statistics: BackupStatistics) => void, repositories: readonly string[]) => Promise<number>;
+    context: ExecutionContext) => Promise<number>;
+/** Queued, waiting for a repository, or running. */
+export function activeRun (run: Pick<BackupRun, 'state'>): boolean {
+    return run.state === 'queued' || run.state === 'waiting' || run.state === 'running';
+}
 
 export class BackupService {
     private state: Runtime = { version: 1, slots: {}, runs: [] };
@@ -33,10 +54,10 @@ export class BackupService {
     private timer?: ReturnType<typeof setInterval>;
     private controllers = new Map<string, AbortController> ();
     private stopped = false;
-    private constructor (readonly store: ManagementStore, readonly directory: string, private execute: BackupExecutor) {}
-    static async open (store: ManagementStore, directory: string, execute: BackupExecutor): Promise<BackupService> {
+    private constructor (readonly store: ManagementStore, readonly directory: string, private execute: BackupExecutor, private options: ServiceOptions) {}
+    static async open (store: ManagementStore, directory: string, execute: BackupExecutor, options: ServiceOptions = {}): Promise<BackupService> {
         await fs.mkdir (directory, { recursive: true, mode: 0o700 });
-        const service = new BackupService (store, directory, execute);
+        const service = new BackupService (store, directory, execute, options);
         try {
             const input: unknown = JSON.parse (await fs.readFile (path.join (directory, 'backup-state.json'), 'utf8'));
             service.state = runtimeSchema.parse (input);
@@ -44,14 +65,22 @@ export class BackupService {
             if (!(error instanceof Error) || !('code' in error) || error.code !== 'ENOENT') throw error;
         }
         await service.change (state => {
-            for (const run of state.runs) if (run.state === 'queued' || run.state === 'running') {
+            for (const run of state.runs) if (activeRun (run)) {
                 run.state = 'interrupted'; run.finishedAt = new Date ().toISOString (); run.message = 'Server stopped before this run finished; inspect the repository before retrying';
             }
         });
         return service;
     }
-    runs (): BackupRun[] { return structuredClone (this.state.runs); }
-    busy (backupId: string): boolean { return this.state.runs.some (run => run.backupId === backupId && (run.state === 'queued' || run.state === 'running')); }
+    /** Run records; queued runs say which run they wait for, as backups execute one at a time. */
+    runs (): BackupRun[] {
+        const runs = structuredClone (this.state.runs);
+        const current = runs.find (run => run.state === 'running' || run.state === 'waiting');
+        if (current) for (const run of runs) {
+            if (run.state === 'queued') run.message = 'Queued until ' + (current.destinationName ?? current.backupId) + ' (' + current.state + ') has finished';
+        }
+        return runs;
+    }
+    busy (backupId: string): boolean { return this.state.runs.some (run => run.backupId === backupId && activeRun (run)); }
     nextRuns (now = new Date ()): Record<string, string | null> {
         return Object.fromEntries (this.store.snapshot ().backups.map (backup => [backup.id, backup.enabled ? nextOccurrence (backup.schedule, now).toISOString () : null]));
     }
@@ -87,7 +116,7 @@ export class BackupService {
             sourceId: backup.sourceId ?? id, sourceName: backup.sourceName ?? backup.name, destinationName: backup.name,
             action, origin: slot ? 'scheduled' : 'manual', state: 'queued', queuedAt: now.toISOString (), message: 'Queued', slot };
         await this.change (state => {
-            if (state.runs.some (item => item.backupId === id && (item.state === 'queued' || item.state === 'running'))) throw Object.assign (Error ('This backup is already queued or running'), { status: 409 });
+            if (state.runs.some (item => item.backupId === id && activeRun (item))) throw Object.assign (Error ('This backup is already queued or running'), { status: 409 });
             if (slot && state.slots[id] === slot) throw Object.assign (Error ('Scheduled time already claimed'), { status: 409 });
             // Archive names have second precision; retain uniqueness for rapid manual runs.
             const last = state.runs.filter (item => item.backupId === id && item.action === 'backup').at (-1);
@@ -100,26 +129,50 @@ export class BackupService {
         });
         this.controllers.set (run.id, controller);
         this.work = this.work.catch (() => {}).then (async () => {
-            let executionSignal: AbortSignal | undefined;
             const result = { ...run };
+            const timeout = new AbortController ();
+            let timer: ReturnType<typeof setTimeout> | undefined;
             try {
                 if (controller.signal.aborted || this.stopped) { await this.finish (result, 'cancelled', 'Cancelled before starting'); return; }
-                await this.change (state => {
-                    const current = state.runs.find (item => item.id === run.id);
-                    if (current) { current.state = 'running'; current.startedAt = new Date ().toISOString (); current.message = 'Running'; }
+                await this.update (run.id, { state: 'running', message: 'Running', startedAt: new Date ().toISOString () });
+                const signal = AbortSignal.any ([controller.signal, timeout.signal]);
+                // The timeout starts when the run first holds its repository, not while it waits for it.
+                const started = () => {
+                    timer ??= setTimeout (() => { timeout.abort (Error ('Timed out')); }, backup.timeoutMinutes * (this.options.minuteMs ?? 60000));
+                };
+                const waitUntil = slot ? nextOccurrence (backup.schedule, new Date (slot)).getTime () : undefined;
+                const code = await this.execute (backup, credential, run, signal, {
+                    record: statistics => { result.statistics = statistics; },
+                    repositories: document.backups.map (destination => destination.repository),
+                    report: update => { void this.update (run.id, { waitingSince: undefined, retryAt: undefined, ...update }).catch ((error: unknown) => { console.error ('Backup state', error); }); },
+                    started, waitUntil
                 });
-                const signal = executionSignal = AbortSignal.any ([controller.signal, AbortSignal.timeout (backup.timeoutMinutes * 60000)]);
-                const code = await this.execute (backup, credential, run, signal, statistics => { result.statistics = statistics; },
-                    document.backups.map (destination => destination.repository));
-                await this.finish (result, signal.aborted ? 'cancelled' : code === 0 ? 'done' : code === 1 ? 'warning' : 'error', signal.aborted ? 'Cancelled or timed out' : code < 2 ? 'Backup operation finished' : 'Backup operation failed; see log', code);
+                if (timeout.signal.aborted) await this.finish (result, 'cancelled', 'Timed out after ' + String (backup.timeoutMinutes) + ' minutes', code);
+                else if (signal.aborted) await this.finish (result, 'cancelled', 'Cancelled', code);
+                else await this.finish (result, code === 0 ? 'done' : code === 1 ? 'warning' : 'error', code < 2 ? 'Backup operation finished' : 'Backup operation failed; see log', code);
             } catch (error) {
                 const message = error instanceof Error ? error.message : 'Backup failed';
-                await this.finish (result, executionSignal?.aborted || controller.signal.aborted ? 'cancelled' : 'error', credential?.passphrase ? message.replaceAll (credential.passphrase, '[redacted]') : message, 2);
-            } finally { this.controllers.delete (run.id); }
+                const redacted = credential?.passphrase ? message.replaceAll (credential.passphrase, '[redacted]') : message;
+                if (error instanceof Error && error.name === 'WaitExpired') await this.finish (result, 'skipped', redacted);
+                else if (timeout.signal.aborted) await this.finish (result, 'cancelled', 'Timed out after ' + String (backup.timeoutMinutes) + ' minutes', 2);
+                else await this.finish (result, controller.signal.aborted ? 'cancelled' : 'error', controller.signal.aborted ? 'Cancelled' : redacted, 2);
+            } finally {
+                if (timer) clearTimeout (timer);
+                this.controllers.delete (run.id);
+            }
         });
         // Observe persistence failures without allowing an unhandled background rejection.
         void this.work.catch ((error: unknown) => { console.error ('Backup service failure', error); });
         return structuredClone (run);
+    }
+    private async update (id: string, fields: Partial<Pick<BackupRun, 'state' | 'message' | 'startedAt' | 'waitingSince' | 'retryAt'>>): Promise<void> {
+        await this.change (state => {
+            const current = state.runs.find (item => item.id === id);
+            // A late report must never revive a finished run.
+            if (!current || !activeRun (current)) return;
+            Object.assign (current, fields);
+            for (const key of ['waitingSince', 'retryAt'] as const) if (current[key] === undefined) delete current[key];
+        });
     }
     private async finish (run: BackupRun, state: BackupRun['state'], message: string, exitCode?: number): Promise<void> {
         await this.change (document => {
@@ -127,6 +180,7 @@ export class BackupService {
             if (current) {
                 current.state = state; current.message = message; current.exitCode = exitCode;
                 current.finishedAt = new Date ().toISOString (); current.statistics = run.statistics;
+                delete current.waitingSince; delete current.retryAt;
             }
         });
     }

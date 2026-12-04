@@ -1,0 +1,219 @@
+const { test } = require ('node:test');
+const assert = require ('node:assert/strict');
+const fs = require ('node:fs/promises');
+const os = require ('node:os');
+const path = require ('node:path');
+const { randomUUID } = require ('node:crypto');
+const { RepositoryLocks, isLockTimeout, externalLockHolder } = require ('../dist/repository-lock');
+const { RestoreQueue } = require ('../dist/restore');
+const { BackupService } = require ('../dist/backup-runtime');
+const { ManagementStore } = require ('../dist/management-store');
+const { backupSchema } = require ('../dist/management-schema');
+const { createBackupExecutor } = require ('../dist/backup-engine');
+
+const tick = () => new Promise (resolve => { setImmediate (resolve); });
+const delay = ms => new Promise (resolve => { setTimeout (resolve, ms); });
+async function until (predicate, what = 'condition') {
+    for (let i = 0; i < 400; i++) { if (predicate ()) return; await delay (5); }
+    throw Error ('Timed out waiting for ' + what);
+}
+
+test ('repository locks are first come, first served readers/writer locks per repository', async () => {
+    const locks = new RepositoryLocks ();
+    const order = [];
+    const reader = await locks.acquire ('/repo', 'shared', 'restore A');
+    const second = await locks.acquire ('/repo/.', 'shared', 'restore B');        // same repository, normalized
+    let waitedFor;
+    const writer = locks.acquire ('/repo', 'exclusive', 'backup', { onWait: holders => { waitedFor = holders.map (holder => holder.owner); } })
+        .then (release => { order.push ('writer'); return release; });
+    // A reader arriving after a waiting writer must not overtake it.
+    const late = locks.acquire ('/repo', 'shared', 'restore C').then (release => { order.push ('late reader'); return release; });
+    const other = await locks.acquire ('/other', 'exclusive', 'other backup');    // other repositories are independent
+    assert.deepEqual (waitedFor, ['restore A', 'restore B']);
+    assert.deepEqual (locks.state ('/repo').waiting.map (party => party.owner), ['backup', 'restore C']);
+    reader (); await tick ();
+    assert.deepEqual (order, []);
+    second (); await tick ();
+    assert.deepEqual (order, ['writer']);
+    (await writer) (); await tick ();
+    assert.deepEqual (order, ['writer', 'late reader']);
+    (await late) ();
+    other ();
+    assert.deepEqual (locks.states (), []);
+});
+
+test ('a cancelled waiter leaves the queue and lets later requests through', async () => {
+    const locks = new RepositoryLocks ();
+    const holder = await locks.acquire ('/repo', 'shared', 'restore');
+    const controller = new AbortController ();
+    const writer = locks.acquire ('/repo', 'exclusive', 'backup', { signal: controller.signal });
+    const reader = locks.acquire ('/repo', 'shared', 'restore 2');
+    controller.abort ();
+    await assert.rejects (writer);
+    (await reader) ();
+    holder ();
+    assert.deepEqual (locks.states (), []);
+});
+
+test ('Borg lock timeouts are recognized and the outside holder is named from lock.roster', async t => {
+    assert.equal (isLockTimeout ('Failed to create/acquire the lock /backup/repo/lock.exclusive (timeout).'), true);
+    assert.equal (isLockTimeout ('Archive already exists'), false);
+    const dir = await fs.mkdtemp (path.join (os.tmpdir (), 'borg-roster-'));
+    t.after (() => fs.rm (dir, { recursive: true, force: true }));
+    await fs.writeFile (path.join (dir, 'lock.roster'), JSON.stringify ({ exclusive: [['client.example.org@123', 4711, 0]], shared: [] }));
+    assert.equal (await externalLockHolder (dir), 'exclusive lock held by client.example.org@123 process 4711');
+    assert.equal (await externalLockHolder ('ssh://host/repo'), undefined);
+    assert.equal (await externalLockHolder (path.join (dir, 'missing')), undefined);
+});
+
+async function engineSandbox (t) {
+    const dir = await fs.mkdtemp (path.join (os.tmpdir (), 'borg-locks-'));
+    const cwd = process.cwd (), previous = { ...process.env };
+    process.chdir (dir);
+    t.after (async () => { process.chdir (cwd); process.env = previous; await fs.rm (dir, { recursive: true, force: true }); });
+    await fs.mkdir ('bin');
+    process.env.PATH = path.join (dir, 'bin') + path.delimiter + process.env.PATH;
+    process.env.TEST_ROOT = dir;
+    // Fails once with Borg's lock timeout while the marker exists, then succeeds.
+    await fs.writeFile ('bin/borg', `#!/usr/bin/env node
+const fs = require('node:fs');
+const marker = process.env.TEST_ROOT + '/locked-once';
+fs.appendFileSync(process.env.TEST_ROOT + '/commands.log', process.argv[2] + '\\n');
+if (process.argv[2] === 'create' && fs.existsSync(marker)) {
+  fs.unlinkSync(marker);
+  console.error('Failed to create/acquire the lock /backup/repo/lock.exclusive (timeout).');
+  process.exitCode = 2;
+} else console.log('{}');
+`, { mode: 0o755 });
+    return dir;
+}
+const definition = extra => backupSchema.parse ({ id: 'web', name: 'Local array', sourceId: 'web', sourceName: 'Web', mode: 'local', repository: '/backup/repo', sources: ['/srv'], index: false, ...extra });
+const runRecord = () => ({ id: randomUUID (), backupId: 'web', archive: 'web-2026-12-03-020000', action: 'backup', origin: 'scheduled', state: 'running', queuedAt: new Date ().toISOString (), message: 'Running' });
+
+test ('a backup waits for a restore holding its repository and reports why', async t => {
+    await engineSandbox (t);
+    const locks = new RepositoryLocks ();
+    const execute = createBackupExecutor (undefined, { locks });
+    const restore = await locks.acquire ('/backup/repo', 'shared', 'restore for jmeyer (1a2b3c4d)');
+    const reports = []; let started = 0;
+    const result = execute (definition (), undefined, runRecord (), new AbortController ().signal, {
+        report: update => { reports.push (update); }, started: () => { started++; } });
+    await until (() => reports.length > 0, 'waiting report');
+    assert.equal (reports[0].state, 'waiting');
+    assert.equal (reports[0].message, 'Waiting for the repository; in use by restore for jmeyer (1a2b3c4d)');
+    assert.ok (reports[0].waitingSince);
+    assert.equal (started, 0);
+    restore ();
+    assert.equal (await result, 0);
+    assert.equal (reports[1].state, 'running');
+    assert.ok (started >= 1);
+    const log = await fs.readFile (path.join ('log/backups', (await fs.readdir ('log/backups'))[0]), 'utf8');
+    assert.match (log, /Waiting for the repository; in use by restore for jmeyer/);
+});
+
+test ('a lock held outside the server is retried after a delay', async t => {
+    const dir = await engineSandbox (t);
+    await fs.writeFile (path.join (dir, 'locked-once'), '');
+    const reports = [];
+    const execute = createBackupExecutor (undefined, { retryDelaysMs: [20] });
+    assert.equal (await execute (definition (), undefined, runRecord (), new AbortController ().signal, { report: update => { reports.push (update); } }), 0);
+    assert.deepEqual ((await fs.readFile ('commands.log', 'utf8')).trim ().split ('\n'), ['create', 'create', 'prune']);
+    assert.ok (reports.some (update => update.state === 'waiting' && /locked by a program outside this server/.test (update.message)));
+    assert.equal (reports.at (-1).state, 'running');
+});
+
+test ('a scheduled backup gives up waiting when its next slot is due', async t => {
+    await engineSandbox (t);
+    const locks = new RepositoryLocks ();
+    const restore = await locks.acquire ('/backup/repo', 'shared', 'restore');
+    t.after (restore);
+    const execute = createBackupExecutor (undefined, { locks });
+    await assert.rejects (execute (definition (), undefined, runRecord (), new AbortController ().signal, { waitUntil: Date.now () + 30 }),
+        error => error.name === 'WaitExpired' && /next scheduled run was due/.test (error.message));
+});
+
+test ('service shows waiting runs, explains queued ones, starts the timeout with the repository and records skips', async t => {
+    const dir = await fs.mkdtemp (path.join (os.tmpdir (), 'borg-service-locks-'));
+    t.after (() => fs.rm (dir, { recursive: true, force: true }));
+    const store = await ManagementStore.open (path.join (dir, 'etc'));
+    await store.update (draft => { draft.backups.push (definition ({ timeoutMinutes: 1 }), definition ({ id: 'mail', name: 'Mail array', sourceId: 'mail', sourceName: 'Mail', repository: '/backup/mail' })); });
+    let release;
+    const gate = new Promise (resolve => { release = resolve; });
+    const behaviour = { web: async (signal, context) => {
+        context.report ({ state: 'waiting', message: 'Waiting for the repository; in use by restore', waitingSince: new Date ().toISOString () });
+        await gate;
+        // 80 ms of waiting would exceed the 50 ms timeout if it counted from the queue.
+        context.started ();
+        context.report ({ state: 'running', message: 'Running: create archive' });
+        await delay (10);
+        return signal.aborted ? 2 : 0;
+    } };
+    const service = await BackupService.open (store, path.join (dir, 'var'), async (backup, _credential, _run, signal, context) =>
+        behaviour[backup.id] ? behaviour[backup.id] (signal, context) : 0, { minuteMs: 50 });
+    t.after (() => service.stop ());
+    const web = await service.enqueue ('web');
+    const mail = await service.enqueue ('mail');
+    await until (() => service.runs ().find (run => run.id === web.id).state === 'waiting', 'waiting state');
+    const waiting = service.runs ();
+    assert.equal (waiting.find (run => run.id === web.id).message, 'Waiting for the repository; in use by restore');
+    assert.ok (waiting.find (run => run.id === web.id).waitingSince);
+    assert.equal (waiting.find (run => run.id === mail.id).message, 'Queued until Local array (waiting) has finished');
+    assert.equal (service.busy ('web'), true);
+    await delay (80);
+    release ();
+    await service.idle ();
+    const done = service.runs ().find (run => run.id === web.id);
+    assert.equal (done.state, 'done');
+    assert.equal (done.waitingSince, undefined);
+    // A run holding its repository for longer than the timeout is stopped.
+    behaviour.web = async (signal, context) => { context.started (); await delay (120); return signal.aborted ? 2 : 0; };
+    const slow = await service.enqueue ('web');
+    await service.idle ();
+    const timedOut = service.runs ().find (run => run.id === slow.id);
+    assert.equal (timedOut.state, 'cancelled');
+    assert.equal (timedOut.message, 'Timed out after 1 minutes');
+    behaviour.web = async () => { throw Object.assign (Error ('Skipped: the repository was still in use when the next scheduled run was due'), { name: 'WaitExpired' }); };
+    const skipped = await service.enqueue ('web');
+    await service.idle ();
+    assert.equal (service.runs ().find (run => run.id === skipped.id).state, 'skipped');
+});
+
+test ('restores run one at a time per repository, in parallel across repositories, and wait visibly for backups', async () => {
+    const locks = new RepositoryLocks ();
+    const jobs = [];
+    const gates = new Map (), started = [];
+    let lockedOnce = true;
+    const runner = async (job, context) => {
+        started.push (job.handle);
+        if (context.repository === '/repo/locked' && lockedOnce) { lockedOnce = false; return { error: 'Exit code 2', lines: 1, target: 't', lockTimeout: true }; }
+        await new Promise (resolve => { gates.set (job.handle, resolve); });
+        return { lines: 1, target: '/restore/' + job.handle };
+    };
+    const queue = new RestoreQueue (jobs, locks, { runner, retryDelaysMs: [20] });
+    const job = (handle, user = 'alice') => ({ handle, backup: 'b', archive: '2026-12-01-030000', list: ['x'], user, short: 'x', tschedule: Date.now (), texecute: null, tfinish: null, state: 'wait', info: 'queued' });
+    const context = repository => ({ repository, directory: '/restore', args: [], env: {} });
+    const backup = await locks.acquire ('/repo/a', 'exclusive', 'backup Web to Local array (create archive)');
+    const first = job ('a1'), second = job ('a2', 'bob'), other = job ('b1'), locked = job ('l1');
+    queue.enqueue (first, context ('/repo/a'));
+    queue.enqueue (second, context ('/repo/a'));
+    queue.enqueue (other, context ('/repo/b'));
+    queue.enqueue (locked, context ('/repo/locked'));
+    await until (() => started.includes ('b1'), 'restore on another repository');
+    assert.equal (first.state, 'wait');
+    assert.equal (first.info, 'Waiting for the repository; in use by backup Web to Local array (create archive)');
+    assert.ok (first.twait);
+    assert.equal (second.info, 'Queued until restore a1 (alice) has finished');
+    await until (() => locked.tretry, 'outside lock retry');
+    assert.match (locked.info, /locked by a program outside this server/);
+    backup ();
+    await until (() => started.includes ('a1') && started.filter (handle => handle === 'l1').length === 2, 'restores after the backup');
+    assert.equal (first.state, 'run');
+    assert.equal (first.twait, null);
+    assert.equal (started.includes ('a2'), false);
+    gates.get ('a1') (); gates.get ('b1') (); gates.get ('l1') ();
+    await until (() => started.includes ('a2'), 'second restore of the lane');
+    gates.get ('a2') ();
+    await queue.idle ();
+    assert.deepEqual ([first, second, other, locked].map (item => item.state), ['done', 'done', 'done', 'done']);
+    assert.equal (first.info, 'finished restoring 1 entries into /restore/a1');
+});
