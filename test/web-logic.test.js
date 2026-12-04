@@ -109,7 +109,9 @@ test ('routes', async () => {
     const { parseRoute, formatRoute } = await load ('route');
     assert.deepEqual (parseRoute ('#/restore/web%20local?path=srv%2F..%2Fprojects&archive=2026-11-25-030000&mode=one'),
         { view: 'restore', destination: 'web local', path: 'srv/projects/', archive: '2026-11-25-030000', mode: 'one' });
-    assert.deepEqual (parseRoute ('#/jobs/abc'), { view: 'jobs', id: 'abc' });
+    assert.deepEqual (parseRoute ('#/jobs/abc'), { view: 'jobs', id: 'abc', filter: undefined });
+    assert.deepEqual (parseRoute ('#/jobs?filter=restores'), { view: 'jobs', id: undefined, filter: 'restores' });
+    assert.equal (formatRoute ({ view: 'jobs', filter: 'restores' }), '#/jobs?filter=restores');
     assert.deepEqual (parseRoute (''), { view: 'home' });
     assert.equal (formatRoute ({ view: 'restore', destination: 'a/b', path: 'x y/', mode: 'all' }), '#/restore/a%2Fb?path=x+y%2F');
 });
@@ -172,4 +174,24 @@ test ('access levels: the higher of a source entry and *, administrators operate
     assert.equal (access.mayOperate (user, { ...job, kind: 'restore', sourceId: 'mail', requestedBy: 'v' }), false);
     assert.equal (access.mayOperate (user, { ...job, kind: 'restore', sourceId: 'mail' }), true);
     assert.equal (access.mayOperate (user, { ...job, kind: 'initialize' }), false);
+});
+
+test ('overview wording: missed runs in a row, result lines, times of day and the next run', async () => {
+    const model = await load ('overview-model');
+    const days = statuses => [...statuses].map (status => ({ date: '', status: { o: 'ok', m: 'missed', n: 'none', f: 'failed' }[status] }));
+    assert.equal (model.missedInARow (days ('ommnm')), 3);
+    assert.equal (model.missedInARow (days ('omf')), 0);
+    assert.equal (model.destinationLabel ({ name: 'Mail' }, { name: 'Local array' }), 'Mail to Local array');
+    assert.equal (model.destinationLabel ({ name: 'Mail' }, { name: 'Mail' }), 'Mail');
+    const now = new Date (2026, 11, 4, 12);
+    assert.equal (model.at (new Date (2026, 11, 4, 1, 31), now), 'at 01:31');
+    assert.equal (model.at (new Date (2026, 11, 3, 1, 31), now), 'yesterday at 01:31');
+    assert.equal (model.at (new Date (2026, 10, 30, 1, 31), now), 'on Mon 30 Nov at 01:31');
+    const destination = { days: days ('omm'), lastSuccessAt: null };
+    const job = { kind: 'backup', state: 'skipped', message: 'Missed: …', queuedAt: '2026-12-04T02:00:00Z' };
+    assert.deepEqual (model.result (job, destination, now.getTime ()), { label: '2 runs missed', line: 'No success yet' });
+    assert.deepEqual (model.result (undefined, destination, now.getTime ()), { label: 'Never run', line: '' });
+    const overview = { sources: [{ name: 'A', destinations: [{ name: 'x', nextRun: '2026-12-05T03:00:00Z' }, { name: 'y', nextRun: null }] },
+        { name: 'B', destinations: [{ name: 'z', nextRun: '2026-12-05T01:00:00Z' }] }] };
+    assert.equal (model.nextUp (overview).destination.name, 'z');
 });

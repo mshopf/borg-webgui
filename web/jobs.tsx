@@ -18,7 +18,9 @@ const LOG_LIMIT = 512 * 1024;
 export function JobsView ({ route }: { route: Extract<Route, { view: 'jobs' }> }) {
     const store = useStore ();
     const now = useNow ();
-    const [filter, setFilter] = useState<JobFilter> ('all');
+    const [filter, setFilter] = useState<JobFilter> (route.filter ?? 'all');
+    // Links such as "All restores" choose the filter.
+    useEffect (() => { if (route.filter) setFilter (route.filter); }, [route.filter]);
     const [problemsOnly, setProblemsOnly] = useState (false);
     const [error, setError] = useState<string> ();
     const items = useMemo (() => jobItems (store.jobs.values (), job => store.names (job)), [store.version]);
