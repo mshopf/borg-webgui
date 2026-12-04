@@ -221,7 +221,8 @@ test ('overview: destinations with their last result, next run, Run now and Brow
     const page = await webDom (t, 'http://localhost/#/overview', (url, options) => {
         if (url === '/api/session') return admin;
         if (url === '/api/status') return { ...emptyStatus, backups: { 'web-local': 4, legacy: 9 }, scheduled: [{ id: 'web-local', name: 'Local array', enabled: true, nextRun: '2026-12-05T02:00:00Z', canRun: true }] };
-        if (url.startsWith ('/api/admin/runs?')) return [finished ('r-1', 'done', '2026-12-02', 24)];
+        if (url.startsWith ('/api/admin/runs?')) return [finished ('r-1', 'done', '2026-12-02', 24), { id: 'r-m', backupId: 'web-local', destinationName: 'Local array', action: 'backup',
+            origin: 'scheduled', state: 'skipped', queuedAt: '2026-12-03T02:00:00Z', finishedAt: '2026-12-03T09:00:00Z', message: 'Missed: the server was not running at 02:00 (UTC)' }];
         if (url === '/api/admin/backups/web-local/run' && options.method === 'POST') return reply ({ error: 'This backup is already queued or running' }, 409);
         throw Error ('Unexpected ' + url);
     });
@@ -232,7 +233,8 @@ test ('overview: destinations with their last result, next run, Run now and Brow
     await settle ();
     const rows = [...document.querySelectorAll ('section:first-of-type tbody tr')];
     assert.deepEqual (rows.map (row => row.cells[0].textContent), ['legacylegacy', 'Local arrayweb-local']);
-    assert.match (rows[1].cells[1].textContent, /Succeeded/);
+    // The newest run counts, also a missed one.
+    assert.match (rows[1].cells[1].textContent, /^Missed/);
     assert.equal (rows[1].querySelectorAll ('.strip i').length, 30);
     assert.equal (rows[0].querySelector ('button'), null);
     assert.equal (rows[0].querySelector ('a').getAttribute ('href'), '#/restore/legacy');

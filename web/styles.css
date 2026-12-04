@@ -92,7 +92,7 @@ h1, h2, h3 { margin: 0; }
 .btn.ghost { border-color: transparent; background: transparent; color: var(--accent); padding: 0 6px; }
 .input, .select { font: inherit; height: 30px; border: 1px solid var(--rule); border-radius: 5px; background: var(--sheet); padding: 0 9px; color: var(--ink); min-width: 0; }
 .select { appearance: none; padding-right: 26px; background-image: linear-gradient(45deg, transparent 50%, var(--ink-2) 50%), linear-gradient(135deg, var(--ink-2) 50%, transparent 50%); background-position: calc(100% - 14px) 12px, calc(100% - 10px) 12px; background-size: 4px 4px; background-repeat: no-repeat; cursor: pointer; }
-.select:invalid, .select.placeholder { color: var(--ink-3); }
+.select.placeholder { color: var(--ink-3); }
 .seg { display: inline-flex; border: 1px solid var(--rule); border-radius: 5px; overflow: hidden; background: var(--sheet); flex: none; }
 .seg button { font: inherit; padding: 0 11px; height: 28px; display: flex; align-items: center; color: var(--ink-2); border: 0; border-left: 1px solid var(--rule); background: none; cursor: pointer; white-space: nowrap; }
 .seg button:first-child { border-left: 0; }
@@ -162,7 +162,6 @@ table.t { width: 100%; border-collapse: collapse; }
 .tools { display: flex; align-items: center; gap: 10px; margin-bottom: 10px; flex-wrap: wrap; }
 .tools > * { flex: none; }
 .tree { --cols: 34px minmax(160px, 1fr) 84px 108px minmax(240px, 42%); display: flex; flex-direction: column; height: max(420px, calc(100vh - 196px)); }
-.tree.one { --cols: 34px minmax(160px, 1fr) 84px 108px minmax(240px, 42%); }
 .tree .row { display: grid; grid-template-columns: var(--cols); align-items: center; height: 30px; border-bottom: 1px solid var(--rule-2); }
 .tree .row > * { min-width: 0; padding: 0 10px; }
 .tree .row > :first-child { padding: 0 0 0 12px; }
@@ -269,13 +268,13 @@ table.t { width: 100%; border-collapse: collapse; }
 .trend a:focus-visible rect { stroke: var(--accent); stroke-width: 2px; }
 
 @media (max-width: 1100px) {
-    .tree, .tree.one { --cols: 34px minmax(140px, 1fr) 76px 96px minmax(200px, 38%); }
+    .tree { --cols: 34px minmax(140px, 1fr) 76px 96px minmax(200px, 38%); }
 }
 @media (max-width: 900px) {
     .cols { grid-template-columns: minmax(0, 1fr); }
     .bar { gap: 14px; padding: 0 16px; }
     .page { padding: 14px 16px 20px; }
-    .tree, .tree.one { --cols: 34px minmax(140px, 1fr) 72px 0 minmax(180px, 36%); }
+    .tree { --cols: 34px minmax(140px, 1fr) 72px 0 minmax(180px, 36%); }
     .tree .modified { visibility: hidden; padding: 0; }
     .trend { grid-template-columns: minmax(0, 1fr); }
 }

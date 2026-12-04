@@ -246,7 +246,7 @@ function Tree ({ model, route, hideMissing, pin, onPin, destination, config }: {
     };
 
     return (
-        <div class={model.mode === 'one' ? 'panel tree one' : 'panel tree'}>
+        <div class="panel tree">
             <div class="row thead">
                 <span />
                 <span>Name</span>

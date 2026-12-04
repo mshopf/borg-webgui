@@ -24,7 +24,8 @@ export function OverviewView () {
     const ids = [...new Set ([...status.scheduled.map (backup => backup.id), ...Object.keys (status.backups)])]
         .sort ((a, b) => (labels.get (a) ?? scheduled.get (a)?.name ?? a).localeCompare (labels.get (b) ?? scheduled.get (b)?.name ?? b));
     const latest = new Map<string, BackupRun> ();
-    for (const run of runs) if (run.action === 'backup' && (run.state !== 'skipped' || !latest.has (run.backupId))) latest.set (run.backupId, run);
+    // Runs are oldest first: the newest one of each destination stays, missed slots included.
+    for (const run of runs) if (run.action === 'backup') latest.set (run.backupId, run);
     const runNow = async (id: string) => {
         setStarting (id);
         setError (undefined);
