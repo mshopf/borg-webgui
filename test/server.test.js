@@ -73,8 +73,15 @@ if (fs.existsSync(hold) && args.at(-1).includes(fs.readFileSync(hold, 'utf8'))) 
         assert.equal ((await request ('/api/data/api/?' + query)).status, 400);
     }
     assert.equal ((await request ('/api/data/api/missing?archive=1')).status, 404);
-    assert.equal ((await fetch (url + '/listing.html')).status, 200);
-    assert.equal ((await fetch (url + '/login.html')).status, 200);
+    // The single-page UI, its scripts and fonts are served without authentication; the pages it replaced redirect to it.
+    const shell = await fetch (url + '/');
+    assert.match (await shell.text (), /<div id="app"><\/div>/);
+    for (const file of ['/app/main.js', '/app/styles.css', '/vendor/preact/preact.mjs', '/fonts/archivo.css']) assert.equal ((await fetch (url + file)).status, 200, file);
+    const location = async route => (await fetch (url + route, { redirect: 'manual' })).headers.get ('location');
+    assert.equal (await location ('/listing.html?backup=api'), '/#/restore/api');
+    assert.equal (await location ('/listing.html?backup=a%20b&view=archive'), '/#/restore/a%20b?mode=one');
+    assert.equal (await location ('/login.html?next=%2Fadmin-access.html'), '/?next=%2Fadmin-access.html');
+    assert.equal (await location ('/login.html'), '/');
     // The web UI signs in once and then uses the session cookie.
     const ui = { 'X-Requested-With': 'borg-webgui' };
     assert.equal ((await fetch (url + '/api/status', { headers: ui })).headers.get ('www-authenticate'), null);

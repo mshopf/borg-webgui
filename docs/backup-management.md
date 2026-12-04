@@ -66,8 +66,11 @@ Legacy extensions that accessed status anonymously must send credentials.
 
 ### Sign-in and sessions
 
-The web UI signs in at `/login.html`; every page goes there when it gets a 401 and
-returns to the page afterwards. **Sign out** is in the navigation of every page.
+The web UI (`/`) shows its sign-in view whenever the server has no session for the
+browser and continues where it was afterwards. The administration pages send the
+browser there as `/?next=PAGE` and get it back after signing in; `/login.html` leads
+there too. **Sign out** is in the user menu at the top right (and in the navigation of
+the administration pages).
 A sign-in creates a session: the browser receives the cookie `borg_session`
 (`HttpOnly`, `SameSite=Strict`, `Path=/`, and `Secure` when served over HTTPS), and
 `var/state.db` stores only a SHA-256 hash of it with the user, times, client address
@@ -103,7 +106,7 @@ the older `X-Borg-Admin: 1` is still accepted.
 
 ## Backup administration
 
-Open **Manage backups** from the main page (`/admin-backups.html`). Add a source
+Open **Sources** in the top bar (`/admin-backups.html`). Add a source
 with one or more absolute paths and choose local filesystem or SSH pull. Use
 **Add destination** to attach another repository to that source. Each
 destination has its own archive prefix, credentials, schedule, exclusions,
@@ -166,8 +169,8 @@ Borg:
   waiting, with the job it waits for (for example "Waiting for the repository; in
   use by backup Web to Local array (create archive)") and the time since when. It
   starts as soon as that step finishes, before the backup's prune step.
-- A backup that finds a restore running on its repository shows **Waiting** in the
-  run history and on the main page, with the restore it waits for.
+- A backup that finds a restore running on its repository shows **Waiting** in Jobs
+  and in the run history, with the restore it waits for.
 - Restores run one at a time per repository and in parallel across repositories;
   a queued restore names the restore ahead of it.
 - Queued backups name the run they are queued behind.
@@ -228,7 +231,8 @@ Each run records its `stages` (`{ name, startedAt, finishedAt, exitCode }`):
 `connect` (pull mode, until the source host's Borg reaches the repository),
 `create`, `prune`, `compact`, `index`, or `initialize`. The run output panel shows a
 progress bar, the numbers and the current path while the backup runs, and the
-stages with their durations once it has finished; the main page shows the
+stages with their durations once it has finished. **Jobs** shows the same for every
+job, with the log followed live and a Warnings tab; the overview shows the
 percentage.
 
 ## Remote/pull mode
@@ -318,7 +322,7 @@ administrator cannot be removed or disabled.
 
 ## Users, credentials and exclusion helpers
 
-Open `/admin-access.html` to add/edit/remove users and repository credentials.
+Open **Access** in the top bar (`/admin-access.html`) to add/edit/remove users and repository credentials.
 New web passwords require at least twelve characters. A blank password or
 passphrase field retains an existing secret; a separate checkbox explicitly
 removes a stored repository passphrase. The browser clears secret fields after a
@@ -347,7 +351,7 @@ available only to administrators.
 
 A restore request becomes a job. Restores run one at a time per repository and in
 parallel across repositories; each extracts into its own folder,
-`RESTORE_DIRECTORY/ARCHIVE/USER-HANDLE`. **Cancel** on the main page (or
+`RESTORE_DIRECTORY/ARCHIVE/USER-HANDLE`. **Cancel** in Jobs or in the restore tray (or
 `POST /api/restores/JOB_ID/cancel`) is available to the requester, administrators
 and users with the Restore permission for that backup. A queued restore, or one
 waiting for its repository, is cancelled at once and leaves the queue. A running

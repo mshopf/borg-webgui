@@ -2,7 +2,7 @@
 // the browser's Basic-auth dialog, and accepts cookie-authenticated writes.
 
 function signInPage () {
-    location.assign ('/login.html?next=' + encodeURIComponent (location.pathname + location.search));
+    location.assign ('/?next=' + encodeURIComponent (location.pathname + location.search));
 }
 /** fetch() for /api and /log URLs; a 401 leads to the sign-in page. */
 async function apiFetch (url, options = {}) {
@@ -23,7 +23,7 @@ async function apiJson (url, options) {
 }
 async function signOut () {
     await fetch ('/api/session', { method: 'DELETE', headers: { 'X-Requested-With': 'borg-webgui', 'Content-Type': 'application/json' }, body: '{}' }).catch (() => {});
-    location.assign ('/login.html');
+    location.assign ('/');
 }
 document.addEventListener ('click', event => {
     if (!(event.target instanceof Element) || !event.target.closest ('[data-sign-out]')) return;
