@@ -9,11 +9,12 @@ const path     = require ('node:path');
 const jsonConfig = path.resolve (process.env.BORG_WEBGUI_CONFIG_DIR ?? './etc', 'server.json');
 // Seconds Borg waits for a lock held by another program; the server passes its setting.
 const lock_wait = process.env.BORG_WEBGUI_LOCK_WAIT ?? '600';
-const config = fs.existsSync (jsonConfig) ? JSON.parse (fs.readFileSync (jsonConfig, 'utf8')) : eval ('('+fs.readFileSync ('./config.js', 'utf8')+')');
+// The server passes the repository in BORG_WEBGUI_INDEX_REPO; a server.json from before the migration still names one.
+const config = fs.existsSync (jsonConfig) ? JSON.parse (fs.readFileSync (jsonConfig, 'utf8')) : {};
 
 // parse config data
 config._data = {};
-for (var e of config.data) {
+for (var e of config.data ?? []) {
     const name = e.file.match (/^(.*\/)?([^/]*)-data-tree.bin$/) ?.[2];
     if (name == null || name == '') {
         console.error (`* configuration of ${e.file} does not match file pattern`);

@@ -14,6 +14,8 @@ const { RestoreQueue } = require ('../dist/restore');
 const { restoreRoutes } = require ('../dist/http/restore');
 const { statusRoutes } = require ('../dist/http/status');
 const { logRoutes } = require ('../dist/http/logs');
+const { jobRoutes } = require ('../dist/http/jobs');
+const { seed } = require ('./v2');
 
 const delay = ms => new Promise (resolve => { setTimeout (resolve, ms); });
 // Generous: the whole suite runs in parallel, and each fake Borg is a Node process.
@@ -44,11 +46,12 @@ setInterval(() => {}, 1000);
     const password = 'restore-test-password';
     const hash = await argon2.hash (password);
     const store = await ManagementStore.open (path.join (dir, 'etc'));
-    const user = (id, grant) => ({ id, enabled: true, admin: id === 'admin', passwordHash: hash, grants: grant ? [{ backup: 'b', browse: true, restore: grant === 'restore', run: false }] : [] });
-    await store.update (draft => { draft.users.push (user ('admin'), user ('alice', 'restore'), user ('bob', 'restore'), user ('carol', 'browse')); });
+    const user = (id, level) => ({ id, enabled: true, admin: id === 'admin', passwordHash: hash, access: level ? { b: level } : {} });
+    await seed (store, { backups: [{ id: 'b', name: 'B', mode: 'local', repository: '/repo/b', sources: ['/srv'], restoreDirectory: path.join (dir, 'restore') }],
+        users: [user ('admin'), user ('alice', 'restore'), user ('bob', 'restore'), user ('carol', 'browse')] });
     const locks = new RepositoryLocks ();
     const trees = {
-        get: name => name === 'b' ? { archives: [null, '2026-12-01-030000'], restore: path.join (dir, 'restore'), borg_repo: '/repo/b' } : undefined,
+        get: name => name === 'b' ? { archives: [null, '2026-12-01-030000'] } : undefined,
         entries: () => []
     };
     const config = () => ({ max_status_entries: 30, client_config: {} });
@@ -61,8 +64,9 @@ setInterval(() => {}, 1000);
         app.use (logRoutes ({ access, state }));
         app.use ('/api', (req, res, next) => access.authenticate (req, res, next));
         app.use ('/api', protectMutation);
-        app.use ('/api', restoreRoutes ({ access, config, restores, state, store, trees }));
-        app.use ('/api', statusRoutes ({ access, config, legacyLog: { entries: [] }, service, state, store, trees }));
+        app.use ('/api', restoreRoutes ({ access, restores, state, store, trees }));
+        app.use ('/api', statusRoutes ({ access, config, service, state, store, trees }));
+        app.use ('/api', jobRoutes ({ access, restores, service, state }));
         app.use ((error, _req, res, _next) => { res.status (error.name === 'ZodError' ? 400 : error.status ?? 500).json ({ error: error.message }); });
         const server = app.listen (0);
         await new Promise (resolve => { server.once ('listening', resolve); });
@@ -82,7 +86,7 @@ setInterval(() => {}, 1000);
         assert.equal (response.status, 200);
         return state.jobByHandle (await response.json ());
     };
-    const cancel = (name, job) => call (name, '/api/restores/' + job.id + '/cancel', 'POST', {});
+    const cancel = (name, job) => call (name, '/api/jobs/' + job.id + '/cancel', 'POST', {});
 
     // A running restore and one queued behind it in the same repository.
     const running = await request (['etc/hosts', 'etc/passwd']);
@@ -94,7 +98,8 @@ setInterval(() => {}, 1000);
     assert.equal (aliceView[1].info, 'Queued until restore ' + running.handle + ' (alice) has finished');
     assert.deepEqual (await status ('carol'), []);
 
-    assert.equal ((await cancel ('carol', queued)).status, 403);
+    // A restore carol may not see does not exist for her.
+    assert.equal ((await cancel ('carol', queued)).status, 404);
     assert.equal ((await cancel ('bob', queued)).status, 200);
     assert.equal (state.job (queued.id).state, 'cancelled');
     assert.equal (state.job (queued.id).message, 'Cancelled before starting');
@@ -106,7 +111,7 @@ setInterval(() => {}, 1000);
     await fs.access ('terminated-' + running.handle);
     assert.match (await fs.readFile ('log/' + running.handle + '.log', 'utf8'), /Cancelled\n/);
     assert.equal ((await cancel ('alice', running)).status, 409);
-    assert.equal ((await call ('alice', '/api/restores/' + running.id.replace (/^./, '0') + '/cancel', 'POST', {})).status, 404);
+    assert.equal ((await call ('alice', '/api/jobs/' + running.id.replace (/^./, '0') + '/cancel', 'POST', {})).status, 404);
     assert.equal ((await (await call ('alice', '/api/status')).json ()).state[0].state, 'cancelled');
 
     // A restore waiting for its repository leaves the lock queue when cancelled.
@@ -130,7 +135,7 @@ setInterval(() => {}, 1000);
     await close ();
     state.close ();
     state = await StateStore.open (path.join (dir, 'var'));
-    await store.update (draft => { draft.users.find (item => item.id === 'alice').grants = []; });
+    await store.update (draft => { draft.users.find (item => item.id === 'alice').access = {}; });
     const restarted = await serve (state);
     const log = name => restarted.call (name, '/log/' + running.handle + '.log');
     for (const [name, expected] of [['alice', 200], ['bob', 200], ['admin', 200], ['carol', 403]]) assert.equal ((await log (name)).status, expected, name);

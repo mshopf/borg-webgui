@@ -1,61 +1,50 @@
 import fs from 'node:fs';
 import { promises as fs_p } from 'node:fs';
-import path from 'node:path';
 import DBuffer from './dbuffer';
 import { withTree } from './archive-browse';
 import { indexMatchesRepository, treeFile } from './backup-index';
-import type { BackupDefinition } from './management-schema';
-import type { DataConfig, TreeEntry } from './types';
+import type { DestinationPlan } from './destinations';
+import type { TreeEntry } from './types';
 
 /**
- * Open restore trees by name: legacy `config.data` files and the indexes of managed destinations.
- * A tree is reopened when its file is replaced, so a running index refresh becomes visible.
+ * Open restore trees by destination ID: the indexes of destinations with `index`, built from their
+ * current repository. A tree is reopened when its file is replaced, so a running index refresh becomes visible.
  */
 export class RestoreTrees {
     private trees = Object.create (null) as Record<string, TreeEntry>;
-    private managed = new Set<string> ();
     private reloads = Object.create (null) as Record<string, number>;
     private watchers = Object.create (null) as Record<string, fs.FSWatcher>;
-    constructor (private backups: () => BackupDefinition[]) {}
+    private syncing: Promise<void> = Promise.resolve ();
+    constructor (private destinations: () => DestinationPlan[]) {}
 
     get (name: string): TreeEntry | undefined { return this.trees[name]; }
     entries (): [string, TreeEntry][] { return Object.entries (this.trees); }
 
-    /** Opens the enabled legacy trees, then the managed ones; a broken legacy file does not stop the others. */
-    async open (data: readonly DataConfig[]): Promise<void> {
-        for (const conf of data) {
-            if (!conf.enable) continue;
-            try {
-                this.watch (await this.load (conf));
-            } catch (error) {
-                console.error ('opening ' + conf.file + ': ' + String (error));
-            }
-        }
-        await this.syncManaged ();
+    async open (): Promise<void> {
+        await this.sync ();
         console.log ('All data opened successfully');
         console.log ('Memory Usage: ' + process.memoryUsage ().heapUsed / (1024 * 1024) + ' MB');
     }
 
-    /** Follow the management configuration: open new indexes, drop removed ones, update restore targets. */
-    async syncManaged (): Promise<void> {
-        const definitions: BackupDefinition[] = [];
-        for (const backup of this.backups ()) if (backup.index && await indexMatchesRepository (backup)) definitions.push (backup);
-        const ids = new Set (definitions.map (backup => backup.id));
-        for (const id of this.managed) if (!ids.has (id)) {
+    /** Follows the configuration: opens new indexes, drops removed ones and those of a changed repository. */
+    sync (): Promise<void> {
+        this.syncing = this.syncing.catch (() => {}).then (() => this.synchronize ());
+        return this.syncing;
+    }
+    private async synchronize (): Promise<void> {
+        const current = new Map<string, DestinationPlan> ();
+        for (const plan of this.destinations ()) if (plan.index && await indexMatchesRepository (plan)) current.set (plan.id, plan);
+        for (const [id, entry] of Object.entries (this.trees)) {
+            const plan = current.get (id);
+            if (plan && treeFile (plan) === entry.file) continue;
             this.watchers[id]?.close (); delete this.watchers[id];
-            const entry = this.trees[id];
-            if (entry) await withTree (entry, async () => { await entry.db.close (); delete this.trees[id]; });
-            this.managed.delete (id);
+            await withTree (entry, async () => { await entry.db.close (); delete this.trees[id]; });
         }
-        for (const backup of definitions) {
-            const file = treeFile (backup);
-            try { await fs_p.access (file); } catch { continue; }
-            const previous = this.trees[backup.id];
-            const conf: DataConfig = { file, restore: path.resolve (backup.restoreDirectory, backup.id), enable: true, borg_repo: backup.repository, credentialId: backup.credentialId };
-            if (previous) {
-                previous.restore = conf.restore; previous.borg_repo = backup.repository; previous.credentialId = backup.credentialId;
-            } else { await this.load (conf); this.watch (backup.id); }
-            this.managed.add (backup.id);
+        for (const plan of current.values ()) {
+            if (this.trees[plan.id]) continue;
+            // A broken file must not stop the others.
+            try { this.watch (await this.load (treeFile (plan))); }
+            catch (error) { console.error ('opening ' + treeFile (plan) + ': ' + String (error)); }
         }
     }
 
@@ -64,12 +53,13 @@ export class RestoreTrees {
         for (const entry of Object.values (this.trees)) await entry.db.close ();
     }
 
-    private async load (conf: DataConfig & { db?: DBuffer }): Promise<string> {
-        const name = conf.file.match (/^(.*?)([^/]*)-data-tree.bin$/)?.[2];
-        if (!name) throw Error (conf.file + ' does not match file pattern');
+    /** Opens (or reopens) a tree file; its name is the destination ID. */
+    private async load (file: string, previous?: TreeEntry): Promise<string> {
+        const name = file.match (/^(.*?)([^/]*)-data-tree.bin$/)?.[2];
+        if (!name) throw Error (file + ' does not match file pattern');
 
-        console.error ('Opening data ' + name + ': ' + conf.file);
-        const fh = await fs_p.open (conf.file, 'r');
+        console.error ('Opening data ' + name + ': ' + file);
+        const fh = await fs_p.open (file, 'r');
         const db = new DBuffer (fh);
         let offset: number;
         let archives: (string | null)[];
@@ -82,10 +72,10 @@ export class RestoreTrees {
             await db.close ();
             throw error;
         }
-        if (conf.db) await conf.db.close ();
+        if (previous) await previous.db.close ();
 
         console.error ('Done reading ' + name + ': ' + JSON.stringify (archives));
-        this.trees[name] = { ...conf, archives, db, offset, cache: new Map () };
+        this.trees[name] = { file, archives, db, offset, cache: new Map () };
         return name;
     }
 
@@ -104,7 +94,7 @@ export class RestoreTrees {
                 if (this.reloads[name] === 1) {
                     do {
                         const current = this.trees[name];
-                        if (current) await withTree (current, () => this.load (current));
+                        if (current) await withTree (current, () => this.load (current.file, current));
                         this.reloads[name] = (this.reloads[name] ?? 0) > 1 ? 1 : 0;
                     } while (this.reloads[name]);
                 }

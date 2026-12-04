@@ -8,7 +8,7 @@ const { RepositoryLocks, isLockTimeout, externalLockHolder } = require ('../dist
 const { RestoreQueue } = require ('../dist/restore');
 const { BackupService } = require ('../dist/backup-runtime');
 const { ManagementStore } = require ('../dist/management-store');
-const { backupSchema } = require ('../dist/management-schema');
+const { planOf, seed } = require ('./v2');
 const { createBackupExecutor } = require ('../dist/backup-engine');
 const { StateStore } = require ('../dist/state-store');
 
@@ -88,8 +88,9 @@ if (process.argv[2] === 'create' && fs.existsSync(marker)) {
 `, { mode: 0o755 });
     return dir;
 }
-const definition = extra => backupSchema.parse ({ id: 'web', name: 'Local array', sourceId: 'web', sourceName: 'Web', mode: 'local', repository: '/backup/repo', sources: ['/srv'], index: false, ...extra });
-const runRecord = () => ({ id: randomUUID (), backupId: 'web', archive: 'web-2026-12-03-020000', action: 'backup', origin: 'scheduled', state: 'running', queuedAt: new Date ().toISOString (), message: 'Running' });
+const definition = extra => ({ id: 'web', name: 'Local array', sourceId: 'web', sourceName: 'Web', mode: 'local', repository: '/backup/repo', sources: ['/srv'], index: false, ...extra });
+const runRecord = () => ({ id: randomUUID (), archive: 'web-2026-12-03-020000' });
+const backupJob = () => ({ kind: 'backup', destination: planOf (definition ()) });
 
 test ('a backup waits for a restore holding its repository and reports why', async t => {
     await engineSandbox (t);
@@ -97,7 +98,7 @@ test ('a backup waits for a restore holding its repository and reports why', asy
     const execute = createBackupExecutor (undefined, { locks });
     const restore = await locks.acquire ('/backup/repo', 'shared', 'restore for jmeyer (1a2b3c4d)');
     const reports = []; let started = 0;
-    const result = execute (definition (), undefined, runRecord (), new AbortController ().signal, {
+    const result = execute (backupJob (), runRecord (), new AbortController ().signal, {
         report: update => { reports.push (update); }, started: () => { started++; } });
     await until (() => reports.length > 0, 'waiting report');
     assert.equal (reports[0].state, 'waiting');
@@ -117,7 +118,7 @@ test ('a lock held outside the server is retried after a delay', async t => {
     await fs.writeFile (path.join (dir, 'locked-once'), '');
     const reports = [];
     const execute = createBackupExecutor (undefined, { retryDelaysMs: [20] });
-    assert.equal (await execute (definition (), undefined, runRecord (), new AbortController ().signal, { report: update => { reports.push (update); } }), 0);
+    assert.equal (await execute (backupJob (), runRecord (), new AbortController ().signal, { report: update => { reports.push (update); } }), 0);
     assert.deepEqual ((await fs.readFile ('commands.log', 'utf8')).trim ().split ('\n'), ['create', 'create', 'prune']);
     assert.ok (reports.some (update => update.state === 'waiting' && /locked by a program outside this server/.test (update.message)));
     assert.equal (reports.at (-1).state, 'running');
@@ -129,7 +130,7 @@ test ('a scheduled backup gives up waiting when its next slot is due', async t =
     const restore = await locks.acquire ('/backup/repo', 'shared', 'restore');
     t.after (restore);
     const execute = createBackupExecutor (undefined, { locks });
-    await assert.rejects (execute (definition (), undefined, runRecord (), new AbortController ().signal, { waitUntil: Date.now () + 30 }),
+    await assert.rejects (execute (backupJob (), runRecord (), new AbortController ().signal, { waitUntil: Date.now () + 30 }),
         error => error.name === 'WaitExpired' && /next scheduled run was due/.test (error.message));
 });
 
@@ -137,7 +138,7 @@ test ('service shows waiting runs, explains queued ones, starts the timeout with
     const dir = await fs.mkdtemp (path.join (os.tmpdir (), 'borg-service-locks-'));
     t.after (() => fs.rm (dir, { recursive: true, force: true }));
     const store = await ManagementStore.open (path.join (dir, 'etc'));
-    await store.update (draft => { draft.backups.push (definition ({ timeoutMinutes: 1 }), definition ({ id: 'mail', name: 'Mail array', sourceId: 'mail', sourceName: 'Mail', repository: '/backup/mail' })); });
+    await seed (store, { backups: [definition ({ timeoutMinutes: 1 }), definition ({ id: 'mail', name: 'Mail array', sourceId: 'mail', sourceName: 'Mail', repository: '/backup/mail' })] });
     let release;
     const gate = new Promise (resolve => { release = resolve; });
     const behaviour = { web: async (signal, context) => {
@@ -151,8 +152,8 @@ test ('service shows waiting runs, explains queued ones, starts the timeout with
     } };
     const state = await StateStore.open (path.join (dir, 'var'));
     t.after (() => state.close ());
-    const service = new BackupService (store, state, async (backup, _credential, _run, signal, context) =>
-        behaviour[backup.id] ? behaviour[backup.id] (signal, context) : 0, { minuteMs: 50 });
+    const service = new BackupService (store, state, async (plan, _run, signal, context) =>
+        behaviour[plan.destination.id] ? behaviour[plan.destination.id] (signal, context) : 0, { minuteMs: 50 });
     t.after (() => service.stop ());
     const web = await service.enqueue ('web');
     const mail = await service.enqueue ('mail');
@@ -196,7 +197,7 @@ test ('restores run one at a time per repository, in parallel across repositorie
         return { lines: 1, target: job.params.directory };
     };
     const queue = new RestoreQueue (state, locks, { runner, retryDelaysMs: [20] });
-    const request = (user = 'alice') => ({ backup: 'b', archive: '2026-12-01-030000', list: ['x'], user, directory: '/restore' });
+    const request = (user = 'alice') => ({ backup: 'b', sourceId: 'b', archive: '2026-12-01-030000', list: ['x'], user, directory: '/restore' });
     const context = repository => ({ repository, args: [], env: {} });
     const saved = item => state.job (item.id);
     const backup = await locks.acquire ('/repo/a', 'exclusive', 'backup Web to Local array (create archive)');

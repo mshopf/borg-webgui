@@ -5,7 +5,7 @@ import path from 'node:path';
 import { z } from 'zod';
 
 
-export const jobKinds = ['backup', 'initialize', 'restore'] as const;
+export const jobKinds = ['backup', 'index', 'initialize', 'restore'] as const;
 export const jobStates = ['queued', 'waiting', 'running', 'done', 'warning', 'error', 'cancelled', 'interrupted', 'skipped'] as const;
 export const jobOrigins = ['manual', 'scheduled', 'catch-up'] as const;
 export type JobKind = typeof jobKinds[number];
@@ -39,11 +39,11 @@ export const restoreParamsSchema = z.strictObject ({
 });
 export type RestoreParams = z.infer<typeof restoreParamsSchema>;
 
-/** One unit of work: a backup run, a repository initialization or a restore. */
+/** One unit of work: a backup run, an index refresh, a repository initialization or a restore. */
 export interface Job {
     id: string;
     kind: JobKind;
-    /** Managed destination ID or restore tree name. */
+    /** Destination ID (backup, index, restore) or repository ID (initialize). */
     target: string;
     sourceId?: string;
     sourceName?: string;
@@ -244,6 +244,10 @@ export class StateStore {
                 AND kind IN (SELECT value FROM json_each ($kinds)) ORDER BY queued_at, rowid`),
             activeFor: db.prepare (`SELECT 1 AS found FROM jobs WHERE target = ? AND state IN ('queued', 'waiting', 'running')
                 AND kind IN (SELECT value FROM json_each (?)) LIMIT 1`),
+            latest: db.prepare (`SELECT ${JOB_COLUMNS} FROM jobs WHERE target = $target AND kind IN (SELECT value FROM json_each ($kinds))
+                AND state IN (SELECT value FROM json_each ($states)) ORDER BY queued_at DESC, rowid DESC LIMIT 1`),
+            since: db.prepare (`SELECT ${JOB_COLUMNS} FROM jobs WHERE kind IN (SELECT value FROM json_each ($kinds)) AND queued_at >= $since
+                ORDER BY queued_at, rowid`),
             lastArchive: db.prepare (`SELECT max (archive) AS archive FROM jobs WHERE target = ? AND kind = 'backup'`),
             lastFiles: db.prepare (`SELECT json_extract (statistics, '$.files') AS files FROM jobs WHERE target = ? AND kind = 'backup'
                 AND state IN ('done', 'warning') AND json_extract (statistics, '$.files') IS NOT NULL ORDER BY queued_at DESC, rowid DESC LIMIT 1`),
@@ -356,6 +360,15 @@ export class StateStore {
     hasActive (target: string, kinds: readonly JobKind[]): boolean {
         return this.statements.activeFor.get (target, JSON.stringify (kinds)) !== undefined;
     }
+    /** The newest job of `target` in one of `states`. */
+    latestJob (target: string, kinds: readonly JobKind[], states: readonly JobState[] = jobStates): Job | undefined {
+        const row = this.statements.latest.get ({ target, kinds: JSON.stringify (kinds), states: JSON.stringify (states) });
+        return row === undefined ? undefined : toJob (jobRowSchema.parse (row));
+    }
+    /** Every job queued at or after `since`, oldest first. */
+    jobsSince (kinds: readonly JobKind[], since: string): Job[] {
+        return this.rows (this.statements.since, { kinds: JSON.stringify (kinds), since }).map (toJob);
+    }
     lastArchive (target: string): string | undefined {
         const value = this.statements.lastArchive.get (target)?.archive;
         return typeof value === 'string' ? value : undefined;
@@ -374,6 +387,11 @@ export class StateStore {
     /** Records the outcome of a slot; false if the slot already has one. */
     claimSlot (destination: string, slot: string, outcome: SlotOutcome, jobId: string): boolean {
         return this.statements.claimSlot.run (destination, slot, outcome, jobId).changes > 0;
+    }
+    /** When the scheduler first saw this destination, without recording it. */
+    seenSince (destination: string): string | undefined {
+        const value = this.statements.firstSeen.get (destination)?.first_seen;
+        return typeof value === 'string' ? value : undefined;
     }
     /** When the scheduler first saw this destination (recorded now if never). */
     firstSeen (destination: string, now: Date): string {

@@ -3,8 +3,10 @@ import { createHash, createHmac, randomBytes } from 'node:crypto';
 import type { Request, Response, NextFunction } from 'express';
 import type { ManagementStore } from './management-store';
 import type { StateStore } from './state-store';
-import type { ManagedUser, AccessRight } from './management-schema';
-import { allowed } from './management-schema';
+import type { AccessLevel, ManagedUser } from './management-schema';
+import { permits } from './management-schema';
+import { mayAccessRestore } from './restore';
+import type { Job } from './state-store';
 import { LoginThrottle } from './login-throttle';
 import type { EventBus } from './events';
 import type { Session } from './state-store';
@@ -212,10 +214,32 @@ export class AccessControl {
         if (!user.admin) throw Object.assign (Error ('Administrator access required'), { status: 403 });
         return user;
     }
-    require (req: Request, backup: string, right: AccessRight): ManagedUser {
+    /** The source a destination belongs to now; unknown destinations only match `*` access. */
+    sourceOf (destinationId: string): string | undefined { return this.store.sourceOf (destinationId)?.id; }
+    /** Requires `level` on the source of a destination. */
+    require (req: Request, destinationId: string, level: Exclude<AccessLevel, 'none'>): ManagedUser {
         const user = this.principal (req);
-        if (!allowed (user, backup, right)) throw Object.assign (Error ('Access denied'), { status: 403 });
+        if (!permits (user, this.sourceOf (destinationId), level)) throw Object.assign (Error ('Access denied'), { status: 403 });
         return user;
+    }
+    /** Destinations whose jobs the user may see at `level`; null: all of them (administrators, `*`). */
+    destinationsFor (user: ManagedUser, level: Exclude<AccessLevel, 'none'>): string[] | null {
+        if (!user.enabled) return [];
+        if (permits (user, undefined, level)) return null;
+        return this.store.snapshot ().sources.filter (source => permits (user, source.id, level)).flatMap (source => source.destinations.map (destination => destination.id));
+    }
+    /** The source of a job: recorded with it, or that of its destination. */
+    jobSource (job: Job): string | undefined { return job.sourceId ?? this.sourceOf (job.target); }
+    /** Backups and index refreshes: browse; restores: the requester or restore; initializations: administrators. */
+    mayView (user: ManagedUser, job: Job): boolean {
+        if (job.kind === 'restore') return mayAccessRestore (user, job, this.jobSource (job));
+        if (job.kind === 'initialize') return user.enabled && user.admin;
+        return permits (user, this.jobSource (job), 'browse');
+    }
+    /** Cancelling and reading the log: operate for backups and index refreshes, as `mayView` otherwise. */
+    mayOperate (user: ManagedUser, job: Job): boolean {
+        if (job.kind === 'backup' || job.kind === 'index') return permits (user, this.jobSource (job), 'operate');
+        return this.mayView (user, job);
     }
 }
 /**

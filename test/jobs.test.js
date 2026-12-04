@@ -4,18 +4,18 @@ const fs = require ('node:fs/promises');
 const os = require ('node:os');
 const path = require ('node:path');
 const { randomUUID } = require ('node:crypto');
-const { backupSchema } = require ('../dist/management-schema');
+const { seed } = require ('./v2');
 const { ManagementStore } = require ('../dist/management-store');
 const { BackupService } = require ('../dist/backup-runtime');
 const { StateStore } = require ('../dist/state-store');
 
-const definition = extra => backupSchema.parse ({ id: 'web', name: 'Local array', sourceId: 'web-files', sourceName: 'Web', mode: 'local',
+const definition = extra => ({ id: 'web', name: 'Local array', sourceId: 'web-files', sourceName: 'Web', mode: 'local',
     repository: '/backup/web', sources: ['/srv'], index: false, enabled: true, schedule: { timezone: 'UTC', times: ['03:00'] }, ...extra });
 async function sandbox (t, backups = [definition ()]) {
     const dir = await fs.mkdtemp (path.join (os.tmpdir (), 'borg-jobs-'));
     t.after (() => fs.rm (dir, { recursive: true, force: true }));
     const store = await ManagementStore.open (path.join (dir, 'etc'));
-    await store.update (draft => { draft.backups.push (...backups); });
+    await seed (store, { backups });
     const states = [];
     const open = async () => { const state = await StateStore.open (path.join (dir, 'var')); states.push (state); return state; };
     t.after (() => { for (const state of states) state.close (); });
@@ -56,7 +56,7 @@ test ('the run journal is imported once, its slots stay claimed and active runs 
 test ('runs persist across a restart, and active backups and restores become interrupted', async t => {
     const { store, open } = await sandbox (t);
     const state = await open ();
-    const service = new BackupService (store, state, async (_backup, _credential, _run, _signal, { record }) => { record ({ files: 2, deduplicatedBytes: 10 }); return 0; });
+    const service = new BackupService (store, state, async (_plan, _run, _signal, { record }) => { record ({ files: 2, deduplicatedBytes: 10 }); return 0; });
     const finished = service.enqueue ('web');
     await service.idle ();
     state.putJob (job ({ state: 'running', kind: 'initialize', queuedAt: '2026-12-03T01:00:00.000Z' }));
@@ -68,8 +68,8 @@ test ('runs persist across a restart, and active backups and restores become int
     const saved = restarted.runs ().find (run => run.id === finished.id);
     assert.equal (saved.state, 'done');
     assert.deepEqual (saved.statistics, { files: 2, deduplicatedBytes: 10 });
-    assert.equal (saved.backupId, 'web');
-    const initialization = restarted.runs ().find (run => run.action === 'initialize');
+    assert.equal (saved.destinationId, 'web');
+    const initialization = restarted.runs ().find (run => run.kind === 'initialize');
     assert.equal (initialization.state, 'interrupted');
     assert.ok (initialization.finishedAt);
     const restore = reopened.jobByHandle ('abcd1234');
@@ -131,8 +131,9 @@ test ('a missed slot within catchUpHours runs once as a catch-up after a restart
     const { store, open } = await sandbox (t, [definition ({ schedule: { timezone: 'UTC', times: ['03:00'], catchUpHours: 6 } }),
         definition ({ id: 'mail', name: 'Mail', sourceId: 'mail', sourceName: 'Mail', repository: '/backup/mail', schedule: { timezone: 'UTC', times: ['03:00'], catchUpHours: 1 } })]);
     const calls = [];
-    const execute = async (backup, _credential, run) => { calls.push ([backup.id, run.origin]); return 0; };
-    let state = await open ();
+    let state;
+    const execute = async (plan, run) => { calls.push ([plan.destination.id, state.job (run.id).origin]); return 0; };
+    state = await open ();
     new BackupService (store, state, execute).tick (new Date ('2026-12-02T12:00:00Z'));
     state.close ();
     // Restart two hours after the 03:00 slot of December 4th.

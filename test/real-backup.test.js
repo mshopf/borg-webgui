@@ -9,6 +9,7 @@ const { ManagementStore } = require ('../dist/management-store');
 const { BackupService } = require ('../dist/backup-runtime');
 const { createBackupExecutor } = require ('../dist/backup-engine');
 const { StateStore } = require ('../dist/state-store');
+const { seed } = require ('./v2');
 
 const borg = promisify (execFile);
 const version = spawnSync ('borg', ['--version'], { encoding: 'utf8' });
@@ -37,14 +38,12 @@ test ('Borg 1 writes independent archives and durable statistics for manual and 
             index: false, ...options
         });
         const schedule = { timezone: 'UTC', times: ['03:00'] };
-        await store.update (draft => {
-            draft.backups.push (
-                plan ('primary', 'daily', 'source-a'),
-                plan ('offsite', 'source-a/sibling-repository/offsite', 'source-a', { enabled: true, schedule }),
-                plan ('missing', 'absent', 'source-b', { enabled: true, schedule }),
-                plan ('secondary', 'secondary', 'source-b', { enabled: true, schedule })
-            );
-        });
+        await seed (store, { backups: [
+            plan ('primary', 'daily', 'source-a'),
+            plan ('offsite', 'source-a/sibling-repository/offsite', 'source-a', { enabled: true, schedule }),
+            plan ('missing', 'absent', 'source-b', { enabled: true, schedule }),
+            plan ('secondary', 'secondary', 'source-b', { enabled: true, schedule })
+        ] });
         const directory = path.join (root, 'var');
         const state = await StateStore.open (directory);
         const service = new BackupService (store, state, createBackupExecutor ());
@@ -61,7 +60,7 @@ test ('Borg 1 writes independent archives and durable statistics for manual and 
         reopenedState.close ();
         assert.equal (runs.length, 4);
         for (const [id, repo, expectedFile] of [['primary', 'daily', 'first.txt'], ['offsite', 'source-a/sibling-repository/offsite', 'first.txt'], ['secondary', 'secondary', 'second.txt']]) {
-            const run = runs.find (entry => entry.backupId === id);
+            const run = runs.find (entry => entry.destinationId === id);
             assert.equal (run.state, 'done', await fs.readFile ('log/backups/' + run.id + '.log', 'utf8'));
             assert.equal (run.origin, id === 'primary' ? 'manual' : 'scheduled');
             assert.equal (run.statistics.files, 1);
@@ -77,7 +76,13 @@ test ('Borg 1 writes independent archives and durable statistics for manual and 
             assert.match (log, /Borg create exit code: 0/);
             assert.match (log, /Borg prune exit code: 0/);
         }
-        assert.equal (runs.find (entry => entry.backupId === 'missing').state, 'error');
+        assert.equal (runs.find (entry => entry.destinationId === 'missing').state, 'error');
+        // Each repository records the ID Borg reported for it.
+        for (const [id, repo] of [['primary', 'daily'], ['secondary', 'secondary']]) {
+            const { stdout } = await borg ('borg', ['info', '--json', path.join (root, repo)]);
+            assert.equal (store.snapshot ().repositories.find (repository => repository.id === id).borgId, JSON.parse (stdout).repository.id);
+        }
+        assert.equal (store.snapshot ().repositories.find (repository => repository.id === 'missing').borgId, undefined);
     } finally {
         process.chdir (cwd);
         process.env = previous;
@@ -90,7 +95,7 @@ test ('Borg 1 lock timeouts from an outside program are recognized, attributed a
 }, async () => {
     const { randomUUID } = require ('node:crypto');
     const { spawn } = require ('node:child_process');
-    const { backupSchema } = require ('../dist/management-schema');
+    const { planOf } = require ('./v2');
     const root = await fs.mkdtemp (path.join (os.tmpdir (), 'borg-real-lock-'));
     const cwd = process.cwd ();
     const previous = process.env;
@@ -107,9 +112,9 @@ test ('Borg 1 lock timeouts from an outside program are recognized, attributed a
         for (let i = 0; i < 100 && !(await fs.stat (path.join (repository, 'lock.roster')).catch (() => null)); i++) await new Promise (resolve => { setTimeout (resolve, 20); });
         const reports = [];
         const execute = createBackupExecutor (undefined, { lockWaitSeconds: () => 1, retryDelaysMs: [1500] });
-        const backup = backupSchema.parse ({ id: 'lock', name: 'Lock', mode: 'local', repository, sources: [path.join (root, 'source')], templates: [], index: false });
-        const run = { id: randomUUID (), backupId: 'lock', archive: 'lock-2026-12-03-030000', action: 'backup', origin: 'manual', state: 'running', queuedAt: new Date ().toISOString (), message: 'Running' };
-        assert.equal (await execute (backup, undefined, run, new AbortController ().signal, { report: update => { reports.push (update); } }), 0);
+        const destination = planOf ({ id: 'lock', name: 'Lock', mode: 'local', repository, sources: [path.join (root, 'source')], templates: [], index: false });
+        const run = { id: randomUUID (), archive: 'lock-2026-12-03-030000' };
+        assert.equal (await execute ({ kind: 'backup', destination }, run, new AbortController ().signal, { report: update => { reports.push (update); } }), 0);
         await holderExited;
         const waiting = reports.find (update => update.state === 'waiting');
         assert.ok (waiting, 'the run reported waiting for the outside lock');

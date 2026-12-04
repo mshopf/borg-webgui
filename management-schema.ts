@@ -1,12 +1,18 @@
+import path from 'node:path';
 import { z } from 'zod';
 import { normalizeRepository } from './backup-repository';
 
 export const idSchema = z.string ().regex (/^[a-zA-Z0-9][a-zA-Z0-9._%-]{0,63}$/);
-const line = z.string ().min (1).max (4096).refine (value => [...value].every (char => char.charCodeAt (0) >= 32 && char.charCodeAt (0) !== 127), 'Control characters are not allowed');
+export const userIdSchema = z.string ().regex (/^[a-zA-Z0-9][a-zA-Z0-9_.@-]{0,63}$/);
+export const line = z.string ().min (1).max (4096).refine (value => [...value].every (char => char.charCodeAt (0) >= 32 && char.charCodeAt (0) !== 127), 'Control characters are not allowed');
 const absolutePath = line.refine (value => value.startsWith ('/'), 'Use an absolute path');
+const name = line.max (120);
+/** Set by the store on every saved change of the object (1 when created); input values are ignored. */
+const revision = z.number ().int ().min (1).default (1);
 const timezone = z.string ().max (100).refine (value => {
     try { new Intl.DateTimeFormat ('en', { timeZone: value }); return true; } catch { return false; }
 }, 'Unknown timezone');
+
 export const scheduleSchema = z.strictObject ({
     frequency: z.enum (['daily', 'weekly', 'monthly']).default ('daily'),
     timezone: timezone.default (() => Intl.DateTimeFormat ().resolvedOptions ().timeZone),
@@ -17,104 +23,209 @@ export const scheduleSchema = z.strictObject ({
     catchUpHours: z.number ().int ().min (0).max (48).default (0)
 }).refine (value => value.frequency !== 'weekly' || value.weekdays.length > 0, 'Choose at least one weekday')
     .refine (value => value.frequency !== 'monthly' || value.monthdays.length > 0, 'Choose at least one month day');
-const common = {
-    id: idSchema,
-    name: line.max (120),
-    sourceId: idSchema.optional (),
-    sourceName: line.max (120).optional (),
-    enabled: z.boolean ().default (false),
-    repository: line.refine (value => !value.startsWith ('-') && !value.includes ('::'), 'Invalid repository').transform (normalizeRepository),
-    sources: z.array (absolutePath).min (1).max (100),
-    credentialId: idSchema.optional (),
-    schedule: scheduleSchema.default (() => scheduleSchema.parse ({})),
-    exclusions: z.array (line).max (1000).default ([]),
-    templates: z.array (z.enum (['linux', 'caches', 'trash', 'development', 'webgui', 'provided', 'provided-replacement'])).max (7).default (['linux', 'caches', 'trash', 'webgui']),
-    compression: z.enum (['lz4', 'zstd,3', 'zstd,6', 'none']).default ('lz4'),
-    oneFileSystem: z.boolean ().default (true),
-    excludeCaches: z.boolean ().default (true),
-    retention: z.strictObject ({
-        enabled: z.boolean ().default (true),
-        daily: z.number ().int ().min (0).max (10000).default (14),
-        weekly: z.number ().int ().min (0).max (10000).default (8),
-        monthly: z.number ().int ().min (0).max (10000).default (24),
-        yearly: z.number ().int ().min (0).max (10000).default (10)
-    }).refine (value => !value.enabled || value.daily + value.weekly + value.monthly + value.yearly > 0, 'Keep at least one generation').default (() => ({ enabled: true, daily: 14, weekly: 8, monthly: 24, yearly: 10 })),
-    compact: z.boolean ().default (false),
-    index: z.boolean ().default (true),
-    restoreDirectory: line.default ('./restore'),
-    timeoutMinutes: z.number ().int ().min (1).max (10080).default (720)
-};
-export const backupSchema = z.discriminatedUnion ('mode', [
-    z.strictObject ({ ...common, mode: z.literal ('local') }),
-    z.strictObject ({ ...common, mode: z.literal ('pull'), repository: absolutePath.transform (normalizeRepository),
-        remote: z.strictObject ({
-            host: z.string ().min (1).max (255).regex (/^[a-zA-Z0-9][a-zA-Z0-9.:-]*$/),
-            user: z.string ().min (1).max (64).regex (/^[a-zA-Z_][a-zA-Z0-9_-]*$/),
-            port: z.number ().int ().min (1).max (65535).default (22)
-        })
-    })
+export const DEFAULT_RETENTION = { enabled: true, daily: 14, weekly: 8, monthly: 24, yearly: 10 };
+export const retentionSchema = z.strictObject ({
+    enabled: z.boolean ().default (true),
+    daily: z.number ().int ().min (0).max (10000).default (14),
+    weekly: z.number ().int ().min (0).max (10000).default (8),
+    monthly: z.number ().int ().min (0).max (10000).default (24),
+    yearly: z.number ().int ().min (0).max (10000).default (10)
+}).refine (value => !value.enabled || value.daily + value.weekly + value.monthly + value.yearly > 0, 'Keep at least one generation');
+export const compressionSchema = z.enum (['lz4', 'zstd,3', 'zstd,6', 'none']);
+export const templateIds = ['linux', 'caches', 'trash', 'development', 'webgui', 'provided', 'provided-replacement'] as const;
+const DEFAULT_TEMPLATES = ['linux', 'caches', 'trash', 'webgui'] as const;
+export const accessLevels = ['none', 'browse', 'restore', 'operate'] as const;
+export type AccessLevel = typeof accessLevels[number];
+
+/** `borg extract` options a restore may add; everything else could write outside the restore folder or change semantics. */
+export function extractArgsProblem (args: readonly string[]): string | undefined {
+    for (let index = 0; index < args.length; index++) {
+        const arg = args[index] ?? '';
+        if (arg === '--sparse' || arg === '--numeric-ids' || /^--strip-components=\d{1,3}$/.test (arg)) continue;
+        if (arg === '--strip-components' && /^\d{1,3}$/.test (args[index + 1] ?? '')) { index++; continue; }
+        return arg;
+    }
+    return undefined;
+}
+export const EXTRACT_ARGS_ALLOWED = '--sparse, --numeric-ids, --strip-components N';
+
+export const originSchema = z.discriminatedUnion ('type', [
+    z.strictObject ({ type: z.literal ('local') }),
+    z.strictObject ({ type: z.literal ('ssh-pull'),
+        host: z.string ().min (1).max (255).regex (/^[a-zA-Z0-9][a-zA-Z0-9.:-]*$/),
+        user: z.string ().min (1).max (64).regex (/^[a-zA-Z_][a-zA-Z0-9_-]*$/),
+        port: z.number ().int ().min (1).max (65535).default (22),
+        credential: idSchema.optional () }),
+    // Archives are written by another program; the server only keeps their restore index.
+    z.strictObject ({ type: z.literal ('external') })
 ]);
+export const destinationSchema = z.strictObject ({
+    /** Archive prefix (`ID-YYYY-MM-DD-hhmmss`), restore tree name and job target. */
+    id: idSchema,
+    name,
+    repository: idSchema,
+    enabled: z.boolean ().default (false),
+    schedule: scheduleSchema.default (() => scheduleSchema.parse ({})),
+    /** Absent for external sources; filled with the defaults for the others. */
+    retention: retentionSchema.optional (),
+    compression: compressionSchema.optional (),
+    timeoutMinutes: z.number ().int ().min (1).max (10080).default (720),
+    index: z.boolean ().default (true),
+    /** Exclusions of this destination only, in addition to the source's. */
+    extraPatterns: z.array (line).max (1000).default ([]),
+    /** An existing restore tree (migrated legacy trees); otherwise data/managed/ID-data-tree.bin. */
+    indexFile: line.optional ()
+});
+export const sourceSchema = z.strictObject ({
+    id: idSchema,
+    name,
+    revision,
+    origin: originSchema,
+    paths: z.array (absolutePath).max (100).default ([]),
+    exclude: z.strictObject ({
+        templates: z.array (z.enum (templateIds)).max (templateIds.length).default (() => [...DEFAULT_TEMPLATES]),
+        patterns: z.array (line).max (1000).default ([])
+    }).default (() => ({ templates: [...DEFAULT_TEMPLATES], patterns: [] })),
+    options: z.strictObject ({
+        oneFileSystem: z.boolean ().default (true),
+        excludeCaches: z.boolean ().default (true)
+    }).default (() => ({ oneFileSystem: true, excludeCaches: true })),
+    // Reserved for pre-backup hooks; they are not run yet, so nothing but null is accepted.
+    hooks: z.strictObject ({ before: z.null ().default (null) }).default (() => ({ before: null })),
+    restore: z.strictObject ({
+        directory: line.default ('./restore'),
+        keepDays: z.number ().int ().min (0).max (3650).default (0),
+        extractArgs: z.array (z.string ().max (64)).max (8).default ([])
+            .refine (args => extractArgsProblem (args) === undefined, 'Allowed extract arguments: ' + EXTRACT_ARGS_ALLOWED)
+    }).default (() => ({ directory: './restore', keepDays: 0, extractArgs: [] })),
+    destinations: z.array (destinationSchema).max (100).default ([])
+}).transform (source => {
+    if (source.origin.type === 'external') return source;
+    // Managed destinations always carry their retention and compression explicitly.
+    return { ...source, destinations: source.destinations.map (destination => ({ ...destination,
+        retention: destination.retention ?? { ...DEFAULT_RETENTION }, compression: destination.compression ?? 'lz4' })) };
+});
+export const repositorySchema = z.strictObject ({
+    id: idSchema,
+    name,
+    revision,
+    location: line.refine (value => !value.startsWith ('-') && !value.includes ('::'), 'Invalid repository location').transform (normalizeRepository),
+    credential: idSchema.optional (),
+    /** Borg's repository ID, recorded from the first successful backup. */
+    borgId: z.string ().regex (/^[0-9a-f]{64}$/).optional (),
+    maintenance: z.strictObject ({
+        compact: z.enum (['never', 'after-prune']).default ('never'),
+        checkEveryDays: z.number ().int ().min (0).max (3650).default (0),
+        verifyData: z.boolean ().default (false)
+    }).default (() => ({ compact: 'never' as const, checkEveryDays: 0, verifyData: false })),
+    keyExportedAt: z.iso.datetime ().nullable ().default (null)
+});
+/** The passphrase is kept in `etc/secrets/credential-ID`, never in the document. */
 export const credentialSchema = z.strictObject ({
-    id: idSchema, name: line.max (120),
-    passphrase: z.string ().max (4096).refine (value => !value.includes ('\0'), 'NUL is not allowed').optional (),
+    id: idSchema,
+    name,
+    revision,
     sshIdentityFile: absolutePath.optional ()
 });
 export const userSchema = z.strictObject ({
-    id: z.string ().regex (/^[a-zA-Z0-9][a-zA-Z0-9_.@-]{0,63}$/),
+    id: userIdSchema,
+    revision,
     passwordHash: z.string ().startsWith ('$argon2'),
     enabled: z.boolean ().default (true),
     admin: z.boolean ().default (false),
-    grants: z.array (z.strictObject ({ backup: z.union ([idSchema, z.literal ('*')]),
-        browse: z.boolean (), restore: z.boolean (), run: z.boolean () })).max (1000).default ([])
+    /** Level per source ID; `*` applies to every source, including future ones. */
+    access: z.record (z.string ().regex (/^(?:\*|[a-zA-Z0-9][a-zA-Z0-9._%-]{0,63})$/), z.enum (accessLevels)).default ({})
+        .refine (value => Object.keys (value).length <= 1000, 'Too many access entries')
 });
+export const settingsSchema = z.strictObject ({});
+
 export const managementSchema = z.strictObject ({
-    version: z.literal (1), revision: z.number ().int ().min (0).default (0),
-    backups: z.array (backupSchema).max (1000), users: z.array (userSchema).max (1000),
-    credentials: z.array (credentialSchema).max (1000)
+    version: z.literal (2),
+    sources: z.array (sourceSchema).max (1000).default ([]),
+    repositories: z.array (repositorySchema).max (1000).default ([]),
+    credentials: z.array (credentialSchema).max (1000).default ([]),
+    users: z.array (userSchema).max (1000).default ([]),
+    settings: settingsSchema.default ({})
 }).superRefine ((value, ctx) => {
-    for (const key of ['backups', 'users', 'credentials'] as const) {
+    const issue = (message: string) => { ctx.addIssue ({ code: 'custom', message }); };
+    for (const key of ['sources', 'repositories', 'credentials', 'users'] as const) {
         const ids = value[key].map (item => item.id);
-        if (new Set (ids).size !== ids.length) ctx.addIssue ({ code: 'custom', message: 'Duplicate ' + key + ' ID' });
+        const duplicate = ids.find ((id, index) => ids.indexOf (id) !== index);
+        if (duplicate !== undefined) issue ('Duplicate ' + key.slice (0, -1) + ' ID: ' + duplicate);
     }
-    const groups = new Map<string, { source: BackupDefinition; repositories: Set<string> }> ();
-    for (const backup of value.backups) {
-        if (backup.credentialId && !value.credentials.some (item => item.id === backup.credentialId)) ctx.addIssue ({ code: 'custom', message: 'Unknown credential: ' + backup.credentialId });
-        // Prevent one job's prune glob from matching another managed job's archives.
-        if (value.backups.some (other => other.id !== backup.id && other.id.startsWith (backup.id + '-'))) ctx.addIssue ({ code: 'custom', message: 'Archive prefixes must not overlap: ' + backup.id });
-        const sourceId = backup.sourceId ?? backup.id;
-        const group = groups.get (sourceId);
-        if ((backup.sourceId === undefined) !== (backup.sourceName === undefined) ||
-            (group && (!group.source.sourceId || !backup.sourceId || sourceSignature (group.source) !== sourceSignature (backup)))) {
-            ctx.addIssue ({ code: 'custom', message: 'Destinations must share the same source configuration: ' + sourceId });
+    const credentials = new Set (value.credentials.map (item => item.id));
+    const repositories = new Set (value.repositories.map (item => item.id));
+    for (const repository of value.repositories) {
+        if (repository.credential !== undefined && !credentials.has (repository.credential)) issue ('Unknown credential ' + repository.credential + ' in repository ' + repository.id);
+    }
+    const destinations = value.sources.flatMap (source => source.destinations);
+    const seen = new Set<string> ();
+    for (const source of value.sources) {
+        const external = source.origin.type === 'external';
+        if (source.origin.type === 'ssh-pull' && source.origin.credential !== undefined && !credentials.has (source.origin.credential)) {
+            issue ('Unknown credential ' + source.origin.credential + ' in source ' + source.id);
         }
-        if (group) {
-            if (group.repositories.has (backup.repository)) ctx.addIssue ({ code: 'custom', message: 'Duplicate destination repository for ' + sourceId });
-            group.repositories.add (backup.repository);
-        } else groups.set (sourceId, { source: backup, repositories: new Set ([backup.repository]) });
+        if (external && source.paths.length) issue ('External source ' + source.id + ' has no paths');
+        if (!external && !source.paths.length) issue ('Source ' + source.id + ' needs at least one path');
+        const used = new Set<string> ();
+        for (const destination of source.destinations) {
+            if (seen.has (destination.id)) issue ('Duplicate destination ID: ' + destination.id);
+            seen.add (destination.id);
+            // A prune glob `ID-*` must never match another destination's archives.
+            const overlapping = destinations.find (other => other.id.startsWith (destination.id + '-'));
+            if (overlapping) issue ('Archive prefixes must not overlap: ' + destination.id + ' and ' + overlapping.id);
+            if (!repositories.has (destination.repository)) issue ('Unknown repository ' + destination.repository + ' in destination ' + destination.id);
+            if (used.has (destination.repository)) issue ('Two destinations of source ' + source.id + ' use repository ' + destination.repository);
+            used.add (destination.repository);
+            if (external && (destination.retention !== undefined || destination.compression !== undefined)) {
+                issue ('Destinations of external source ' + source.id + ' have no retention or compression');
+            }
+            if (destination.indexFile !== undefined && path.basename (destination.indexFile) !== destination.id + '-data-tree.bin') {
+                issue ('The index file of ' + destination.id + ' must be named ' + destination.id + '-data-tree.bin');
+            }
+        }
+    }
+    const sources = new Set (value.sources.map (source => source.id));
+    for (const user of value.users) {
+        for (const key of Object.keys (user.access)) if (key !== '*' && !sources.has (key)) issue ('Unknown source ' + key + ' in access of user ' + user.id);
     }
 });
-export type BackupDefinition = z.infer<typeof backupSchema>;
-function sourceSignature (backup: BackupDefinition): string {
-    return JSON.stringify ([backup.sourceName, backup.mode, backup.sources, backup.mode === 'pull' ? backup.remote : null]);
-}
+
 export type BackupSchedule = z.infer<typeof scheduleSchema>;
-export type BackupCredential = z.infer<typeof credentialSchema>;
+export type Retention = z.infer<typeof retentionSchema>;
+export type Origin = z.infer<typeof originSchema>;
+export type Source = z.infer<typeof sourceSchema>;
+export type Destination = z.infer<typeof destinationSchema>;
+export type Repository = z.infer<typeof repositorySchema>;
+export type Credential = z.infer<typeof credentialSchema>;
 export type ManagedUser = z.infer<typeof userSchema>;
 export type ManagementDocument = z.infer<typeof managementSchema>;
-export type AccessRight = 'browse' | 'restore' | 'run';
-export function allowed (user: ManagedUser, backup: string, right: AccessRight): boolean {
-    return user.enabled && (user.admin || user.grants.some (grant => (grant.backup === backup || grant.backup === '*') && grant[right]));
+export type Collection = 'sources' | 'repositories' | 'credentials' | 'users';
+
+const rank: Record<AccessLevel, number> = { none: 0, browse: 1, restore: 2, operate: 3 };
+/** The user's level for a source: the higher of its own entry and `*`. Unknown sources only get `*`. */
+export function accessLevel (user: ManagedUser, sourceId: string | undefined): AccessLevel {
+    if (!user.enabled) return 'none';
+    if (user.admin) return 'operate';
+    // Source IDs such as "constructor" must not reach Object.prototype.
+    const entry = (key: string): AccessLevel => Object.hasOwn (user.access, key) ? user.access[key] ?? 'none' : 'none';
+    const own = sourceId === undefined || sourceId === '*' ? 'none' : entry (sourceId);
+    const all = entry ('*');
+    return rank[own] >= rank[all] ? own : all;
 }
-/** Backups the user holds a right for, or null when it covers all of them (administrators, `*` grants). */
-export function permittedTargets (user: ManagedUser, right: AccessRight): string[] | null {
-    if (!user.enabled) return [];
-    if (user.admin || user.grants.some (grant => grant.backup === '*' && grant[right])) return null;
-    return user.grants.filter (grant => grant[right]).map (grant => grant.backup);
+/** `browse` = archive lists and listings; `restore` = + restores and their logs; `operate` = + start/cancel backups and read their logs. */
+export function permits (user: ManagedUser, sourceId: string | undefined, level: Exclude<AccessLevel, 'none'>): boolean {
+    return rank[accessLevel (user, sourceId)] >= rank[level];
 }
+export function maxLevel (a: AccessLevel, b: AccessLevel): AccessLevel { return rank[a] >= rank[b] ? a : b; }
+
 export function publicUser (user: ManagedUser): Omit<ManagedUser, 'passwordHash'> {
-    return { id: user.id, enabled: user.enabled, admin: user.admin, grants: user.grants };
+    return { id: user.id, revision: user.revision, enabled: user.enabled, admin: user.admin, access: user.access };
 }
-export function publicCredential (credential: BackupCredential): Omit<BackupCredential, 'passphrase'> & { hasPassphrase: boolean } {
-    const { passphrase, ...result } = credential;
-    return { ...result, hasPassphrase: passphrase !== undefined };
+export function publicCredential (credential: Credential, hasPassphrase: boolean): Credential & { hasPassphrase: boolean } {
+    return { ...credential, hasPassphrase };
+}
+/** Source ID of every destination. */
+export function destinationSources (document: ManagementDocument): Map<string, Source> {
+    return new Map (document.sources.flatMap (source => source.destinations.map (destination => [destination.id, source] as const)));
 }

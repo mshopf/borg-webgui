@@ -6,7 +6,7 @@ const path = require ('node:path');
 const express = require ('express');
 const argon2 = require ('argon2');
 const { JSDOM } = require ('jsdom');
-const { backupSchema } = require ('../dist/management-schema');
+const { seed } = require ('./v2');
 const { ManagementStore } = require ('../dist/management-store');
 const { BackupService } = require ('../dist/backup-runtime');
 const { StateStore } = require ('../dist/state-store');
@@ -22,7 +22,7 @@ async function until (predicate, what) {
     for (const deadline = Date.now () + 10000; Date.now () < deadline; await delay (5)) if (await predicate ()) return;
     throw Error ('Timed out waiting for ' + what);
 }
-const destination = id => backupSchema.parse ({ id, name: id + ' disk', mode: 'local', repository: '/repo/' + id, sources: ['/srv'], index: false, enabled: true,
+const destination = id => ({ id, name: id + ' disk', mode: 'local', repository: '/repo/' + id, sources: ['/srv'], index: false, enabled: true,
     schedule: { timezone: 'UTC', times: ['03:00'] } });
 
 /** Reads a Server-Sent-Events response into `events` ({ type, data } and { comment }). */
@@ -62,16 +62,13 @@ async function fixture (t, { execute = async () => 0 } = {}) {
     t.after (async () => { process.chdir (cwd); await fs.rm (dir, { recursive: true, force: true }); });
     const hash = await argon2.hash (password);
     const store = await ManagementStore.open (path.join (dir, 'etc'));
-    await store.update (draft => {
-        draft.backups.push (destination ('web'), destination ('mail'));
-        draft.users.push ({ id: 'admin', enabled: true, admin: true, grants: [], passwordHash: hash },
-            { id: 'alice', enabled: true, admin: false, grants: [{ backup: 'web', browse: true, restore: false, run: true }], passwordHash: hash },
-            { id: 'bob', enabled: true, admin: false, grants: [{ backup: 'mail', browse: false, restore: false, run: true }, { backup: 'web', browse: false, restore: true, run: false }], passwordHash: hash });
-    });
+    await seed (store, { backups: [destination ('web'), destination ('mail')], users: [{ id: 'admin', enabled: true, admin: true, access: {}, passwordHash: hash },
+        { id: 'alice', enabled: true, admin: false, access: { web: 'operate' }, passwordHash: hash },
+        { id: 'bob', enabled: true, admin: false, access: { mail: 'browse' }, passwordHash: hash }] });
     const state = await StateStore.open (path.join (dir, 'var'));
     const events = new EventBus ();
     state.onJob (job => { events.emit ({ type: 'job', job }); });
-    store.onChange (revision => { events.emit ({ type: 'config', revision }); });
+    store.onChange (changes => { events.emit ({ type: 'config', changes }); });
     const access = new AccessControl (store, state, { events });
     const service = new BackupService (store, state, execute, { events });
     const app = express ();
@@ -90,7 +87,7 @@ async function fixture (t, { execute = async () => 0 } = {}) {
     return { access, events, open, service, state, store, url, basic };
 }
 
-test ('the event stream delivers job, progress, schedule, configuration and legacy events filtered per user', async t => {
+test ('the event stream delivers job, progress, schedule and configuration events filtered by access level', async t => {
     let finish;
     const finished = new Promise (resolve => { finish = resolve; });
     const { events, open, service, state, store } = await fixture (t, { execute: async () => { await finished; return 0; } });
@@ -101,42 +98,44 @@ test ('the event stream delivers job, progress, schedule, configuration and lega
         assert.equal (client.response.headers.get ('x-accel-buffering'), 'no');
     }
     const run = service.enqueue ('web', 'backup', { requestedBy: 'alice' });
-    await until (() => ofType (alice, 'job').some (data => data.run.state === 'running'), 'running event');
+    await until (() => ofType (alice, 'job').some (data => data.job.state === 'running'), 'running event');
     const queued = ofType (alice, 'job')[0];
     assert.equal (queued.kind, 'backup');
-    assert.deepEqual ([queued.run.id, queued.run.backupId, queued.run.state, queued.run.action], [run.id, 'web', 'queued', 'backup']);
+    assert.deepEqual ([queued.job.id, queued.job.destinationId, queued.job.state, queued.job.kind, queued.job.sourceId], [run.id, 'web', 'queued', 'backup', 'web']);
     events.emit ({ type: 'progress', id: run.id, target: 'web', progress: { files: 10, originalBytes: 1, compressedBytes: 1, deduplicatedBytes: 1, path: '/srv/a', updatedAt: 'now' } });
     finish ();
-    await until (() => ofType (alice, 'job').some (data => data.run.state === 'done'), 'done event');
-    await until (() => ofType (admin, 'job').some (data => data.run.state === 'done'), 'admin done event');
-    assert.deepEqual (ofType (alice, 'progress'), [{ id: run.id, progress: { files: 10, originalBytes: 1, compressedBytes: 1, deduplicatedBytes: 1, path: '/srv/a', updatedAt: 'now' } }]);
-    // Bob may run "mail" only: nothing about "web" runs.
+    await until (() => ofType (alice, 'job').some (data => data.job.state === 'done'), 'done event');
+    await until (() => ofType (admin, 'job').some (data => data.job.state === 'done'), 'admin done event');
+    assert.deepEqual (ofType (alice, 'progress'), [{ id: run.id, destinationId: 'web', progress: { files: 10, originalBytes: 1, compressedBytes: 1, deduplicatedBytes: 1, path: '/srv/a', updatedAt: 'now' } }]);
+    // Bob may browse "mail" only: nothing about "web" runs, but his own restore of "web".
     service.publishSchedule (new Date ('2026-12-04T10:00:00Z'));
     state.putJob ({ id: 'restore-1', kind: 'restore', target: 'web', origin: 'manual', requestedBy: 'bob', state: 'queued', queuedAt: '2026-12-04T10:00:00.000Z',
         message: 'queued', handle: 'abcd0001', params: { archive: '2026-12-01-030000', list: ['etc/hosts'], short: 'etc/hosts...', directory: '/restore' } });
-    events.emit ({ type: 'legacy', entry: { id: null, handle: null, state: 'backup', archive: 'system', short: 'backup done', info: 'legacy line', tschedule: null, texecute: null, tfinish: null } });
-    await store.update (draft => { draft.backups[0].name = 'renamed'; });
+    await store.update (draft => { draft.sources.find (source => source.id === 'web').name = 'renamed'; });
     for (const client of [admin, alice, bob]) await until (() => ofType (client, 'config').length === 1, 'config event');
     assert.deepEqual (ofType (bob, 'job').map (data => data.kind), ['restore']);
     assert.deepEqual (ofType (bob, 'progress'), []);
     assert.equal (ofType (bob, 'job')[0].restore.handle, 'abcd0001');
     assert.equal (ofType (bob, 'job')[0].restore.cancellable, true);
-    assert.deepEqual (ofType (alice, 'job').filter (data => data.kind === 'restore'), []);
+    assert.equal (ofType (bob, 'job')[0].job.restore.handle, 'abcd0001');
+    // Operate includes restore: alice sees restores of "web".
+    assert.equal (ofType (alice, 'job').filter (data => data.kind === 'restore').length, 1);
+    assert.equal (ofType (alice, 'job').find (data => data.kind === 'restore').restore.cancellable, true);
     assert.equal (ofType (admin, 'job').filter (data => data.kind === 'restore').length, 1);
     assert.deepEqual (ofType (alice, 'schedule'), [{ nextRuns: { web: '2026-12-05T03:00:00.000Z' } }]);
     assert.deepEqual (ofType (bob, 'schedule'), [{ nextRuns: { mail: '2026-12-05T03:00:00.000Z' } }]);
     assert.deepEqual (ofType (admin, 'schedule'), [{ nextRuns: { web: '2026-12-05T03:00:00.000Z', mail: '2026-12-05T03:00:00.000Z' } }]);
     // An unchanged schedule is not sent again.
     service.publishSchedule (new Date ('2026-12-04T10:00:10Z'));
-    assert.deepEqual (ofType (admin, 'legacy'), [{ entry: { id: null, handle: null, state: 'backup', archive: 'system', short: 'backup done', info: 'legacy line', tschedule: null, texecute: null, tfinish: null } }]);
-    assert.deepEqual ([ofType (alice, 'legacy'), ofType (bob, 'legacy')], [[], []]);
-    assert.deepEqual (ofType (alice, 'config'), [{ revision: store.snapshot ().revision }]);
-    // Permissions are those of the moment: without the grant, alice no longer hears of web runs.
-    await store.update (draft => { draft.users.find (user => user.id === 'alice').grants = []; });
+    // Configuration changes name what changed, as far as the user may see it.
+    const change = [{ collection: 'sources', id: 'web', revision: 2 }];
+    assert.deepEqual ([ofType (admin, 'config'), ofType (alice, 'config'), ofType (bob, 'config')], [[{ changes: change }], [{ changes: change }], [{ changes: [] }]]);
+    // Permissions are those of the moment: without access, alice no longer hears of web runs.
+    await store.update (draft => { draft.users.find (user => user.id === 'alice').access = {}; });
     const before = ofType (alice, 'job').length;
     service.enqueue ('web');
     await service.idle ();
-    await until (() => ofType (admin, 'job').filter (data => data.run?.state === 'done').length === 2, 'second run');
+    await until (() => ofType (admin, 'job').filter (data => data.job.state === 'done' && data.kind === 'backup').length === 2, 'second run');
     assert.equal (ofType (alice, 'job').length, before);
     // Heartbeats are comments.
     await until (() => admin.events.some (event => event.comment === 'heartbeat'), 'heartbeat');
@@ -170,7 +169,7 @@ test ('the log stream sends the last 64 KiB, then appended text, and ends with t
     const finished = new Promise (resolve => { finish = resolve; });
     let started;
     const running = new Promise (resolve => { started = resolve; });
-    const { open, service } = await fixture (t, { execute: async (_backup, _credential, run) => {
+    const { open, service } = await fixture (t, { execute: async (_plan, run) => {
         await fs.mkdir ('log/backups', { recursive: true });
         // A multi-byte character straddles the 64 KiB boundary.
         await fs.writeFile ('log/backups/' + run.id + '.log', 'old\n' + 'ä'.repeat (40000) + '\nnewest line\n');
@@ -181,9 +180,9 @@ test ('the log stream sends the last 64 KiB, then appended text, and ends with t
     } });
     const run = service.enqueue ('web');
     await running;
-    assert.equal ((await open ('bob', '/api/runs/' + run.id + '/log/stream')).response.status, 403);
-    assert.equal ((await open ('alice', '/api/runs/unknown/log/stream')).response.status, 404);
-    const client = await open ('alice', '/api/runs/' + run.id + '/log/stream');
+    assert.equal ((await open ('bob', '/api/jobs/' + run.id + '/log/stream')).response.status, 403);
+    assert.equal ((await open ('alice', '/api/jobs/unknown/log/stream')).response.status, 404);
+    const client = await open ('alice', '/api/jobs/' + run.id + '/log/stream');
     await until (() => ofType (client, 'output').length === 1, 'initial output');
     const [output] = ofType (client, 'output');
     assert.equal (output.truncated, true);
@@ -197,11 +196,11 @@ test ('the log stream sends the last 64 KiB, then appended text, and ends with t
     assert.equal (ofType (client, 'append').map (data => data.text).join (''), 'final line ✓\n');
     assert.deepEqual (ofType (client, 'end'), [{ state: 'done' }]);
     // A finished run sends its log and ends at once; a run without log says so.
-    const replay = await open ('alice', '/api/runs/' + run.id + '/log/stream');
+    const replay = await open ('alice', '/api/jobs/' + run.id + '/log/stream');
     await until (() => replay.ended, 'replay end');
     assert.ok (ofType (replay, 'output')[0].text.endsWith ('newest line\nfinal line ✓\n'));
     await fs.rm ('log/backups/' + run.id + '.log');
-    const missing = await open ('admin', '/api/runs/' + run.id + '/log/stream');
+    const missing = await open ('admin', '/api/jobs/' + run.id + '/log/stream');
     await until (() => missing.ended, 'missing log end');
     assert.deepEqual (ofType (missing, 'output'), [{ text: '', truncated: false, available: false }]);
 });
@@ -233,17 +232,15 @@ test ('pages load a snapshot on every (re)connect and apply events that arrive m
     assert.deepEqual (intervals, [300000]);
     source.open (); await settle ();
     assert.deepEqual (requests, ['/api/status']);
-    const run = { id: 'r1', backupId: 'web', destinationName: 'Local', state: 'running', message: 'Running', queuedAt: '2026-12-04T03:00:00Z', archive: 'web-1' };
+    const run = { id: 'r1', kind: 'backup', destinationId: 'web', destinationName: 'Local', state: 'running', message: 'Running', queuedAt: '2026-12-04T03:00:00Z', archive: 'web-1' };
     // Arrives while the snapshot loads: applied after it, not overwritten by it.
-    source.emit ('job', { kind: 'backup', run: { ...run, state: 'done', message: 'Backup operation finished' } });
+    source.emit ('job', { kind: 'backup', job: { ...run, state: 'done', message: 'Backup operation finished' } });
     respond ({ admin: true, backups: {}, state: [], scheduled: [{ id: 'web', name: 'Local', enabled: true, nextRun: '2026-12-05T03:00:00Z', canRun: true }], backupRuns: [run] });
     await settle ();
     assert.match (runs ()[0], /^Local: Succeeded — Backup operation finished/);
     source.emit ('job', { kind: 'restore', restore: { id: 'x', handle: 'abcd0001', state: 'run', archive: 'a', short: 'etc/...', info: 'running', tschedule: 1, texecute: 2, tfinish: null } });
-    source.emit ('legacy', { entry: { id: null, handle: null, state: 'backup', archive: 'system', short: 'backup done', info: 'legacy line', tschedule: null, texecute: null, tfinish: null } });
     const activity = [...doc.querySelectorAll ('#state li')].map (row => row.textContent);
-    assert.match (activity[0], /legacy line/);
-    assert.match (activity[1], /abcd0001/);
+    assert.match (activity[0], /abcd0001/);
     source.emit ('schedule', { nextRuns: { web: '2026-12-06T03:00:00Z' } });
     assert.match (doc.getElementById ('scheduled').textContent, new RegExp (new Date ('2026-12-06T03:00:00Z').toLocaleString ().replace (/[.*+?^${}()|[\]\\]/g, '\\$&')));
     // A dropped connection reconnects by itself and reloads the snapshot on open.
@@ -254,7 +251,7 @@ test ('pages load a snapshot on every (re)connect and apply events that arrive m
     respond ({ admin: true, backups: {}, state: [], scheduled: [], backupRuns: [] });
     await settle ();
     assert.equal (doc.getElementById ('backup-runs').textContent, 'No backup runs yet.');
-    source.emit ('config', { revision: 4 });
+    source.emit ('config', { changes: [] });
     assert.equal (requests.filter (url => url === '/api/status').length, 3);
     // A refused stream (signed out): the session check leads to the sign-in page; reconnect later.
     source.fail ();

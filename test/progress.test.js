@@ -5,7 +5,7 @@ const os = require ('node:os');
 const path = require ('node:path');
 const { BackupService } = require ('../dist/backup-runtime');
 const { ManagementStore } = require ('../dist/management-store');
-const { backupSchema } = require ('../dist/management-schema');
+const { seed } = require ('./v2');
 const { StateStore } = require ('../dist/state-store');
 const { EventBus } = require ('../dist/events');
 const { BorgLogFormatter, progressSummary } = require ('../dist/borg-log');
@@ -21,7 +21,7 @@ test ('running backups report throttled progress with a percent estimate, save i
     const dir = await fs.mkdtemp (path.join (os.tmpdir (), 'borg-progress-'));
     t.after (() => fs.rm (dir, { recursive: true, force: true }));
     const store = await ManagementStore.open (path.join (dir, 'etc'));
-    await store.update (draft => { draft.backups.push (backupSchema.parse ({ id: 'web', name: 'Local array', mode: 'local', repository: '/backup/repo', sources: ['/srv'], index: false })); });
+    await seed (store, { backups: [{ id: 'web', name: 'Local array', mode: 'local', repository: '/backup/repo', sources: ['/srv'], index: false }] });
     const state = await StateStore.open (path.join (dir, 'var'));
     t.after (() => state.close ());
     const events = new EventBus ();
@@ -35,7 +35,7 @@ test ('running backups report throttled progress with a percent estimate, save i
         context.record ({ files: 1000, originalBytes: 1, compressedBytes: 1, deduplicatedBytes: 1 });
         return 0;
     };
-    const service = new BackupService (store, state, async (_backup, _credential, _run, signal, context) => behaviour (signal, context),
+    const service = new BackupService (store, state, async (_plan, _run, signal, context) => behaviour (signal, context),
         { events, progressIntervalMs: 300, progressSaveMs: 0 });
     t.after (() => service.stop ());
     // The first backup has nothing to compare with: no percent.

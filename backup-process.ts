@@ -8,10 +8,10 @@ import type { Writable } from 'node:stream';
 import { StringDecoder } from 'node:string_decoder';
 import path from 'node:path';
 import os from 'node:os';
-import type { BackupCredential } from './management-schema';
+import type { CredentialPlan } from './destinations';
 
 export function shellQuote (value: string): string { return "'" + value.replaceAll ("'", "'\\''") + "'"; }
-export function credentialEnvironment (credential?: BackupCredential): NodeJS.ProcessEnv {
+export function credentialEnvironment (credential?: CredentialPlan): NodeJS.ProcessEnv {
     // Lets Borg remove locks left by dead processes of this host (it never breaks another host's locks).
     const env: NodeJS.ProcessEnv = { ...process.env, LC_ALL: 'C', BORG_HOSTNAME_IS_UNIQUE: 'yes' };
     if (credential?.passphrase !== undefined) { env.BORG_PASSPHRASE = credential.passphrase; delete env.BORG_PASSCOMMAND; delete env.BORG_PASSPHRASE_FD; }

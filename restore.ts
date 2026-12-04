@@ -11,14 +11,16 @@ import { DEFAULT_LOCK_WAIT_SECONDS } from './backup-engine';
 import { BORG_TERMINATION_GRACE_MS, sleep, terminate } from './backup-process';
 import { describeHolders, externalLockHolder, isLockTimeout } from './repository-lock';
 import type { RepositoryLocks } from './repository-lock';
-import { allowed } from './management-schema';
+import { permits } from './management-schema';
 import type { ManagedUser } from './management-schema';
 import type { Job, JobState, RestoreParams, StateStore } from './state-store';
 
 /** Snapshot taken when a restore is accepted, so later edits cannot redirect it. Never persisted. */
 export interface RestoreContext { repository?: string; args: string[]; env: NodeJS.ProcessEnv }
 export interface RestoreRequest {
+    /** Destination ID. */
     backup: string;
+    sourceId: string;
     archive: string;
     list: string[];
     /** Requesting account; part of the per-request restore folder name. */
@@ -44,9 +46,9 @@ export function restoreJob (job: Job | undefined): RestoreJob | undefined {
     if (job?.kind !== 'restore' || !job.handle || !job.requestedBy || !job.params) return undefined;
     return { ...job, kind: 'restore', handle: job.handle, requestedBy: job.requestedBy, params: job.params };
 }
-/** Who may read a restore's log and cancel it: the requester, administrators, users who may restore that backup. */
-export function mayAccessRestore (user: ManagedUser, job: Job): boolean {
-    return user.admin || job.requestedBy === user.id || allowed (user, job.target, 'restore');
+/** Who may see a restore, read its log and cancel it: the requester, administrators, users with `restore` on its source. */
+export function mayAccessRestore (user: ManagedUser, job: Job, sourceId: string | undefined): boolean {
+    return user.enabled && (user.admin || job.requestedBy === user.id || permits (user, sourceId, 'restore'));
 }
 function queuedBehind (job: RestoreJob): string {
     return 'Queued until restore ' + job.handle + ' (' + job.requestedBy + ') has finished';
@@ -73,7 +75,7 @@ export class RestoreQueue {
         do handle = randomBytes (4).toString ('hex'); while (this.state.jobByHandle (handle));
         const lane = context.repository ? normalizeRepository (context.repository) : '';
         const ahead = this.current.get (lane);
-        const job: RestoreJob = { id: randomUUID (), kind: 'restore', target: request.backup, origin: 'manual', requestedBy: request.user,
+        const job: RestoreJob = { id: randomUUID (), kind: 'restore', target: request.backup, sourceId: request.sourceId, origin: 'manual', requestedBy: request.user,
             state: 'queued', queuedAt: now (), message: ahead ? queuedBehind (ahead) : 'queued', handle,
             params: { archive: request.archive, list: request.list, short: (request.list[0] ?? '').substring (0, 20) + '...',
                 // Every request gets its own folder, so concurrent restores of one backup never mix.

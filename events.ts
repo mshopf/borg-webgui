@@ -1,13 +1,12 @@
 import type { BackupProgress, Job } from './state-store';
-import type { StatusEntry } from './types';
+import type { ConfigChange } from './management-store';
 
 /** What changed; the event stream filters and shapes it per user, like the corresponding REST endpoint. */
 export type BusEvent =
     | { type: 'job'; job: Job }
     | { type: 'progress'; id: string; target: string; progress: BackupProgress }
     | { type: 'schedule'; nextRuns: Record<string, string | null> }
-    | { type: 'config'; revision: number }
-    | { type: 'legacy'; entry: StatusEntry }
+    | { type: 'config'; changes: ConfigChange[] }
     /** Sessions ended: one session, or every session of a user except `keep`. Never sent to clients. */
     | { type: 'revoked'; session?: string; user?: string; keep?: string };
 

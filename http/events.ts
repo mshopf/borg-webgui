@@ -2,13 +2,13 @@ import express from 'express';
 import path from 'node:path';
 import { promises as fs } from 'node:fs';
 import { StringDecoder } from 'node:string_decoder';
-import { allowed } from '../management-schema';
+import { permits } from '../management-schema';
 import { activeJob } from '../state-store';
-import { mayAccessRestore } from '../restore';
 import { statusEntry } from './status';
 import type { AccessControl } from '../access-control';
-import type { BackupRun, BackupService } from '../backup-runtime';
+import type { BackupService } from '../backup-runtime';
 import type { BusEvent, EventBus } from '../events';
+import type { JobView } from '../job-view';
 import type { ManagedUser } from '../management-schema';
 import type { ManagementStore } from '../management-store';
 import type { Job, StateStore } from '../state-store';
@@ -68,30 +68,34 @@ async function fileSize (filename: string): Promise<number | undefined> {
     }
 }
 
+/** The log file of a job: `log/HANDLE.log` for restores, `log/backups/ID.log` for the others. */
+export function jobLogFile (job: Job): string {
+    return job.kind === 'restore' && job.handle !== undefined ? path.resolve ('log', job.handle + '.log') : path.resolve ('log/backups', job.id + '.log');
+}
+
 /**
- * `GET /events`: one stream of job, progress, schedule, configuration and legacy-log changes, each
- * filtered and shaped like the REST endpoint that shows it. `GET /runs/:id/log/stream`: a run's log,
- * the last 64 KiB and then what is appended, until the run has finished.
+ * `GET /events`: one stream of job, progress, schedule and configuration changes, each filtered and
+ * shaped like the REST endpoint that shows it. `GET /jobs/:id/log/stream`: a job's log, the last 64 KiB
+ * and then what is appended, until the job has finished.
  */
 export function eventRoutes ({ access, events, service, state, store, heartbeatMs = 25000, logPollMs = 500 }: EventDependencies): express.Router {
     const router = express.Router ();
     // One presentation per job event, shared by all streams.
-    const presented = new WeakMap<Job, BackupRun> ();
+    const presented = new WeakMap<Job, JobView> ();
     const shape = (event: BusEvent, user: ManagedUser): [string, unknown] | undefined => {
         switch (event.type) {
         case 'job': {
             const { job } = event;
-            if (job.kind === 'restore') return mayAccessRestore (user, job) ? ['job', { kind: 'restore', restore: statusEntry (job, user) }] : undefined;
-            if (!allowed (user, job.target, 'run')) return undefined;
-            let run = presented.get (job);
-            if (!run) { run = service.present (job); presented.set (job, run); }
-            return ['job', { kind: job.kind, run }];
+            if (!access.mayView (user, job)) return undefined;
+            let view = presented.get (job);
+            if (!view) { view = service.present (job); presented.set (job, view); }
+            // The main page keeps its restore rows in the status format.
+            return ['job', job.kind === 'restore' ? { kind: 'restore', job: view, restore: statusEntry (job, access.mayOperate (user, job)) } : { kind: job.kind, job: view }];
         }
-        case 'progress': return allowed (user, event.target, 'run') ? ['progress', { id: event.id, progress: event.progress }] : undefined;
-        case 'schedule': return ['schedule', { nextRuns: Object.fromEntries (Object.entries (event.nextRuns)
-            .filter (([id]) => allowed (user, id, 'browse') || allowed (user, id, 'run'))) }];
-        case 'config': return ['config', { revision: event.revision }];
-        case 'legacy': return user.admin ? ['legacy', { entry: event.entry }] : undefined;
+        case 'progress': return permits (user, access.sourceOf (event.target), 'browse') ? ['progress', { id: event.id, destinationId: event.target, progress: event.progress }] : undefined;
+        case 'schedule': return ['schedule', { nextRuns: Object.fromEntries (Object.entries (event.nextRuns).filter (([id]) => permits (user, access.sourceOf (id), 'browse'))) }];
+        case 'config': return ['config', { changes: event.changes.filter (change => user.admin ||
+            (change.collection === 'sources' && permits (user, change.id, 'browse')) || (change.collection === 'users' && change.id === user.id)) }];
         case 'revoked': return undefined;
         }
     };
@@ -112,11 +116,11 @@ export function eventRoutes ({ access, events, service, state, store, heartbeatM
             if (message) stream.send (...message);
         });
     });
-    router.get ('/runs/:id/log/stream', (req, res) => {
-        const run = service.run (req.params.id);
-        if (!run) return res.status (404).json ({ error: 'Unknown run' });
-        access.require (req, run.backupId, 'run');
-        const filename = path.resolve ('log/backups', run.id + '.log');
+    router.get ('/jobs/:id/log/stream', (req, res) => {
+        const run = state.job (req.params.id);
+        if (!run) return res.status (404).json ({ error: 'Unknown job' });
+        if (!access.mayOperate (access.principal (req), run)) return res.status (403).json ({ error: 'Access denied' });
+        const filename = jobLogFile (run);
         let timer: ReturnType<typeof setTimeout> | undefined;
         const stream = openStream (res, heartbeatMs, () => access.stillValid (req), () => { clearTimeout (timer); });
         const decoder = new StringDecoder ('utf8');
