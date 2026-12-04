@@ -11,3 +11,6 @@ restore/
 etc/management.json
 etc/server.json
 etc/*.tmp
+public/app/
+public/vendor/
+public/fonts/
