@@ -1,0 +1,172 @@
+// The restore browser in jsdom against a fake API (ported from the tests of the former listing page).
+const { test } = require ('node:test');
+const assert = require ('node:assert/strict');
+const { webDom, settle, reply, texts, button } = require ('./web-dom');
+
+const admin = { id: 'admin', enabled: true, admin: true, grants: [] };
+const status = (config = { max_restore_entries_trivial: 1000, max_restore_size_trivial: 100000000 }) =>
+    ({ backups: { test: 2 }, state: [], config, admin: true, scheduled: [], backupRuns: [] });
+const archives = [null, '2024-01-01-120000', '2024-01-02-120000'];
+
+/** Signs in, opens the event stream and waits for the tree. */
+async function open (t, hash, api, config) {
+    const page = await webDom (t, 'http://localhost/' + hash, (url, options, body) => {
+        if (url === '/api/session') return admin;
+        if (url === '/api/status') return status (config);
+        if (url.startsWith ('/api/admin/runs')) return [];
+        if (url === '/api/archives/test') return archives;
+        return api (url, options, body);
+    });
+    const { App } = await import ('../public/app/app.js');
+    await page.mount (App, { host: 'backup01' });
+    page.EventSource.instances[0].open ();
+    await settle ();
+    const row = name => [...page.document.querySelectorAll ('.tbody .row')].find (element => element.querySelector ('.label')?.textContent === name);
+    const check = name => row (name).querySelector ('input[type=checkbox]');
+    return { ...page, row, check };
+}
+
+test ('one backup: lazy folders, paging, special names, selection and restore', async t => {
+    const page = await open (t, '#/restore/test?mode=one', (url, options) => {
+        if (url.startsWith ('/api/restore/')) return 'handle01';
+        if (url.includes ('/dir%20%23%3F/?archive=')) return { c: { inside: { s: 2 } }, next: null };
+        if (url.includes ('cursor=7')) return { c: { other: { s: 3 } }, next: null };
+        if (url.includes ('archive=')) return { c: { '/dir #?': { c: null, C: 2, S: 5 }, file: { s: 1 } }, next: 7 };
+        // Complete folders of the backup get the histories, and entries of other backups.
+        if (url === '/api/data/test/') return { c: { file: { a: [-1, 2], s: 1, t: Date.UTC (2024, 0, 1) }, history: { a: [-1], s: 3 } } };
+        return { c: { inside: { a: [-1, 2], s: 2 } } };
+    });
+    const { document, requests } = page;
+    assert.ok (requests.some (request => request.url === '/api/data/test/?archive=2&cursor=0'));
+    assert.deepEqual (texts (document, '.tbody .row .label'), ['dir #?/', 'file']);
+    assert.equal (texts (document, '.ruler .pinlab')[0], new Intl.DateTimeFormat ('en-GB', { weekday: 'short', day: 'numeric', month: 'short', year: 'numeric' })
+        .formatToParts (new Date (Date.UTC (2024, 0, 2, 12))).filter (part => part.type !== 'literal').map (part => part.value).join (' ') + ', ' +
+        new Intl.DateTimeFormat ('en-GB', { hour: '2-digit', minute: '2-digit', hourCycle: 'h23' }).format (new Date (Date.UTC (2024, 0, 2, 12))));
+    page.row ('dir #?/').querySelector ('.twist').click ();
+    await settle ();
+    assert.ok (requests.some (request => request.url === '/api/data/test/dir%20%23%3F/?archive=2&cursor=0'));
+    assert.deepEqual (texts (document, '.tbody .row .label'), ['dir #?/', 'inside', 'file']);
+    page.check ('file').click ();
+    await settle ();
+    assert.equal (button (document, 'Restore').disabled, false);
+    assert.match (document.querySelector ('.tray').textContent, /Restore file/);
+    page.check ('file').click ();
+    await settle ();
+    assert.equal (button (document, 'Restore'), undefined);
+    // The last page completes the folder; then its entries get their histories, and other backups' entries show as missing.
+    button (document, 'Load more entries').click ();
+    await settle ();
+    assert.equal (button (document, 'Load more entries'), undefined);
+    assert.deepEqual (texts (document, '.tbody .row .label'), ['dir #?/', 'inside', 'file', 'history', 'other']);
+    assert.match (page.row ('history').className, /dim/);
+    assert.equal (page.check ('history').disabled, true);
+    assert.equal (page.row ('history').querySelector ('.tag').textContent, 'Not in this backup');
+    // A partly selected folder: its other child loads selected when the folder is selected.
+    page.check ('inside').click ();
+    await settle ();
+    assert.equal (page.check ('dir #?/').indeterminate, false);
+    assert.equal (page.check ('dir #?/').checked, true);
+    page.check ('inside').click ();
+    page.check ('file').click ();
+    await settle ();
+    button (document, 'Restore').click ();
+    await settle ();
+    const restore = requests.find (request => request.url === '/api/restore/test');
+    assert.equal (restore.method, 'POST');
+    assert.equal (restore.headers['X-Requested-With'], 'borg-webgui');
+    assert.deepEqual (restore.body, { archive: '2024-01-02-120000', list: ['file'] });
+    assert.match (document.querySelector ('.tray').textContent, /Requested\s*handle01/);
+    // The restore job appears through the event stream.
+    page.EventSource.instances[0].emit ('job', { kind: 'restore', restore: { id: 'job1', handle: 'handle01', state: 'wait', archive: '2024-01-02-120000', short: 'file...',
+        info: 'Waiting for the repository; in use by backup Web (create archive)', tschedule: 1, texecute: null, tfinish: null, twait: 2, cancellable: true } });
+    await settle ();
+    assert.match (document.querySelector ('.tray').textContent, /Waiting.*Waiting for the repository/);
+    assert.equal (document.querySelector ('.tray a').getAttribute ('href'), '#/jobs/job1');
+    button (document, 'Cancel').click ();
+    await settle ();
+    assert.ok (requests.some (request => request.url === '/api/restores/job1/cancel' && request.method === 'POST'));
+    // Stepping back to the older backup loads it once the pin rests.
+    button (document, 'Previous backup').click ();
+    await new Promise (resolve => { setTimeout (resolve, 300); });
+    await settle ();
+    assert.match (page.window.location.hash, /archive=2024-01-01-120000/);
+    assert.ok (requests.some (request => request.url === '/api/data/test/?archive=1&cursor=0'));
+});
+
+test ('all versions: the backup to restore from is a deliberate choice; refused requests are reported', async t => {
+    const page = await open (t, '#/restore/test', url => {
+        if (url.startsWith ('/api/restore/')) return reply ({ error: 'Access denied' }, 403);
+        return { c: { history: { a: [-1, 2], s: 3 }, old: { a: [-1], s: 4 } } };
+    });
+    const { document, requests } = page;
+    assert.equal (page.row ('old').querySelector ('.tag').textContent.startsWith ('Deleted after'), false);
+    assert.match (page.row ('old').className, /dim/);
+    // Entries missing from the pinned backup can be hidden.
+    const hide = page.document.querySelector ('.tools input[type=checkbox]');
+    hide.click ();
+    await settle ();
+    assert.deepEqual (texts (document, '.tbody .row .label'), ['history']);
+    hide.click ();
+    await settle ();
+    page.check ('history').click ();
+    await settle ();
+    const select = document.querySelector ('.tray select');
+    assert.equal (select.value, '');
+    assert.deepEqual ([...select.options].map (option => option.value), ['', '1']);
+    assert.equal (button (document, 'Restore').disabled, true);
+    // Keyboard selection only fires "change".
+    select.value = '1';
+    select.dispatchEvent (new page.window.Event ('change', { bubbles: true }));
+    await settle ();
+    assert.equal (button (document, 'Restore').disabled, false);
+    button (document, 'Restore').click ();
+    await settle ();
+    assert.deepEqual (requests.find (request => request.url === '/api/restore/test').body, { archive: '2024-01-01-120000', list: ['history'] });
+    assert.match (document.querySelector ('.tray [role=alert]').textContent, /Restore not started: Access denied/);
+    assert.equal (button (document, 'Restore').disabled, false);
+    // The chosen backup is pinned.
+    assert.match (page.window.location.hash, /archive=2024-01-01-120000/);
+});
+
+test ('switching between all versions and one backup keeps the selection where it exists', async t => {
+    const page = await open (t, '#/restore/test', url => {
+        if (url.includes ('archive=1')) return { c: { history: { s: 3 } }, next: null };
+        if (url.includes ('archive=2')) return { c: { history: { s: 3 }, newer: { s: 1 } }, next: null };
+        return { c: { history: { a: [-1, 2], s: 3 }, newer: { a: [-2], s: 1 } } };
+    });
+    const { document } = page;
+    page.check ('history').click ();
+    page.check ('newer').click ();
+    await settle ();
+    button (document, 'One backup').click ();
+    await settle ();
+    assert.match (page.window.location.hash, /mode=one/);
+    assert.equal (page.check ('history').checked, true);
+    assert.equal (page.check ('newer').checked, true);
+    assert.match (document.querySelector ('.tray').textContent, /Restore history and newer/);
+    // The older backup lacks one of them; the tray says so.
+    button (document, 'Previous backup').click ();
+    await new Promise (resolve => { setTimeout (resolve, 300); });
+    await settle ();
+    assert.equal (page.check ('history').checked, true);
+    assert.match (document.querySelector ('.tray').textContent, /1 selected item is not in this backup/);
+});
+
+test ('large restores need a confirmation', async t => {
+    const page = await open (t, '#/restore/test?mode=one', url => {
+        if (url.startsWith ('/api/restore/')) return 'handle02';
+        if (url.includes ('archive=')) return { c: { '/big': { c: null, C: 5000, S: 9e9 } }, next: null };
+        return { c: { '/big': { a: [-1, -2], C: 5000, S: 9e9 } } };
+    }, { max_restore_entries_trivial: 1000, max_restore_size_trivial: 1e9 });
+    const { document, requests } = page;
+    page.check ('big/').click ();
+    await settle ();
+    assert.match (document.querySelector ('.tray').textContent, /up to 5,001 files, 9 GB/);
+    button (document, 'Restore').click ();
+    await settle ();
+    assert.equal (requests.some (request => request.url === '/api/restore/test'), false);
+    assert.match (document.querySelector ('.tray').textContent, /Large restore/);
+    button (document, 'Restore anyway').click ();
+    await settle ();
+    assert.deepEqual (requests.find (request => request.url === '/api/restore/test').body, { archive: '2024-01-02-120000', list: ['big/'] });
+});

@@ -22,6 +22,7 @@ import { restoreRoutes } from './http/restore';
 import { logRoutes } from './http/logs';
 import { sessionRoutes } from './http/session';
 import { eventRoutes } from './http/events';
+import { pageRoutes } from './http/pages';
 import { EventBus } from './events';
 import type { Config } from './types';
 
@@ -99,6 +100,7 @@ async function main (): Promise<void> {
     config ().hook_preroutes?.(app);
     app.use (express.json ());
     app.use (express.urlencoded ({ extended: true }));
+    app.use (pageRoutes ());
     app.use (express.static (path.join (__dirname, '..', 'public')));
     app.use (logRoutes ({ access, state }));
     app.use ('/api', sessionRoutes ({ access }));
