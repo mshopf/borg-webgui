@@ -136,11 +136,11 @@ export class RestoreQueue {
                 const result = await this.runOne (job, entry.context, entry.controller.signal)
                     .catch ((error: unknown) => ({ error: String (error), lines: 0, target: undefined }));
                 this.active.delete (id);
-                if (entry.controller.signal.aborted) {
-                    if (this.stopping) this.finish (id, 'interrupted', 'Server stopped before this restore finished');
-                    else this.finish (id, 'cancelled', 'Cancelled');
-                } else if (result.error !== undefined) this.finish (id, 'error', 'error ' + result.error);
-                else this.finish (id, 'done', 'finished restoring ' + String (result.lines) + ' entries into ' + String (result.target));
+                // A cancellation that arrives after Borg completed does not undo the restore.
+                if (result.error === undefined) this.finish (id, 'done', 'finished restoring ' + String (result.lines) + ' entries into ' + String (result.target));
+                else if (!entry.controller.signal.aborted) this.finish (id, 'error', 'error ' + result.error);
+                else if (this.stopping) this.finish (id, 'interrupted', 'Server stopped before this restore finished');
+                else this.finish (id, 'cancelled', 'Cancelled');
                 console.log ('Finished restore process ' + job.handle + ' - ' + JSON.stringify (result));
             }
         }) ().finally (() => {

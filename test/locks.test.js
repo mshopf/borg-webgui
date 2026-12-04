@@ -226,3 +226,23 @@ test ('restores run one at a time per repository, in parallel across repositorie
     assert.equal (saved (first).requestedBy, 'alice');
     assert.deepEqual (saved (first).params.list, ['x']);
 });
+
+test ('a restore that completes while being cancelled stays done; one that is cut short ends cancelled', async t => {
+    const dir = await fs.mkdtemp (path.join (os.tmpdir (), 'borg-restore-cancel-'));
+    t.after (() => fs.rm (dir, { recursive: true, force: true }));
+    const state = await StateStore.open (dir);
+    t.after (() => state.close ());
+    let queue;
+    // The cancellation arrives just as Borg exits: successfully the first time, terminated the second time.
+    const runner = async (job, _context, _lockWait, signal) => {
+        queue.cancel (job.id);
+        return signal.aborted && job.params.list[0] === 'cut' ? { error: 'Exit code 143, signal null', lines: 0, target: '' } : { lines: 3, target: job.params.directory };
+    };
+    queue = new RestoreQueue (state, new RepositoryLocks (), { runner });
+    const request = list => ({ backup: 'b', archive: 'a', list, user: 'alice', directory: '/restore' });
+    const completed = queue.enqueue (request (['complete']), { repository: '/repo', args: [], env: {} });
+    const cut = queue.enqueue (request (['cut']), { repository: '/repo', args: [], env: {} });
+    await queue.idle ();
+    assert.equal (state.job (completed.id).state, 'done');
+    assert.equal (state.job (cut.id).state, 'cancelled');
+});
