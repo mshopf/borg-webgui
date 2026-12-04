@@ -91,8 +91,8 @@ export function destinationPlans (document: ManagementDocument): DestinationPlan
 export function destinationPlan (document: ManagementDocument, id: string): DestinationPlan | undefined {
     return destinationPlans (document).find (plan => plan.id === id);
 }
-/** A copy of the plan with the passphrases of its credentials. */
-export function withSecrets<T extends { credential?: CredentialPlan; repository?: RepositoryPlan; originCredential?: CredentialPlan }> (plan: T, passphrase: (id: string) => string | undefined): T {
+/** A copy of the plan with the passphrase of its repository credential; the SSH credential of a source only needs its key file. */
+export function withSecrets<T extends { credential?: CredentialPlan; repository?: RepositoryPlan }> (plan: T, passphrase: (id: string) => string | undefined): T {
     const fill = (credential: CredentialPlan | undefined): CredentialPlan | undefined => {
         if (!credential) return undefined;
         const secret = passphrase (credential.id);
@@ -101,7 +101,6 @@ export function withSecrets<T extends { credential?: CredentialPlan; repository?
     const copy = structuredClone (plan);
     if (copy.credential) copy.credential = fill (copy.credential);
     if (copy.repository?.credential) copy.repository.credential = fill (copy.repository.credential);
-    if (copy.originCredential) copy.originCredential = fill (copy.originCredential);
     return copy;
 }
 

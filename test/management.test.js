@@ -242,3 +242,15 @@ test ('remembered password verifications end with a password change or a disable
     await setUser ({ enabled: false });
     assert.equal (await attempt ('second-password'), 401);
 });
+
+test ('a queued plan carries the repository passphrase only, never the SSH credential\'s', () => {
+    const { withSecrets, destinationPlan } = require ('../dist/destinations');
+    const { documentOf } = require ('./v2');
+    const document = documentOf ([{ id: 'mail', name: 'Mail', mode: 'pull', remote: { host: 'mail', user: 'root' }, repository: '/repo/mail', sources: ['/var/mail'], credentialId: 'both' }],
+        [{ id: 'both', name: 'Both', sshIdentityFile: '/root/.ssh/id' }]);
+    const plan = withSecrets (destinationPlan (document, 'mail'), id => 'secret of ' + id);
+    assert.equal (plan.repository.credential.passphrase, 'secret of both');
+    assert.deepEqual (plan.originCredential, { id: 'both', name: 'Both', sshIdentityFile: '/root/.ssh/id' });
+    // The scheduler's plans never contain secrets.
+    assert.equal (destinationPlan (document, 'mail').repository.credential.passphrase, undefined);
+});

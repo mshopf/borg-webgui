@@ -12,7 +12,6 @@ function planOf (backup, credential) {
     if (!plan) throw Error ('No plan for ' + backup.id);
     if (credential?.passphrase !== undefined) {
         plan.repository.credential = { ...plan.repository.credential, passphrase: credential.passphrase };
-        if (plan.originCredential) plan.originCredential = { ...plan.originCredential, passphrase: credential.passphrase };
     }
     return plan;
 }
