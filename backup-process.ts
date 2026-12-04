@@ -79,6 +79,8 @@ export interface CommandOptions {
     input?: string;
     onStdout?: (chunk: Buffer) => void;
     onStderr?: (chunk: Buffer) => void;
+    /** Copy stderr to `output` (default); false when `onStderr` writes it itself. */
+    pipeStderr?: boolean;
     /** Time between SIGTERM and SIGKILL after cancellation (default 5 s). */
     killGraceMs?: number;
 }
@@ -114,7 +116,8 @@ export async function command (bin: string, args: string[], output: Writable, op
     });
     if (options.onStdout) child.stdout.on ('data', options.onStdout);
     if (options.onStderr) child.stderr.on ('data', options.onStderr);
-    child.stdout.pipe (output, { end: false }); child.stderr.pipe (output, { end: false });
+    child.stdout.pipe (output, { end: false });
+    if (options.pipeStderr !== false) child.stderr.pipe (output, { end: false });
     // EPIPE means the remote command exited before consuming its script.
     child.stdin.on ('error', error => { if (!('code' in error) || error.code !== 'EPIPE') terminate (child); });
     child.stdin.end (options.input);

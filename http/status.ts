@@ -27,7 +27,8 @@ const statusStates: Record<Job['state'], StatusEntry['state']> = {
     queued: 'wait', waiting: 'wait', running: 'run', done: 'done', warning: 'done', error: 'err', interrupted: 'err', skipped: 'err', cancelled: 'cancelled'
 };
 function time (value: string | undefined): number | null { return value === undefined ? null : Date.parse (value); }
-function statusEntry (job: Job, user: ManagedUser): StatusEntry {
+/** A restore job as the main page lists it, for `user`. */
+export function statusEntry (job: Job, user: ManagedUser): StatusEntry {
     return { id: job.id, handle: job.handle ?? null, state: statusStates[job.state], info: job.message, archive: job.params?.archive ?? '', short: job.params?.short ?? '',
         tschedule: time (job.queuedAt), texecute: time (job.startedAt), tfinish: time (job.finishedAt), twait: time (job.waitingSince), tretry: time (job.retryAt),
         cancellable: activeJob (job) && mayAccessRestore (user, job) };

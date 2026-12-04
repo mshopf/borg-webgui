@@ -27,7 +27,14 @@ fs.appendFileSync(root + '/commands.jsonl', JSON.stringify({args}) + '\\n');
 if (op === 'serve') { process.stdin.pipe(process.stdout); }
 else if (op === 'list' && args.includes('--json-lines')) console.log(JSON.stringify({type:'-',path:process.env.TEST_LIST_PATH || 'dir/file',size:7,isomtime:'2026-10-30T00:00:00'}));
 else if (op === 'list') console.log(JSON.stringify({archives:[{name:'source-2026-10-30-030000'}]}));
+else if (op === 'create' && process.env.TEST_CREATE_LOCKED && !fs.existsSync(root + '/locked-once')) {
+  // Borg's --log-json error for a lock held elsewhere; only the msgid says so.
+  fs.writeFileSync(root + '/locked-once', '');
+  process.stderr.write(JSON.stringify({type: 'log_message', time: 1796354474.85, message: 'repository busy', levelname: 'ERROR', name: 'borg.archiver', msgid: 'LockTimeout'}) + '\\n');
+  process.exitCode = 2;
+}
 else {
+  if (op === 'create' && process.env.TEST_CREATE_STDERR) process.stderr.write(fs.readFileSync(process.env.TEST_CREATE_STDERR));
   console.log('Borg ' + op + ' ' + (process.env.BORG_PASSPHRASE || ''));
   process.exitCode = Number(process.env['TEST_' + op.toUpperCase() + '_EXIT'] || 0);
 }
@@ -62,6 +69,11 @@ test ('command plans quote shell input and scope pruning without shell execution
     const remote = backup ({ mode: 'pull', remote: { host: 'client', user: 'root' }, sources: ["/path with 'quotes' $(touch /bad)"] });
     const invocation = pullInvocation (remote, { id: 'key', name: 'Key', passphrase: "safe 'secret'" }, run (), '/tmp/socket');
     assert.ok (invocation.input.includes ("'\\''"));
+    // Progress and readable messages come from the remote Borg's stderr, statistics from its stdout.
+    for (const flag of ['--json', '--log-json', '--progress', '--show-rc']) {
+        assert.ok (args.includes (flag), flag);
+        assert.ok (invocation.input.includes (" '" + flag + "' "), flag);
+    }
     assert.equal (invocation.args.some (arg => arg.includes ('secret')), false);
     assert.ok (invocation.args.includes ('ExitOnForwardFailure=yes'));
 });
@@ -99,7 +111,13 @@ test ('pull starts restricted local Borg serve, passes secrets on SSH stdin, pru
     await sandbox (t);
     const current = run ();
     const value = backup ({ mode: 'pull', remote: { host: 'client', user: 'root' } });
-    assert.equal (await createBackupExecutor () (value, { id: 'key', name: 'Key', passphrase: 'pull-secret' }, current, new AbortController ().signal), 0);
+    const stages = [];
+    assert.equal (await createBackupExecutor () (value, { id: 'key', name: 'Key', passphrase: 'pull-secret' }, current, new AbortController ().signal,
+        { stage: report => { stages.push (report); } }), 0);
+    // Connecting ends when the remote Borg reaches the forwarded repository socket.
+    assert.deepEqual (stages.map (report => [report.name, report.finished ?? false, report.exitCode]),
+        [['connect', false, undefined], ['connect', true, 0], ['create', false, undefined], ['create', true, 0], ['prune', false, undefined], ['prune', true, 0]]);
+    assert.ok (stages.every ((report, index) => index === 0 || stages[index - 1].at <= report.at));
     const ssh = JSON.parse (await fs.readFile ('ssh.json', 'utf8'));
     assert.ok (ssh.input.includes ('pull-secret'));
     assert.equal (ssh.args.join (' ').includes ('pull-secret'), false);
@@ -170,4 +188,41 @@ test ('cancellation kills descendants even after the process-group leader exits'
         assert.equal (await command (process.execPath, ['-e', parent], output, { signal: controller.signal }), 2);
         assert.equal (rescued, false, 'normal cancellation must terminate the orphaned process group');
     } finally { clearTimeout (rescue); output.destroy (); }
+});
+
+test ('create logs readable --log-json lines from Borg 1.2.4, reports progress, stages and redacts', async t => {
+    await sandbox (t);
+    process.env.TEST_CREATE_STDERR = path.resolve (__dirname, 'fixtures/borg-1.2.4-create-warning.jsonl');
+    const progress = [], stages = [];
+    const current = run ();
+    // The passphrase occurs in Borg's warning; it must not reach the log.
+    const secret = { id: 'key', name: 'Key', passphrase: 'missing-path' };
+    assert.equal (await createBackupExecutor () (backup ({ compact: true }), secret, current, new AbortController ().signal, {
+        progress: value => { progress.push (value); }, stage: report => { stages.push (report); }
+    }), 0);
+    const log = await fs.readFile ('log/backups/' + current.id + '.log', 'utf8');
+    assert.ok (log.includes ("\n03:21:08 WARNING [redacted]: [Errno 2] No such file or directory: '[redacted]'\n"), log);
+    assert.ok (log.includes ('\n03:21:05 Initializing cache transaction: Reading config\n'));
+    assert.ok (log.includes ('\n03:21:08 WARNING terminating with warning status, rc 1\n'));
+    // The run took less than a minute: one summary line, at the end.
+    assert.deepEqual (log.match (/^.* files, .* read, .* new$/gm), ['03:21:08 1,748 files, 92.9 MB read, 86.9 MB new']);
+    assert.equal (log.includes ('archive_progress'), false);
+    assert.equal (log.includes ('missing-path'), false);
+    assert.equal (progress.length, 12);
+    assert.deepEqual (progress.at (-1), { files: 1748, originalBytes: 92880003, compressedBytes: 92885250, deduplicatedBytes: 86884344, path: 'src/sub/g1448', updatedAt: '2026-12-04T03:21:08.139Z' });
+    assert.deepEqual (stages.filter (report => report.finished).map (report => [report.name, report.exitCode]), [['create', 0], ['prune', 0], ['compact', 0]]);
+});
+
+test ('a LockTimeout msgid from Borg is retried outside the lock even without the usual text', async t => {
+    await sandbox (t);
+    process.env.TEST_CREATE_LOCKED = '1';
+    const reports = [], stages = [];
+    const current = run ();
+    assert.equal (await createBackupExecutor (undefined, { retryDelaysMs: [10] }) (backup ({}), undefined, current, new AbortController ().signal, {
+        report: update => { reports.push (update); }, stage: report => { stages.push (report); }
+    }), 0);
+    assert.deepEqual ((await commands ()).map (args => args[0]), ['create', 'create', 'prune']);
+    assert.match (reports.find (update => update.state === 'waiting').message, /locked by a program outside this server/);
+    assert.deepEqual (stages.filter (report => report.finished).map (report => [report.name, report.exitCode]), [['create', 2], ['create', 0], ['prune', 0]]);
+    assert.match (await fs.readFile ('log/backups/' + current.id + '.log', 'utf8'), /\n03:21:14 ERROR repository busy\n/);
 });

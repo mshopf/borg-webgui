@@ -118,9 +118,11 @@ test ('remembered password verifications end with a password change or a disable
         { id: 'root', enabled: true, admin: true, grants: [], passwordHash: '$argon2id$placeholder' }); });
     const setUser = async (fields) => store.update (draft => { Object.assign (draft.users[0], fields); });
     await setUser ({ passwordHash: await argon2.hash ('first-password') });
-    const access = new AccessControl (store);
+    const state = await StateStore.open (path.join (dir, 'var'));
+    t.after (() => state.close ());
+    const access = new AccessControl (store, state);
     const attempt = async password => {
-        const req = { headers: { authorization: 'Basic ' + Buffer.from ('alice:' + password).toString ('base64') } };
+        const req = { ip: '127.0.0.1', headers: { authorization: 'Basic ' + Buffer.from ('alice:' + password).toString ('base64') } };
         let status = 200;
         const res = { setHeader () {}, status (code) { status = code; return this; }, json () {} };
         await access.authenticate (req, res, () => {});

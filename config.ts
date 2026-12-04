@@ -69,6 +69,10 @@ export function parseConfigValue (input: unknown): Config {
         max_status_entries: number (value.max_status_entries, 'max_status_entries', 30),
         lock_wait_seconds: number (value.lock_wait_seconds, 'lock_wait_seconds', 600),
         job_history_days: positive (value.job_history_days, 'job_history_days', 400),
+        session_idle_minutes: positive (value.session_idle_minutes, 'session_idle_minutes', 480),
+        session_max_days: positive (value.session_max_days, 'session_max_days', 7),
+        login_lockout_failures: positive (value.login_lockout_failures, 'login_lockout_failures', 10),
+        login_lockout_minutes: positive (value.login_lockout_minutes, 'login_lockout_minutes', 15),
         client_config: {
             max_restore_entries_trivial: number (client.max_restore_entries_trivial, 'max_restore_entries_trivial', 1000),
             max_restore_size_trivial: number (client.max_restore_size_trivial, 'max_restore_size_trivial', 100 * 1024 * 1024)
@@ -132,7 +136,8 @@ export async function initializeJsonSettings (directory: string): Promise<Config
     }
     // A malformed, unreadable, or broken legacy deployment must never become defaults.
     const legacy = legacyExists ? readConfig () : undefined;
-    const settings = legacy ? serverSettings (legacy) : { httpPort: 8080, data: [], max_cache_entries: 5000, max_status_entries: 30, lock_wait_seconds: 600, job_history_days: 400 };
+    const settings = legacy ? serverSettings (legacy) : { httpPort: 8080, data: [], max_cache_entries: 5000, max_status_entries: 30, lock_wait_seconds: 600, job_history_days: 400,
+        session_idle_minutes: 480, session_max_days: 7, login_lockout_failures: 10, login_lockout_minutes: 15 };
     await fs.writeFile (filename, JSON.stringify (settings, null, 2) + '\n', { flag: 'wx', mode: 0o600 });
     return legacy;
 }
@@ -140,5 +145,7 @@ export async function initializeJsonSettings (directory: string): Promise<Config
 function serverSettings (config: Config): Omit<Config, 'auth' | 'hook_preroutes' | 'hook_postroutes' | 'hook_poststartup'> {
     const settings: Partial<Config> = { ...config };
     delete settings.auth; delete settings.hook_preroutes; delete settings.hook_postroutes; delete settings.hook_poststartup;
-    return { ...settings, data: config.data, max_cache_entries: config.max_cache_entries, max_status_entries: config.max_status_entries, lock_wait_seconds: config.lock_wait_seconds, job_history_days: config.job_history_days, client_config: config.client_config };
+    return { ...settings, data: config.data, max_cache_entries: config.max_cache_entries, max_status_entries: config.max_status_entries, lock_wait_seconds: config.lock_wait_seconds, job_history_days: config.job_history_days,
+        session_idle_minutes: config.session_idle_minutes, session_max_days: config.session_max_days, login_lockout_failures: config.login_lockout_failures,
+        login_lockout_minutes: config.login_lockout_minutes, client_config: config.client_config };
 }

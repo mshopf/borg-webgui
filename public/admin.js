@@ -3,12 +3,9 @@ const page = document.body.dataset.page;
 const notice = document.getElementById ('notice');
 let configuration;
 function message (text, error = false) { notice.textContent = text; notice.className = error ? 'error' : ''; }
-async function request (route, method = 'GET', body) {
-    const response = await fetch ('/api/admin' + route, { method, cache: 'no-store',
-        headers: { 'Content-Type': 'application/json', 'X-Borg-Admin': '1' }, body: body === undefined ? undefined : JSON.stringify (body) });
-    const json = await response.json ();
-    if (!response.ok) throw Error (json.error ?? 'Request failed (' + response.status + ')');
-    return json;
+/* global apiJson, liveUpdates */
+function request (route, method = 'GET', body) {
+    return apiJson ('/api/admin' + route, { method, body: body === undefined ? undefined : JSON.stringify (body) });
 }
 function element (tag, text, parent, attributes = {}) {
     const node = document.createElement (tag); if (text !== undefined) node.textContent = text;
@@ -41,6 +38,7 @@ async function refresh () {
         renderBackups (); credentialOptions (); renderHistoryFilter ();
         if (destinations.length) renderDestinationActions ();
         if (view === 'history') renderHistory ();
+        if (watchedRun) renderOutputStatus ();
     }
     else {
         renderUsers (); renderCredentials ();
@@ -57,9 +55,10 @@ let runs = [];
 let moreRuns = false;
 let historyPage = 0;
 let watchedRun;
-let watchVersion = 0;
+/** The open log stream of the watched run, and what it has sent. */
+let logStream;
+let logState = { available: false, truncated: false, empty: true };
 let view = 'sources';
-let polling = false;
 
 const runActive = run => run.state === 'queued' || run.state === 'waiting' || run.state === 'running';
 const sourceKey = backup => backup.sourceId ?? backup.id;
@@ -272,11 +271,16 @@ function bytes (value) {
     while (value >= 1024 && unit < units.length - 1) { value /= 1024; unit++; }
     return new Intl.NumberFormat (undefined, { maximumFractionDigits: 1 }).format (value) + ' ' + units[unit];
 }
-function duration (run) {
-    if (!run.startedAt || !run.finishedAt) return '—';
-    const seconds = Math.max (0, Math.round ((Date.parse (run.finishedAt) - Date.parse (run.startedAt)) / 1000));
+function elapsed (from, to) {
+    if (!from || !to) return '—';
+    const seconds = Math.max (0, Math.round ((Date.parse (to) - Date.parse (from)) / 1000));
     if (seconds >= 3600) return Math.floor (seconds / 3600) + 'h ' + Math.floor ((seconds % 3600) / 60) + 'm';
     return seconds >= 60 ? Math.floor (seconds / 60) + 'm ' + (seconds % 60) + 's' : seconds + 's';
+}
+function duration (run) { return elapsed (run.startedAt, run.finishedAt); }
+/** "create 4m 12s · prune 3s (exit 1) · index 12s" */
+function stageLine (run) {
+    return (run.stages ?? []).map (stage => stage.name + ' ' + elapsed (stage.startedAt, stage.finishedAt) + (stage.exitCode ? ' (exit ' + stage.exitCode + ')' : '')).join (' · ');
 }
 /** Polled pages replace the newest runs; older runs already shown (or loaded with Older) are kept. */
 function mergeRuns (latest) {
@@ -329,7 +333,7 @@ function renderHistory () {
                 element ('small', run.message + (run.state === 'waiting' && run.waitingSince ? ', since ' + stamp (run.waitingSince) : '') +
                     (run.state === 'waiting' && run.retryAt ? '; next attempt ' + stamp (run.retryAt) : ''), state, { className: 'reason' });
             }
-            element ('td', duration (run), row);
+            element ('td', duration (run), row, { title: stageLine (run) });
             const stats = element ('td', bytes (run.statistics?.originalBytes), row);
             if (run.statistics?.files !== undefined) element ('small', run.statistics.files.toLocaleString () + ' files', stats);
             if (run.statistics?.compressedBytes !== undefined) element ('small', bytes (run.statistics.compressedBytes) + ' compressed', stats);
@@ -339,7 +343,7 @@ function renderHistory () {
             if (run.archive) button (actions, runActive (run) ? 'Watch' : 'View log', () => watchRun (run.id));
             if (runActive (run)) button (actions, 'Cancel', async () => {
                 if (!confirm ('Cancel this backup run?')) return;
-                await request ('/runs/' + encodeURIComponent (run.id) + '/cancel', 'POST', {}); await pollRuns ();
+                await request ('/runs/' + encodeURIComponent (run.id) + '/cancel', 'POST', {});
             });
         }
     }
@@ -361,67 +365,99 @@ function showView (name) {
     }
     if (history) renderHistory ();
 }
-async function watchRun (id) {
+function watchRun (id) {
     watchedRun = id;
-    watchVersion++;
     showView ('history');
     const panel = document.getElementById ('run-output');
     panel.hidden = false;
+    followLog (id);
+    renderOutputStatus ();
+    panel.scrollIntoView?. ({ block: 'nearest' });
+    document.getElementById ('log-text').focus ({ preventScroll: true });
+}
+function closeLog () {
+    logStream?.close ();
+    logStream = undefined;
+}
+/** Shows the last 64 KiB of the run's log, then what is appended, until the run has finished. */
+function followLog (id) {
+    closeLog ();
     const log = document.getElementById ('log-text');
     log.textContent = 'Loading output…';
-    document.getElementById ('download-log').hidden = true;
-    const output = updateOutput ();
-    panel.scrollIntoView?. ({ block: 'nearest' });
-    log.focus ({ preventScroll: true });
-    await output;
-}
-async function updateOutput () {
-    const run = runs.find (entry => entry.id === watchedRun);
-    if (!run) {
-        document.getElementById ('output-status').textContent = 'This run is no longer in retained history.';
-        return;
-    }
-    const version = ++watchVersion;
-    const url = '/runs/' + encodeURIComponent (run.id);
-    document.getElementById ('output-title').textContent = run.archive ?? run.destinationName ?? run.backupId;
-    const status = document.getElementById ('output-status');
-    const state = runState (run.state);
-    status.textContent = run.message === state ? state : state + ' · ' + run.message;
-    if (run.state === 'waiting' && run.waitingSince) status.textContent += ' · since ' + stamp (run.waitingSince);
-    if (run.state === 'waiting' && run.retryAt) status.textContent += ' · next attempt ' + stamp (run.retryAt);
-    const output = await request (url + '/output');
-    if (version !== watchVersion) return;
-    const log = document.getElementById ('log-text');
-    const follow = log.scrollTop + log.clientHeight >= log.scrollHeight - 24;
-    const text = output.text ? output.text.replace (/\r\n?/g, '\n') : output.available ? 'Waiting for output…' : 'No log has been written for this run.';
-    if (log.textContent !== text) {
-        log.textContent = text;
+    logState = { available: false, truncated: false, empty: true };
+    const source = new EventSource ('/api/runs/' + encodeURIComponent (id) + '/log/stream');
+    logStream = source;
+    const show = (text, replace) => {
+        const follow = log.scrollTop + log.clientHeight >= log.scrollHeight - 24;
+        text = text.replace (/\r\n?/g, '\n');
+        if (replace || logState.empty) log.textContent = text; else log.append (text);
+        logState.empty = false;
         if (follow) log.scrollTop = log.scrollHeight;
-    }
-    const download = document.getElementById ('download-log');
-    download.hidden = !output.available;
-    download.href = '/api/admin' + url + '/log';
-    if (output.truncated) status.textContent += ' · Showing the last 64 KiB';
+    };
+    source.addEventListener ('output', event => {
+        const data = JSON.parse (event.data);
+        logState = { available: data.available, truncated: data.truncated, empty: true };
+        if (data.text) show (data.text, true); else log.textContent = 'Waiting for output…';
+        renderOutputStatus ();
+    });
+    source.addEventListener ('append', event => {
+        if (!logState.available) { logState.available = true; renderOutputStatus (); }
+        show (JSON.parse (event.data).text, false);
+    });
+    source.addEventListener ('end', () => {
+        if (logStream === source) closeLog (); else source.close ();
+        if (logState.empty) log.textContent = 'No log has been written for this run.';
+    });
+    source.addEventListener ('error', () => {
+        if (source.readyState === EventSource.CLOSED && logStream === source && logState.empty) log.textContent = 'The output is not available.';
+    });
 }
-async function pollRuns () {
-    if (polling) return;
-    polling = true;
-    try {
-        const previous = runs.find (run => run.id === watchedRun);
-        const next = mergeRuns (await request ('/runs'));
-        const runsChanged = JSON.stringify (next) !== JSON.stringify (runs);
-        const scheduleElapsed = Object.values (configuration.nextRuns).some (time => time && Date.parse (time) <= Date.now ());
-        if (runsChanged) {
-            runs = next;
-            renderOverview ();
-            renderHistoryFilter ();
-            if (view === 'history') renderHistory ();
-        }
-        if (scheduleElapsed) configuration.nextRuns = (await request ('/backups')).nextRuns;
-        if ((runsChanged || scheduleElapsed) && destinations.length) renderDestinationActions ();
-        const selected = runs.find (run => run.id === watchedRun);
-        if (view === 'history' && watchedRun && (!selected || runActive (selected) || (previous && runActive (previous)))) await updateOutput ();
-    } finally { polling = false; }
+function renderOutputStatus () {
+    const run = runs.find (entry => entry.id === watchedRun);
+    const status = document.getElementById ('output-status');
+    if (!run) { status.textContent = 'This run is no longer in retained history.'; return; }
+    document.getElementById ('output-title').textContent = run.archive ?? run.destinationName ?? run.backupId;
+    const state = runState (run.state);
+    let text = run.message === state ? state : state + ' · ' + run.message;
+    if (run.state === 'waiting' && run.waitingSince) text += ' · since ' + stamp (run.waitingSince);
+    if (run.state === 'waiting' && run.retryAt) text += ' · next attempt ' + stamp (run.retryAt);
+    if (logState.truncated) text += ' · Showing the last 64 KiB';
+    status.textContent = text;
+    const download = document.getElementById ('download-log');
+    download.hidden = !logState.available;
+    download.href = '/api/admin/runs/' + encodeURIComponent (run.id) + '/log';
+    renderProgress (run);
+}
+/** A running create shows how far it got; a finished run shows its stages. */
+function renderProgress (run) {
+    const progress = run.state === 'running' ? run.progress : undefined;
+    document.getElementById ('output-progress').hidden = !progress;
+    if (progress) {
+        const bar = document.getElementById ('progress-bar');
+        if (progress.percent === undefined) bar.removeAttribute ('value'); else bar.value = progress.percent;
+        document.getElementById ('progress-numbers').textContent = [progress.percent === undefined ? '' : progress.percent + '%',
+            progress.files.toLocaleString () + (progress.expectedFiles ? ' of ~' + progress.expectedFiles.toLocaleString () : '') + ' files',
+            bytes (progress.originalBytes) + ' read', bytes (progress.deduplicatedBytes) + ' new'].filter (Boolean).join (' · ');
+        const path = document.getElementById ('progress-path');
+        path.textContent = progress.path; path.title = progress.path;
+    }
+    const stages = document.getElementById ('output-stages');
+    stages.textContent = runActive (run) ? '' : stageLine (run);
+    stages.hidden = !stages.textContent;
+}
+/** A changed or new backup run from the event stream. */
+function applyRun (run) {
+    const index = runs.findIndex (entry => entry.id === run.id);
+    if (index >= 0) runs[index] = run;
+    else {
+        runs.push (run);
+        runs.sort ((a, b) => a.queuedAt < b.queuedAt ? -1 : a.queuedAt > b.queuedAt ? 1 : 0);
+    }
+    renderOverview ();
+    renderHistoryFilter ();
+    if (view === 'history') renderHistory ();
+    if (destinations.length) renderDestinationActions ();
+    if (run.id === watchedRun) renderOutputStatus ();
 }
 function initializeBackups () {
     const form = backupForm ();
@@ -452,10 +488,7 @@ function initializeBackups () {
         loadDestination (destinations.length - 1);
         field (form, 'name').focus ();
     });
-    for (const control of document.querySelectorAll ('[data-view]')) control.addEventListener ('click', () => {
-        showView (control.dataset.view);
-        if (view === 'history' && watchedRun) void updateOutput ().catch (error => { message (error.message, true); });
-    });
+    for (const control of document.querySelectorAll ('[data-view]')) control.addEventListener ('click', () => { showView (control.dataset.view); });
     document.getElementById ('history-filter').addEventListener ('change', () => { historyPage = 0; renderHistory (); });
     document.getElementById ('newer-runs').addEventListener ('click', () => { historyPage--; renderHistory (); });
     document.getElementById ('older-runs').addEventListener ('click', event => {
@@ -471,7 +504,7 @@ function initializeBackups () {
         }) ();
     });
     document.getElementById ('close-output').addEventListener ('click', () => {
-        watchedRun = undefined; watchVersion++;
+        watchedRun = undefined; closeLog ();
         document.getElementById ('run-output').hidden = true;
         document.getElementById ('history-filter').focus ();
     });
@@ -516,7 +549,6 @@ function initializeBackups () {
             document.getElementById ('exclusion-preview-label').hidden = false;
         });
     });
-    setInterval (() => { if (!document.hidden) void pollRuns ().catch (error => { message (error.message, true); }); }, 3000);
 }
 let audit = [];
 let moreAudit = false;
@@ -602,6 +634,21 @@ async function initialize () {
                 if (confirm ('Remove this ' + kind + '?')) { await request ('/' + kind + 's/' + encodeURIComponent (form.dataset.editing), 'DELETE', { revision: Number (form.dataset.revision) }); await refresh (); if (kind === 'user') editUser (); else editCredential (); message ('Removed.'); }
             }); });
         }
+        const reload = () => refresh ().catch (error => { message (error.message, true); });
+        liveUpdates (page === 'backups' ? {
+            job: data => { if (data.kind !== 'restore') applyRun (data.run); },
+            progress: data => {
+                const run = runs.find (entry => entry.id === data.id);
+                if (!run) return;
+                run.progress = data.progress;
+                if (run.id === watchedRun) renderProgress (run);
+            },
+            schedule: data => {
+                Object.assign (configuration.nextRuns, data.nextRuns);
+                if (destinations.length) renderDestinationActions ();
+            },
+            config: data => { if (data.revision !== configuration.revision) void reload (); }
+        } : { config: data => { if (data.revision !== configuration.revision) void reload (); } }, reload);
     } catch (error) { message (error.message, true); }
 }
 void initialize ();

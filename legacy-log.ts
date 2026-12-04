@@ -17,7 +17,8 @@ export class LegacyLog {
     private again = false;
     private watcher?: fs.FSWatcher;
     private closed = false;
-    constructor (private config: () => Config) {}
+    /** `onEntry` hears of every new line. */
+    constructor (private config: () => Config, private onEntry: (entry: StatusEntry) => void = () => {}) {}
 
     start (): void {
         if (!this.config ().borg_backup_log) return;
@@ -73,14 +74,18 @@ export class LegacyLog {
             const end = buffer.lastIndexOf (0x0a, bytesRead - 1);
             if (end < 0) return;
             this.position += end + 1;
+            const added: StatusEntry[] = [];
             for (const line of buffer.toString ('utf8', 0, end).split ('\n')) {
                 if (line === '') continue;
                 const error = /ERR/.test (line);
-                this.entries.push ({ id: null, handle: null, state: error ? 'err' : 'backup', archive: 'system', short: error ? 'backup error' : 'backup done', info: line,
-                    tschedule: null, texecute: null, tfinish: null, seen: Date.now () });
+                const entry: StatusEntry = { id: null, handle: null, state: error ? 'err' : 'backup', archive: 'system', short: error ? 'backup error' : 'backup done', info: line,
+                    tschedule: null, texecute: null, tfinish: null };
+                this.entries.push ({ ...entry, seen: Date.now () });
+                added.push (entry);
             }
             // Before the next await, so a status request never sees the untrimmed list.
             this.trim ();
+            for (const entry of added.slice (-this.config ().max_status_entries)) this.onEntry (entry);
         } finally { await fh.close (); }
     }
 }

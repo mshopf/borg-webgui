@@ -5,6 +5,10 @@
   "max_status_entries": 30,
   "lock_wait_seconds": 600,
   "job_history_days": 400,
+  "session_idle_minutes": 480,
+  "session_max_days": 7,
+  "login_lockout_failures": 10,
+  "login_lockout_minutes": 15,
   "client_config": {
     "max_restore_entries_trivial": 1000,
     "max_restore_size_trivial": 104857600

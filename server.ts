@@ -20,6 +20,9 @@ import { statusRoutes } from './http/status';
 import { browseRoutes } from './http/browse';
 import { restoreRoutes } from './http/restore';
 import { logRoutes } from './http/logs';
+import { sessionRoutes } from './http/session';
+import { eventRoutes } from './http/events';
+import { EventBus } from './events';
 import type { Config } from './types';
 
 function background (task: Promise<unknown>): void {
@@ -71,16 +74,21 @@ async function main (): Promise<void> {
     const settings = new LiveConfig (readConfig ());
     const config = () => settings.current;
     const store = await ManagementStore.open (configurationDirectory (), config ());
-    const access = new AccessControl (store);
+    // Jobs that were active when the server stopped become interrupted here.
+    const state = await StateStore.open (path.resolve ('var'));
+    // Every job change, schedule change, configuration revision and legacy log line reaches the event streams.
+    const events = new EventBus ();
+    state.onJob (job => { events.emit ({ type: 'job', job }); });
+    const access = new AccessControl (store, state, { events, settings: () => ({ idleMinutes: config ().session_idle_minutes, maxDays: config ().session_max_days,
+        lockoutFailures: config ().login_lockout_failures, lockoutMinutes: config ().login_lockout_minutes }) });
     // One lock table for every Borg process this server starts: backups, index refreshes and restores.
     const locks = new RepositoryLocks ();
     const lockWaitSeconds = () => config ().lock_wait_seconds;
     const trees = new RestoreTrees (() => store.snapshot ().backups);
-    // Jobs that were active when the server stopped become interrupted here.
-    const state = await StateStore.open (path.resolve ('var'));
     const service = new BackupService (store, state, createBackupExecutor (() => trees.syncManaged (), { locks, lockWaitSeconds }),
-        { historyDays: () => config ().job_history_days });
-    const legacyLog = new LegacyLog (config);
+        { historyDays: () => config ().job_history_days, events });
+    store.onChange (revision => { events.emit ({ type: 'config', revision }); service.publishSchedule (); });
+    const legacyLog = new LegacyLog (config, entry => { events.emit ({ type: 'legacy', entry }); });
     const restores = new RestoreQueue (state, locks, { lockWaitSeconds });
     settings.watch ();
     legacyLog.start ();
@@ -93,6 +101,7 @@ async function main (): Promise<void> {
     app.use (express.urlencoded ({ extended: true }));
     app.use (express.static (path.join (__dirname, '..', 'public')));
     app.use (logRoutes ({ access, state }));
+    app.use ('/api', sessionRoutes ({ access }));
     app.use ('/api/', access.authenticate);
     app.use ('/api/', protectMutation);
     app.use ('/api/admin', managementRouter ({ store, service, access, state, onChanged: () => trees.syncManaged (),
@@ -100,6 +109,7 @@ async function main (): Promise<void> {
     app.use ('/api', statusRoutes ({ access, config, legacyLog, service, state, store, trees }));
     app.use ('/api', browseRoutes ({ access, config, trees }));
     app.use ('/api', restoreRoutes ({ access, config, restores, state, store, trees }));
+    app.use ('/api', eventRoutes ({ access, events, service, state, store }));
     app.use (errorHandler);
     config ().hook_postroutes?.(app);
 

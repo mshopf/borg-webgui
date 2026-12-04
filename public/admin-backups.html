@@ -16,6 +16,7 @@
             <button type="button" data-view="history">Run history</button>
             <a href="/">Restore &amp; activity</a>
             <a href="admin-access.html">Credentials &amp; access</a>
+            <a href="/login.html" data-sign-out>Sign out</a>
         </nav>
     </aside>
     <div class="console-workspace">
@@ -136,11 +137,18 @@
                         <div><h2 id="output-title">Run output</h2><p id="output-status"></p></div>
                         <div class="actions"><a id="download-log" download hidden>Download log</a><button id="close-output" type="button">Close</button></div>
                     </header>
+                    <div id="output-progress" class="output-progress" hidden>
+                        <progress id="progress-bar" max="100" aria-label="Backup progress"></progress>
+                        <span id="progress-numbers"></span>
+                        <span id="progress-path" class="progress-path"></span>
+                    </div>
+                    <p id="output-stages" class="output-stages" hidden></p>
                     <pre id="log-text" tabindex="0" aria-label="Backup log"></pre>
                 </section>
             </div>
         </main>
     </div>
+    <script src="session.js"></script>
     <script src="admin.js"></script>
 </body>
 </html>

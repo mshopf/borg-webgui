@@ -30,8 +30,9 @@ html_view.value = view;
 html_view.addEventListener ('change', () => { view = html_view.value; reload_tree (); });
 html_archive.addEventListener ('change', reload_tree);
 
+/* global apiFetch */
 async function fetch_json (url, options) {
-    const response = await fetch (url, options);
+    const response = await apiFetch (url, options);
     if (!response.ok) throw Error ('Request failed (' + response.status + ')');
     return response.json ();
 }
@@ -491,11 +492,7 @@ async function initiate_restore () {
         html_button.disabled = true;
         try {
             html_body.className = 'wait';
-            const response = await fetch ('/api/restore/' + backupurl,
-                                          {   method: 'POST',
-                                              headers : { 'Content-Type': 'application/json', 'Accept': 'application/json' },
-                                              body: JSON.stringify (obj)
-                                          });
+            const response = await apiFetch ('/api/restore/' + backupurl, { method: 'POST', body: JSON.stringify (obj) });
             const result = await response.json ().catch (() => null);
             if (!response.ok) {
                 throw Error (result?.error ?? (response.status === 403 ? 'You are not allowed to restore from this backup' :

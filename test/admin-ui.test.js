@@ -5,17 +5,20 @@ const { JSDOM } = require ('jsdom');
 const { backupSchema } = require ('../dist/management-schema');
 const { exclusionTemplates } = require ('../dist/exclusion-templates');
 const script = fs.readFileSync (require.resolve ('../public/admin.js'), 'utf8');
+const sessionScript = fs.readFileSync (require.resolve ('../public/session.js'), 'utf8');
+const { installEventSource } = require ('./fake-event-source');
 const settle = async () => { for (let i = 0; i < 20; i++) await new Promise (resolve => { setImmediate (resolve); }); };
 async function page (t, name) {
     const dom = new JSDOM (fs.readFileSync (require.resolve ('../public/admin-' + name + '.html'), 'utf8'), { url: 'http://localhost/admin-' + name + '.html', runScripts: 'outside-only', pretendToBeVisual: true });
     t.after (() => dom.window.close ());
+    const events = installEventSource (dom.window);
     const config = { revision: 0, backups: [], users: [{ id: 'admin', enabled: true, admin: true, grants: [] }], credentials: [{ id: 'key', name: 'Repository', hasPassphrase: true }], templates: exclusionTemplates, nextRuns: {}, runs: [], serverTimezone: 'Europe/Berlin', legacyBackups: ['legacy'] };
     const requests = [];
-    const outputs = new Map ();
     const audit = [];
     const olderRuns = [];
     let poll;
-    dom.window.setInterval = callback => { poll = callback; };
+    const intervals = [];
+    dom.window.setInterval = (callback, ms) => { poll = callback; intervals.push (ms); };
     dom.window.confirm = () => true;
     dom.window.fetch = async (url, options) => {
         const body = options.body === undefined ? undefined : JSON.parse (options.body);
@@ -29,7 +32,6 @@ async function page (t, name) {
             const query = new URL (url, 'http://localhost').searchParams;
             value = audit.filter (entry => !query.has ('before') || entry.at < query.get ('before')).slice (-Number (query.get ('limit')));
         }
-        else if (url.endsWith ('/output')) value = outputs.get (url.split ('/').at (-2)) ?? { text: '', available: false, truncated: false };
         else if (url.endsWith ('/run')) {
             value = { id: 'live', backupId: url.split ('/').at (-2), action: 'backup', origin: 'manual', archive: 'live-archive', state: 'running', message: 'Running' };
             config.runs.push (value);
@@ -47,9 +49,9 @@ async function page (t, name) {
         } else if (options.method === 'DELETE') { config.backups = []; config.revision++; }
         return { ok: true, json: async () => JSON.parse (JSON.stringify (value)) };
     };
-    dom.window.eval (script); await settle ();
+    dom.window.eval (sessionScript); dom.window.eval (script); await settle ();
     assert.equal (dom.window.document.getElementById ('admin-content').hidden, false);
-    return { window: dom.window, doc: dom.window.document, requests, config, outputs, poll, audit, olderRuns };
+    return { window: dom.window, doc: dom.window.document, requests, config, poll, audit, olderRuns, events, intervals };
 }
 
 test ('backup admin edits schedules/exclusions and saves local or pull configurations', async t => {
@@ -107,7 +109,7 @@ test ('access admin saves user grants and write-only credentials', async t => {
     const credential = requests.find (item => item.url.endsWith ('/credentials/key')).body.credential;
     assert.equal (credential.passphrase, 'repository-secret');
     assert.equal (credentials.elements.namedItem ('passphrase').value, '');
-    assert.ok (requests.every (item => item.options.headers['X-Borg-Admin'] === '1'));
+    assert.ok (requests.every (item => item.options.headers['X-Requested-With'] === 'borg-webgui'));
     assert.equal (doc.body.textContent.includes ('repository-secret'), false);
 });
 
@@ -143,23 +145,24 @@ for (const kind of ['user', 'credential']) test ('stale ' + kind + ' deletion ke
 test ('main-page Run users can cancel queued or running backups without admin access', async t => {
     const dom = new JSDOM (fs.readFileSync (require.resolve ('../public/index.html'), 'utf8'), { url: 'http://localhost/', runScripts: 'outside-only' });
     t.after (() => dom.window.close ());
+    installEventSource (dom.window);
     const requests = [];
     dom.window.fetch = async (url, options) => {
         requests.push ({ url, options });
         return { ok: true, json: async () => url.includes ('/cancel') ? { cancelled: true } : { admin: false, backups: {}, state: [], scheduled: [], backupRuns: [{ id: 'run-id', backupId: 'job', state: 'running', message: 'Running' }] } };
     };
-    dom.window.eval (fs.readFileSync (require.resolve ('../public/index.js'), 'utf8'));
+    dom.window.eval (sessionScript); dom.window.eval (fs.readFileSync (require.resolve ('../public/index.js'), 'utf8'));
     dom.window.fetch_status (); await settle ();
     assert.equal (dom.window.document.getElementById ('admin-nav').hidden, true);
     const cancel = dom.window.document.querySelector ('#backup-runs button'); assert.ok (cancel);
     cancel.click (); await settle ();
     const request = requests.find (item => item.url === '/api/admin/runs/run-id/cancel');
     assert.equal (request.options.method, 'POST');
-    assert.equal (request.options.headers['X-Borg-Admin'], '1');
+    assert.equal (request.options.headers['X-Requested-With'], 'borg-webgui');
 });
 
 test ('backup console starts a specific destination, follows live output and filters completed statistics', async t => {
-    const { window, doc, requests, config, outputs, poll } = await page (t, 'backups');
+    const { window, doc, requests, config, events } = await page (t, 'backups');
     config.backups.push (backupSchema.parse ({ id: 'local', name: 'Local disk', sourceId: 'files', sourceName: 'Files', mode: 'local', repository: '/repo', sources: ['/home'] }));
     config.runs.push (
         { id: 'old-1', backupId: 'local', destinationName: 'Local disk', sourceName: 'Files', archive: 'local-2026-10-30-030000',
@@ -169,21 +172,26 @@ test ('backup console starts a specific destination, follows live output and fil
     );
     doc.getElementById ('refresh').click (); await settle ();
     doc.querySelector ('.source-card').click ();
-    outputs.set ('live', { text: 'Reading /home\rPacking files <b>sample</b>', available: true, truncated: false });
     [...doc.querySelectorAll ('#destination-actions button')].find (button => button.textContent === 'Run now').click ();
     await settle ();
     assert.ok (requests.some (request => request.url.endsWith ('/backups/local/run')));
     assert.equal (doc.getElementById ('history-view').hidden, false);
+    const stream = events.instances.find (source => source.url === '/api/runs/live/log/stream');
     const log = doc.getElementById ('log-text');
-    assert.match (log.textContent, /Reading \/home\nPacking files <b>sample<\/b>/);
+    assert.equal (log.textContent, 'Loading output…');
+    stream.open ();
+    stream.emit ('output', { text: 'Reading /home\rPacking files <b>sample</b>', truncated: true, available: true });
+    assert.match (log.textContent, /^Reading \/home\nPacking files <b>sample<\/b>$/);
     assert.equal (log.querySelector ('b'), null);
-    assert.match (doc.getElementById ('output-status').textContent, /Running/);
-    const live = config.runs.find (run => run.id === 'live');
-    live.state = 'done'; live.message = 'Finished';
-    outputs.set ('live', { text: 'Finished create', available: true, truncated: true });
-    poll (); await settle ();
-    assert.match (log.textContent, /Finished create/);
-    assert.match (doc.getElementById ('output-status').textContent, /Succeeded.*last 64 KiB/);
+    assert.match (doc.getElementById ('output-status').textContent, /^Running · Showing the last 64 KiB$/);
+    stream.emit ('append', { text: '\nFinished create' });
+    // The run record comes from the main event stream.
+    const main = events.instances.find (source => source.url === '/api/events');
+    main.emit ('job', { kind: 'backup', run: { ...config.runs.find (run => run.id === 'live'), state: 'done', message: 'Finished' } });
+    stream.emit ('end', { state: 'done' });
+    assert.equal (stream.readyState, events.CLOSED);
+    assert.match (log.textContent, /^Reading \/home\nPacking files <b>sample<\/b>\nFinished create$/);
+    assert.match (doc.getElementById ('output-status').textContent, /Succeeded · Finished.*last 64 KiB/);
     assert.match (doc.getElementById ('download-log').href, /runs\/live\/log$/);
     const filter = doc.getElementById ('history-filter');
     filter.value = 'local'; filter.dispatchEvent (new window.Event ('change'));
@@ -192,6 +200,15 @@ test ('backup console starts a specific destination, follows live output and fil
     assert.doesNotMatch (history, /removed/);
     assert.match (doc.getElementById ('history-metrics').textContent, /Completed backups2Succeeded2Warnings or failures0Deduplicated data written64 B/);
     assert.equal (doc.getElementById ('download-log').hidden, false);
+    // Another run's output replaces the stream; closing the panel closes it.
+    [...doc.querySelectorAll ('#run-list tr')].find (row => row.textContent.includes ('2m 22s')).querySelector ('button').click (); await settle ();
+    const second = events.instances.at (-1);
+    assert.equal (second.url, '/api/runs/old-1/log/stream');
+    second.emit ('output', { text: '', truncated: false, available: false });
+    assert.equal (log.textContent, 'Waiting for output…');
+    second.emit ('end', { state: 'done' });
+    assert.equal (log.textContent, 'No log has been written for this run.');
+    assert.equal (doc.getElementById ('download-log').hidden, true);
     doc.getElementById ('close-output').click ();
     assert.equal (doc.getElementById ('run-output').hidden, true);
 });
@@ -199,13 +216,14 @@ test ('backup console starts a specific destination, follows live output and fil
 test ('delayed restores and backups say why they wait, on the main page and in the run history', async t => {
     const dom = new JSDOM (fs.readFileSync (require.resolve ('../public/index.html'), 'utf8'), { url: 'http://localhost/', runScripts: 'outside-only' });
     t.after (() => dom.window.close ());
+    installEventSource (dom.window);
     const since = Date.parse ('2026-12-03T02:05:00Z');
     dom.window.fetch = async () => ({ ok: true, json: async () => ({ admin: true, backups: {}, scheduled: [],
         state: [{ handle: 'a1b2c3d4', state: 'wait', archive: '2026-12-01-030000', short: 'thesis...', info: 'Waiting for the repository; in use by backup Web to Local array (create archive)', tschedule: since, texecute: null, tfinish: null, twait: since, tretry: null }],
         backupRuns: [
             { id: 'r1', backupId: 'web', sourceName: 'Web', destinationName: 'Local array', state: 'waiting', message: 'Waiting for the repository; in use by restore for jmeyer (a1b2c3d4)', waitingSince: '2026-12-03T02:00:00Z' },
             { id: 'r2', backupId: 'mail', sourceName: 'Mail', destinationName: 'Local array', state: 'queued', message: 'Queued until Local array (waiting) has finished' }] }) });
-    dom.window.eval (fs.readFileSync (require.resolve ('../public/index.js'), 'utf8'));
+    dom.window.eval (sessionScript); dom.window.eval (fs.readFileSync (require.resolve ('../public/index.js'), 'utf8'));
     dom.window.fetch_status (); await settle ();
     const doc = dom.window.document;
     const restore = doc.querySelector ('#state .entry');
@@ -234,12 +252,13 @@ test ('run history shows the waiting reason of a delayed run', async t => {
 async function mainPage (t, status, requests = []) {
     const dom = new JSDOM (fs.readFileSync (require.resolve ('../public/index.html'), 'utf8'), { url: 'http://localhost/', runScripts: 'outside-only' });
     t.after (() => dom.window.close ());
+    installEventSource (dom.window);
     dom.window.confirm = () => true;
     dom.window.fetch = async (url, options) => {
         requests.push ({ url, options });
         return { ok: true, json: async () => url.includes ('/cancel') ? { cancelled: true } : structuredClone (status) };
     };
-    dom.window.eval (fs.readFileSync (require.resolve ('../public/index.js'), 'utf8'));
+    dom.window.eval (sessionScript); dom.window.eval (fs.readFileSync (require.resolve ('../public/index.js'), 'utf8'));
     dom.window.fetch_status (); await settle ();
     return dom.window.document;
 }
@@ -321,4 +340,71 @@ test ('access page lists the newest audit entries first and loads older ones', a
     assert.equal (rows ().length, 101);
     assert.deepEqual (rows ().at (-1), ['admin', 'user.save', 'alice', 'created: yes; passwordChanged: yes; grantsAdded: web: browse; grantsRemoved: —']);
     assert.equal (more.hidden, true);
+});
+
+test ('backup console applies run, schedule and configuration events instead of polling', async t => {
+    const { doc, config, events, requests, intervals } = await page (t, 'backups');
+    // Only the five-minute safety refresh remains.
+    assert.deepEqual (intervals, [300000]);
+    config.backups.push (backupSchema.parse ({ id: 'web', name: 'Local', sourceId: 'files', sourceName: 'Files', mode: 'local', repository: '/repo', sources: ['/srv'] }));
+    config.nextRuns = { web: '2026-12-05T03:00:00.000Z' };
+    doc.getElementById ('refresh').click (); await settle ();
+    doc.querySelector ('.source-card').click ();
+    const main = events.instances.find (source => source.url === '/api/events');
+    main.emit ('job', { kind: 'backup', run: { id: 'r1', backupId: 'web', destinationName: 'Local', sourceName: 'Files', archive: 'web-1', action: 'backup', origin: 'manual',
+        state: 'running', message: 'Running', queuedAt: '2026-12-04T03:00:00Z' } });
+    assert.match (doc.getElementById ('overview-metrics').textContent, /Active runs1/);
+    assert.ok ([...doc.querySelectorAll ('#destination-actions button')].some (button => button.textContent === 'Watch run'));
+    main.emit ('job', { kind: 'restore', restore: { id: 'x', handle: 'abcd0001', state: 'run' } });
+    main.emit ('job', { kind: 'backup', run: { id: 'r1', backupId: 'web', destinationName: 'Local', sourceName: 'Files', archive: 'web-1', action: 'backup', origin: 'manual',
+        state: 'done', message: 'Backup operation finished', queuedAt: '2026-12-04T03:00:00Z' } });
+    assert.match (doc.getElementById ('overview-metrics').textContent, /Active runs0/);
+    main.emit ('schedule', { nextRuns: { web: '2026-12-06T03:00:00.000Z' } });
+    assert.ok (doc.getElementById ('destination-actions').textContent.includes ('Next scheduled run ' + new Date ('2026-12-06T03:00:00.000Z').toLocaleString ()));
+    const loads = () => requests.filter (request => request.url.endsWith ('/configuration')).length;
+    const before = loads ();
+    main.emit ('config', { revision: config.revision });
+    main.emit ('config', { revision: config.revision + 1 });
+    await settle ();
+    assert.equal (loads (), before + 1);
+});
+
+test ('running backups show live progress; finished ones show their stages', async t => {
+    const { doc, config, events } = await page (t, 'backups');
+    config.backups.push (backupSchema.parse ({ id: 'local', name: 'Local disk', sourceId: 'files', sourceName: 'Files', mode: 'local', repository: '/repo', sources: ['/home'] }));
+    const live = { id: 'p-1', backupId: 'local', destinationName: 'Local disk', sourceName: 'Files', archive: 'local-2026-12-04-030000', action: 'backup', origin: 'scheduled',
+        state: 'running', message: 'Running: create archive', queuedAt: '2026-12-04T03:00:00Z', startedAt: '2026-12-04T03:00:00Z',
+        stages: [{ name: 'create', startedAt: '2026-12-04T03:00:00Z' }] };
+    config.runs.push (live);
+    doc.getElementById ('refresh').click (); await settle ();
+    [...doc.querySelectorAll ('[data-view]')].find (button => button.dataset.view === 'history').click (); await settle ();
+    [...doc.querySelectorAll ('#run-list button')].find (button => button.textContent === 'Watch').click (); await settle ();
+    const panel = doc.getElementById ('output-progress');
+    assert.equal (panel.hidden, true, 'no progress before Borg reports any');
+    const main = events.instances.find (source => source.url === '/api/events');
+    main.emit ('progress', { id: 'p-1', progress: { files: 1250, originalBytes: 3 * 1024 ** 3, compressedBytes: 1, deduplicatedBytes: 200 * 1024 ** 2, path: '/home/alice/thesis.tex', updatedAt: '2026-12-04T03:01:00Z', expectedFiles: 5000, percent: 25 } });
+    assert.equal (panel.hidden, false);
+    assert.equal (doc.getElementById ('progress-bar').value, 25);
+    assert.equal (doc.getElementById ('progress-numbers').textContent, '25% · 1,250 of ~5,000 files · 3 GiB read · 200 MiB new');
+    assert.equal (doc.getElementById ('progress-path').textContent, '/home/alice/thesis.tex');
+    // Without an estimate the bar is indeterminate.
+    main.emit ('progress', { id: 'p-1', progress: { files: 7, originalBytes: 0, compressedBytes: 0, deduplicatedBytes: 0, path: '/home', updatedAt: '2026-12-04T03:01:01Z' } });
+    assert.equal (doc.getElementById ('progress-bar').hasAttribute ('value'), false);
+    assert.equal (doc.getElementById ('progress-numbers').textContent, '7 files · 0 B read · 0 B new');
+    assert.equal (doc.getElementById ('output-stages').hidden, true);
+    main.emit ('job', { kind: 'backup', run: { ...live, state: 'warning', message: 'Backup operation finished', finishedAt: '2026-12-04T03:04:30Z',
+        stages: [{ name: 'create', startedAt: '2026-12-04T03:00:00Z', finishedAt: '2026-12-04T03:04:12Z', exitCode: 0 },
+            { name: 'prune', startedAt: '2026-12-04T03:04:12Z', finishedAt: '2026-12-04T03:04:15Z', exitCode: 1 },
+            { name: 'index', startedAt: '2026-12-04T03:04:15Z', finishedAt: '2026-12-04T03:04:27Z', exitCode: 0 }] } });
+    assert.equal (panel.hidden, true);
+    assert.equal (doc.getElementById ('output-stages').textContent, 'create 4m 12s · prune 3s (exit 1) · index 12s');
+});
+
+test ('the main page shows how far a running backup is', async t => {
+    const doc = await mainPage (t, { admin: false, backups: {}, scheduled: [], state: [], backupRuns: [
+        { id: 'a', backupId: 'web', destinationName: 'Local', state: 'running', message: 'Running: create archive', progress: { files: 120, percent: 42 } },
+        { id: 'b', backupId: 'mail', destinationName: 'Offsite', state: 'running', message: 'Running: create archive', progress: { files: 1234 } }] });
+    const runs = [...doc.querySelectorAll ('#backup-runs p')].map (row => row.textContent);
+    assert.match (runs.find (text => text.startsWith ('Local')), /Running: create archive — 42%/);
+    assert.match (runs.find (text => text.startsWith ('Offsite')), /Running: create archive — 1,234 files/);
 });

@@ -2,7 +2,7 @@ import { promises as fs } from 'node:fs';
 import path from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { managementSchema } from './management-schema';
-import type { ManagementDocument } from './management-schema';
+import type { ManagedUser, ManagementDocument } from './management-schema';
 import type { Config } from './types';
 
 export function configurationDirectory (): string {
@@ -11,6 +11,7 @@ export function configurationDirectory (): string {
 /** Atomic, serialized replacement. The in-memory snapshot changes only after rename succeeds. */
 export class ManagementStore {
     private pending: Promise<unknown> = Promise.resolve ();
+    private listeners = new Set<(revision: number) => void> ();
     private constructor (readonly filename: string, private document: ManagementDocument) {}
     static async open (directory: string, legacy?: Config): Promise<ManagementStore> {
         await fs.mkdir (directory, { recursive: true, mode: 0o700 });
@@ -30,6 +31,13 @@ export class ManagementStore {
         return new ManagementStore (filename, document);
     }
     snapshot (): ManagementDocument { return structuredClone (this.document); }
+    /** Called with the new revision after every saved change; returns the unsubscribe function. */
+    onChange (listener: (revision: number) => void): () => void {
+        this.listeners.add (listener);
+        return () => { this.listeners.delete (listener); };
+    }
+    /** The current account without copying the whole document (once per request); callers must not modify it. */
+    user (id: string): ManagedUser | undefined { return this.document.users.find (user => user.id === id); }
     async update (mutate: (draft: ManagementDocument) => void, expectedRevision?: number): Promise<ManagementDocument> {
         const operation = this.pending.catch (() => {}).then (async () => {
             if (expectedRevision !== undefined && expectedRevision !== this.document.revision) throw Object.assign (Error ('Configuration changed; reload before saving'), { status: 409 });
@@ -46,6 +54,9 @@ export class ManagementStore {
                 await fs.rename (temporary, this.filename);
                 this.document = validated;
             } finally { await fs.rm (temporary, { force: true }); }
+            for (const listener of this.listeners) {
+                try { listener (validated.revision); } catch (error) { console.error ('Configuration listener failed', error); }
+            }
             return this.snapshot ();
         });
         this.pending = operation;

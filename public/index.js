@@ -2,19 +2,57 @@ const html_root  = document.getElementById ('root');
 const html_state = document.getElementById ('state');
 var config = {};
 
+/* global apiJson, liveUpdates */
+// The newest snapshot of /api/status, kept current by events: restores and legacy lines oldest first.
+let activity = [], scheduled = [], backupRuns = [];
+/** Entries kept on the page between snapshots; finished backup runs shown. */
+const ACTIVITY_LIMIT = 200, RUN_LIMIT = 30;
+
 function fetch_status () {
-    fetch ('/api/status', { headers : { 'Content-Type': 'application/json', 'Accept': 'application/json' }, cache: "no-store"})
-    .then (res => { if (!res.ok) throw Error ('Authentication required or request failed'); return res.json(); })
+    return apiJson ('/api/status')
     .then (json => {
         update_backups (json.backups);
-        update_state   (json.state?.reverse());
         config = json.config;
         document.getElementById ('admin-nav').hidden = !json.admin;
-        update_scheduled (json.scheduled ?? [], json.backupRuns ?? []);
+        activity = json.state ?? []; scheduled = json.scheduled ?? []; backupRuns = json.backupRuns ?? [];
+        render ();
     }).catch (error => { html_root.textContent = error.message; });
 }
-window.onload = fetch_status;
-setInterval (fetch_status, 5000);
+function render () {
+    update_state (activity.slice ().reverse ());
+    update_scheduled (scheduled, backupRuns);
+}
+function upsert (list, item) {
+    const index = list.findIndex (entry => entry.id === item.id);
+    if (index >= 0) list[index] = item; else list.push (item);
+}
+liveUpdates ({
+    job: data => {
+        if (data.kind === 'restore') {
+            upsert (activity, data.restore);
+            activity.splice (0, Math.max (0, activity.length - ACTIVITY_LIMIT));
+        } else {
+            upsert (backupRuns, data.run);
+            backupRuns.sort ((a, b) => a.queuedAt < b.queuedAt ? -1 : a.queuedAt > b.queuedAt ? 1 : 0);
+            backupRuns.splice (0, Math.max (0, backupRuns.length - RUN_LIMIT));
+        }
+        render ();
+    },
+    progress: data => {
+        const run = backupRuns.find (entry => entry.id === data.id);
+        if (run) { run.progress = data.progress; render (); }
+    },
+    schedule: data => {
+        for (const backup of scheduled) if (backup.id in data.nextRuns) backup.nextRun = data.nextRuns[backup.id];
+        render ();
+    },
+    config: () => fetch_status (),
+    legacy: data => {
+        activity.push (data.entry);
+        activity.splice (0, Math.max (0, activity.length - ACTIVITY_LIMIT));
+        render ();
+    }
+}, fetch_status);
 
 function escapeHtml(x) {
     if (x == null) {
@@ -73,10 +111,7 @@ async function update_state (state) {
             if (!confirm ('Cancel this restore?')) return;
             button.disabled = true;
             try {
-                const response = await fetch ('/api/restores/' + encodeURIComponent (button.dataset.cancel) + '/cancel', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' });
-                const result = await response.json ();
-                if (!response.ok) throw Error (result.error);
-                fetch_status ();
+                await apiJson ('/api/restores/' + encodeURIComponent (button.dataset.cancel) + '/cancel', { method: 'POST', body: '{}' });
             } catch (error) { alert (error.message); button.disabled = false; }
         });
     }
@@ -94,10 +129,7 @@ function update_scheduled (backups, runs) {
                 if (!confirm ('Run ' + backup.name + ' now?')) return;
                 button.disabled = true;
                 try {
-                    const response = await fetch ('/api/admin/backups/' + encodeURIComponent (backup.id) + '/run', { method: 'POST', headers: { 'Content-Type': 'application/json', 'X-Borg-Admin': '1' }, body: '{}' });
-                    const result = await response.json ();
-                    if (!response.ok) throw Error (result.error);
-                    fetch_status ();
+                    await apiJson ('/api/admin/backups/' + encodeURIComponent (backup.id) + '/run', { method: 'POST', body: '{}' });
                 } catch (error) { alert (error.message); }
                 finally { button.disabled = false; }
             }); row.appendChild (button);
@@ -106,12 +138,13 @@ function update_scheduled (backups, runs) {
     }
     if (!backups.length) root.textContent = 'No scheduled backups available.';
     const log = document.getElementById ('backup-runs'); log.replaceChildren ();
-    for (const run of runs.slice ().reverse ().slice (0, 30)) {
+    for (const run of runs.slice ().reverse ().slice (0, RUN_LIMIT)) {
         const row = document.createElement ('p');
         const label = run.destinationName ? (run.sourceName ? run.sourceName + ' to ' : '') + run.destinationName : run.backupId;
         const since = run.state !== 'waiting' ? '' : (run.waitingSince ? ' (since ' + new Date (run.waitingSince).toLocaleTimeString () + ')' : '') +
             (run.retryAt ? ' — next attempt ' + new Date (run.retryAt).toLocaleTimeString () : '');
-        row.textContent = label + (run.origin === 'catch-up' ? ' (catch-up)' : '') + ': ' + (runStates[run.state] ?? run.state) + ' — ' + run.message + since + ' ';
+        const progress = run.state !== 'running' || !run.progress ? '' : ' — ' + (run.progress.percent === undefined ? run.progress.files.toLocaleString () + ' files' : run.progress.percent + '%');
+        row.textContent = label + (run.origin === 'catch-up' ? ' (catch-up)' : '') + ': ' + (runStates[run.state] ?? run.state) + ' — ' + run.message + progress + since + ' ';
         if (['queued', 'waiting'].includes (run.state)) row.className = 'waiting';
         // Missed and skipped slots never ran, so they have no log.
         if (run.archive) {
@@ -123,10 +156,7 @@ function update_scheduled (backups, runs) {
             cancel.addEventListener ('click', async () => {
                 cancel.disabled = true;
                 try {
-                    const response = await fetch ('/api/admin/runs/' + encodeURIComponent (run.id) + '/cancel', { method: 'POST', headers: { 'Content-Type': 'application/json', 'X-Borg-Admin': '1' }, body: '{}' });
-                    const result = await response.json ();
-                    if (!response.ok) throw Error (result.error);
-                    fetch_status ();
+                    await apiJson ('/api/admin/runs/' + encodeURIComponent (run.id) + '/cancel', { method: 'POST', body: '{}' });
                 } catch (error) { alert (error.message); }
                 finally { cancel.disabled = false; }
             }); row.appendChild (cancel);

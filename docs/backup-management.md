@@ -27,8 +27,8 @@ The primary files, relative to the server's working directory, are:
 | --- | --- |
 | `etc/server.json` | Ports, legacy restore trees, cache limits, history retention and client confirmation thresholds |
 | `etc/management.json` | Backup definitions, schedules, users, grants and repository/SSH credentials |
-| `var/state.db` | SQLite database: backup, initialization and restore jobs, scheduled-slot records and the audit log |
-| `log/backups/RUN_ID.log` | Detailed Borg/SSH output and JSON statistics, with configured passphrases redacted |
+| `var/state.db` | SQLite database: backup, initialization and restore jobs, scheduled-slot records, the audit log and web sessions |
+| `log/backups/RUN_ID.log` | Readable Borg/SSH output (one progress summary a minute) and JSON statistics, with configured passphrases redacted |
 | `log/HANDLE.log` | Output of a restore request (`borg extract --list`) |
 | `data/managed/ID-data-tree.bin` | Automatically generated restore index |
 
@@ -60,11 +60,46 @@ backups and gain no backup-run permissions. After import, user changes belong in
 the access page, not the legacy authentication object. Invalid JSON or an invalid
 management document stops startup instead of resetting permissions.
 
-Use HTTPS for deployments that are accessed over a network: the existing HTTP
-Basic authentication sends the browser's credentials on authenticated requests.
-The status endpoint, backup listings, and logs now require authentication and are
-filtered by permissions. Legacy extensions that accessed status anonymously must
-send credentials.
+Use HTTPS for deployments that are accessed over a network. The status endpoint,
+backup listings, and logs require authentication and are filtered by permissions.
+Legacy extensions that accessed status anonymously must send credentials.
+
+### Sign-in and sessions
+
+The web UI signs in at `/login.html`; every page goes there when it gets a 401 and
+returns to the page afterwards. **Sign out** is in the navigation of every page.
+A sign-in creates a session: the browser receives the cookie `borg_session`
+(`HttpOnly`, `SameSite=Strict`, `Path=/`, and `Secure` when served over HTTPS), and
+`var/state.db` stores only a SHA-256 hash of it with the user, times, client address
+and user agent. A session ends after `session_idle_minutes` without a request
+(default 480) and at the latest `session_max_days` after sign-in (default 7); the
+cookie itself lasts until the browser is closed. Disabling or deleting a user ends
+all of their sessions; a new password ends the user's other sessions.
+
+Scripts keep using HTTP Basic authentication on every request
+(`curl -u user:password https://host/api/status`). A successful Basic verification is
+remembered for five minutes. The API answers requests of the web UI (header
+`X-Requested-With: borg-webgui`) and event streams with a plain 401, so the browser
+never shows its own Basic-auth dialog.
+
+Failed sign-ins, by form or Basic authentication, are counted per user name and per
+client address in memory. From the fifth failure on, the next attempt must wait
+1, 2, 4, … seconds (at most a minute); earlier attempts get `429` with
+`Retry-After` without checking the password. `login_lockout_failures` failures
+(default 10) lock the user for `login_lockout_minutes` (default 15), also for the
+correct password and for scripts. Counters are forgotten after a restart or when
+no failure happened for the lockout period.
+
+| API | Purpose |
+| --- | --- |
+| `POST /api/session` `{ "user", "password" }` | Sign in; returns the user (ID, administrator flag, grants) |
+| `GET /api/session` | The signed-in user, or 401 |
+| `DELETE /api/session` `{}` | Sign out |
+
+Every write must be JSON and, when the browser sends an `Origin`, come from the same
+origin. Writes authenticated by the session cookie, and all `/api/admin` writes,
+also need the header `X-Requested-With: borg-webgui`, which other sites cannot send;
+the older `X-Borg-Admin: 1` is still accepted.
 
 ## Backup administration
 
@@ -108,7 +143,8 @@ repository address. A repository's SSH host key must already be trusted by the
 service account. Repository initialization is never automatic during a backup.
 
 In **Run history**, filter by destination or open a run to watch its output.
-The viewer updates every three seconds while visible and shows the last 64 KiB.
+The viewer shows the last 64 KiB and then follows the log as it is written
+(`GET /api/runs/RUN_ID/log/stream`, same permission as the log itself).
 Use **Download log** to read the complete file. History includes run status,
 timing, archive size, compressed and deduplicated bytes, and file count when
 Borg reports them. Summary statistics cover the loaded runs matching the current
@@ -148,6 +184,52 @@ Scheduled backups stop retrying at their next slot, restores after 12 hours.
 Cancelling a Borg process gives it 60 seconds to release its lock before it is
 killed, and `BORG_HOSTNAME_IS_UNIQUE=yes` lets Borg remove locks left by dead
 processes of this host.
+
+### Live updates
+
+The pages do not poll. They load their data once and then follow one
+Server-Sent-Events stream, `GET /api/events` (cookie or Basic authentication):
+
+| Event | Data | Sent to |
+| --- | --- | --- |
+| `job` | `{ kind, run }` for backups and initializations, `{ kind: "restore", restore }` for restores, after every change of state or message | Users who may run the destination, or see the restore |
+| `progress` | `{ id, progress }` of a running backup, at most once per second | Users who may run the destination |
+| `schedule` | `{ nextRuns }` when next run times change | Their destinations a user may browse or run |
+| `config` | `{ revision }` after every configuration change | Everyone |
+| `legacy` | `{ entry }`, a new line of `borg_backup_log` | Administrators |
+
+Permissions are checked for every event, with the user's current grants. A
+comment line every 25 seconds keeps proxies from closing the stream; the stream
+ends when its session ends. After a reconnect the page reloads its data, and it
+refreshes it every five minutes in case anything was missed. A reverse proxy must
+not buffer these responses (they carry `X-Accel-Buffering: no` for nginx).
+
+### Progress and stages
+
+`borg create` runs with `--log-json --progress` (locally and on the source host in
+pull mode; `--json` still delivers the final statistics). The server turns Borg's
+JSON lines into the run log as `HH:MM:SS LEVEL message` (UTC), and replaces the
+per-file progress by one summary line a minute and one at the end:
+
+```
+03:21:08 WARNING /srv/missing: [Errno 2] No such file or directory: '/srv/missing'
+03:22:08 1,214,331 files, 38.4 GB read, 2.1 GB new
+```
+
+A running backup has `progress`: `{ files, originalBytes, compressedBytes,
+deduplicatedBytes, path, updatedAt, expectedFiles?, percent? }`. `expectedFiles` is
+the file count of the destination's last successful backup and `percent` is
+`files / expectedFiles`, at most 99 — an estimate, not a promise. It is sent as a
+`progress` event (at most once a second), included in the run while it is active,
+and saved to the job every 30 seconds. Lock timeouts are recognized by Borg's
+`msgid` `LockTimeout` (plain text as a fallback).
+
+Each run records its `stages` (`{ name, startedAt, finishedAt, exitCode }`):
+`connect` (pull mode, until the source host's Borg reaches the repository),
+`create`, `prune`, `compact`, `index`, or `initialize`. The run output panel shows a
+progress bar, the numbers and the current path while the backup runs, and the
+stages with their durations once it has finished; the main page shows the
+percentage.
 
 ## Remote/pull mode
 
@@ -240,8 +322,9 @@ Open `/admin-access.html` to add/edit/remove users and repository credentials.
 New web passwords require at least twelve characters. A blank password or
 passphrase field retains an existing secret; a separate checkbox explicitly
 removes a stored repository passphrase. The browser clears secret fields after a
-successful save. All management writes require JSON, a same-origin check and a
-custom header. Revision numbers protect concurrent configuration edits.
+successful save. All management writes require JSON, a same-origin check and the
+`X-Requested-With: borg-webgui` header. Revision numbers protect concurrent
+configuration edits.
 
 Administrators can configure sources, repositories, credentials and arbitrary
 absolute paths available to the service account. This is a trusted operator role.
@@ -285,6 +368,9 @@ Entries record the time, the acting user, the action and its target:
 | `credential.save`, `credential.delete` | Created, whether the passphrase changed or is set, SSH key file path |
 | `backup.run`, `backup.cancel`, `initialize.run`, `initialize.cancel` | Job ID |
 | `restore.request`, `restore.cancel` | Job ID and handle; for requests the archive, number of paths and first path |
+| `session.login`, `session.logout` | Client address (sign-in only) |
+| `session.failed` | Client address and method (`password` or `basic`); user and target are the name that was tried |
+| `session.lockout` | Client address and the end of the lockout |
 
 Passwords, password hashes and passphrases are never recorded. Scheduled and
 catch-up runs are not user actions and appear only in the run history.

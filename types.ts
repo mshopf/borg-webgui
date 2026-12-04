@@ -28,6 +28,13 @@ export interface Config {
     lock_wait_seconds: number;
     /** Days of job history, schedule records and audit entries kept in var/state.db. */
     job_history_days: number;
+    /** A web session ends after this many minutes without a request ... */
+    session_idle_minutes: number;
+    /** ... and at the latest this many days after sign-in. */
+    session_max_days: number;
+    /** Failed sign-ins of one user before it is locked for `login_lockout_minutes`. */
+    login_lockout_failures: number;
+    login_lockout_minutes: number;
     client_config: ClientConfig;
     hook_preroutes?: (app: Express) => void;
     hook_postroutes?: (app: Express) => void;

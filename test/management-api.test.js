@@ -19,7 +19,7 @@ async function fixture (t, execute = async () => 0) {
     const store = await ManagementStore.open (path.join (dir, 'etc'), { auth: { admin: { pwd: legacyHash } } });
     const state = await StateStore.open (path.join (dir, 'var'));
     const service = new BackupService (store, state, execute);
-    const access = new AccessControl (store); const app = express ();
+    const access = new AccessControl (store, state); const app = express ();
     app.use (express.json ());
     app.use ('/api', (req, res, next) => { void access.authenticate (req, res, next).catch (next); });
     app.use ('/api', protectMutation);

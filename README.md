@@ -62,9 +62,9 @@ lockfile and both TypeScript aliases so building and linting stay reproducible.
 
 ## Scheduled backups and administration
 
-Use `npm run setup -- admin` to create the first administrator, then open **Manage backups** or **Credentials & access** from the main page. New deployments keep runtime settings in `etc/server.json` and backup definitions, credentials, schedules and access grants in `etc/management.json`. Existing `config.js` deployments remain readable and their users are imported once.
+Use `npm run setup -- admin` to create the first administrator, sign in at `/login.html` (every page leads there when no one is signed in), then open **Manage backups** or **Credentials & access** from the main page. Scripts keep using HTTP Basic authentication. New deployments keep runtime settings in `etc/server.json` and backup definitions, credentials, schedules and access grants in `etc/management.json`. Existing `config.js` deployments remain readable and their users are imported once.
 
-Configure shared source paths and separate destinations with their own schedules, credentials and retention. **Run history** shows live output, downloadable logs and per-destination statistics, including scheduled slots that were missed while the server was down or skipped while the previous run was still active. Jobs and an audit log of administrative actions and restore requests are kept in `var/state.db`; keep it with the server's persistent data.
+Configure shared source paths and separate destinations with their own schedules, credentials and retention. Pages update live from a server event stream instead of polling. **Run history** shows live output and progress (files, bytes, current path, an estimate from the previous backup), the stages of finished runs, downloadable logs and per-destination statistics, including scheduled slots that were missed while the server was down or skipped while the previous run was still active. Jobs and an audit log of administrative actions and restore requests are kept in `var/state.db`; keep it with the server's persistent data.
 
 See the [backup-management guide](docs/backup-management.md) for local/active and SSH pull modes, retention, exact scheduling, exclusion templates, account permissions, migration and operational details.
 
@@ -93,6 +93,10 @@ Basic configuration is contained in `config.js`. An example configuration `confi
   Seconds Borg waits for a repository lock held by a program outside this server (default 600)
 - `job_history_days`:\
   Days of backup/restore job history, schedule records and audit entries kept in `var/state.db` (default 400)
+- `session_idle_minutes`, `session_max_days`:\
+  A web sign-in ends after this many minutes without a request (default 480) and at the latest after this many days (default 7)
+- `login_lockout_failures`, `login_lockout_minutes`:\
+  Failed sign-ins of one user that lock it (default 10), and for how long (default 15 minutes)
 - `client_config`: Information sent to client for UI behavior
   - `max_restore_entries_trivial`: User has to explicitly confirm restoration when more files are to be restored
   - `max_restore_size_trivial`: User has to explicitly confirm restoration when larger data is to be restored
