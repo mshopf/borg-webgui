@@ -1,6 +1,6 @@
 import fs from 'node:fs';
 import { promises as fs_p } from 'node:fs';
-import type { Config, RestoreJob, StatusEntry } from './types';
+import type { Config, StatusEntry } from './types';
 
 const TAIL_BYTES = 1024 * 1024;
 
@@ -9,7 +9,8 @@ const TAIL_BYTES = 1024 * 1024;
  * rotation/truncation by inode and size, and never re-reads a file that was renamed in place.
  */
 export class LegacyLog {
-    readonly entries: (StatusEntry | RestoreJob)[] = [];
+    /** Newest last; `seen` (epoch ms) orders them among restore jobs. */
+    readonly entries: (StatusEntry & { seen: number })[] = [];
     private position = 0;
     private inode?: number;
     private reading = false;
@@ -25,15 +26,9 @@ export class LegacyLog {
     }
     close (): void { this.closed = true; this.watcher?.close (); }
 
-    /** Drop the oldest finished entries; waiting and running restores are never removed. */
-    trim (): void {
-        let excess = this.entries.length - this.config ().max_status_entries;
-        for (let index = 0; index < this.entries.length && excess > 0;) {
-            const item = this.entries[index];
-            if (item?.state === 'wait' || item?.state === 'run') { index++; continue; }
-            this.entries.splice (index, 1);
-            excess--;
-        }
+    private trim (): void {
+        const excess = this.entries.length - this.config ().max_status_entries;
+        if (excess > 0) this.entries.splice (0, excess);
     }
 
     private watch (): void {
@@ -81,7 +76,8 @@ export class LegacyLog {
             for (const line of buffer.toString ('utf8', 0, end).split ('\n')) {
                 if (line === '') continue;
                 const error = /ERR/.test (line);
-                this.entries.push ({ handle: null, state: error ? 'err' : 'backup', archive: 'system', short: error ? 'backup error' : 'backup done', info: line, tschedule: null, texecute: null, tfinish: null });
+                this.entries.push ({ id: null, handle: null, state: error ? 'err' : 'backup', archive: 'system', short: error ? 'backup error' : 'backup done', info: line,
+                    tschedule: null, texecute: null, tfinish: null, seen: Date.now () });
             }
             // Before the next await, so a status request never sees the untrimmed list.
             this.trim ();

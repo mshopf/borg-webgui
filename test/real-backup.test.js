@@ -8,6 +8,7 @@ const { promisify } = require ('node:util');
 const { ManagementStore } = require ('../dist/management-store');
 const { BackupService } = require ('../dist/backup-runtime');
 const { createBackupExecutor } = require ('../dist/backup-engine');
+const { StateStore } = require ('../dist/state-store');
 
 const borg = promisify (execFile);
 const version = spawnSync ('borg', ['--version'], { encoding: 'utf8' });
@@ -45,15 +46,19 @@ test ('Borg 1 writes independent archives and durable statistics for manual and 
             );
         });
         const directory = path.join (root, 'var');
-        const service = await BackupService.open (store, directory, createBackupExecutor ());
+        const state = await StateStore.open (directory);
+        const service = new BackupService (store, state, createBackupExecutor ());
         await service.enqueue ('primary');
         const due = new Date ('2026-11-25T03:00:05Z');
         await Promise.all ([service.tick (due), service.tick (due)]);
         await service.idle ();
-        const reopened = await BackupService.open (store, directory, createBackupExecutor ());
+        state.close ();
+        const reopenedState = await StateStore.open (directory);
+        const reopened = new BackupService (store, reopenedState, createBackupExecutor ());
         await reopened.tick (due);
         await reopened.idle ();
         const runs = reopened.runs ();
+        reopenedState.close ();
         assert.equal (runs.length, 4);
         for (const [id, repo, expectedFile] of [['primary', 'daily', 'first.txt'], ['offsite', 'source-a/sibling-repository/offsite', 'first.txt'], ['secondary', 'secondary', 'second.txt']]) {
             const run = runs.find (entry => entry.backupId === id);

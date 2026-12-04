@@ -12,7 +12,9 @@ export const scheduleSchema = z.strictObject ({
     timezone: timezone.default (() => Intl.DateTimeFormat ().resolvedOptions ().timeZone),
     times: z.array (z.string ().regex (/^(?:[01]\d|2[0-3]):[0-5]\d$/)).min (1).max (24).default (['03:00']),
     weekdays: z.array (z.number ().int ().min (1).max (7)).max (7).default ([1, 2, 3, 4, 5, 6, 7]),
-    monthdays: z.array (z.number ().int ().min (1).max (31)).max (31).default ([1])
+    monthdays: z.array (z.number ().int ().min (1).max (31)).max (31).default ([1]),
+    /** Run once at startup when the latest slot was missed less than this many hours ago. */
+    catchUpHours: z.number ().int ().min (0).max (48).default (0)
 }).refine (value => value.frequency !== 'weekly' || value.weekdays.length > 0, 'Choose at least one weekday')
     .refine (value => value.frequency !== 'monthly' || value.monthdays.length > 0, 'Choose at least one month day');
 const common = {
@@ -102,6 +104,12 @@ export type ManagementDocument = z.infer<typeof managementSchema>;
 export type AccessRight = 'browse' | 'restore' | 'run';
 export function allowed (user: ManagedUser, backup: string, right: AccessRight): boolean {
     return user.enabled && (user.admin || user.grants.some (grant => (grant.backup === backup || grant.backup === '*') && grant[right]));
+}
+/** Backups the user holds a right for, or null when it covers all of them (administrators, `*` grants). */
+export function permittedTargets (user: ManagedUser, right: AccessRight): string[] | null {
+    if (!user.enabled) return [];
+    if (user.admin || user.grants.some (grant => grant.backup === '*' && grant[right])) return null;
+    return user.grants.filter (grant => grant[right]).map (grant => grant.backup);
 }
 export function publicUser (user: ManagedUser): Omit<ManagedUser, 'passwordHash'> {
     return { id: user.id, enabled: user.enabled, admin: user.admin, grants: user.grants };

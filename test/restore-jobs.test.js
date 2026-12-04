@@ -1,0 +1,140 @@
+const { test } = require ('node:test');
+const assert = require ('node:assert/strict');
+const fs = require ('node:fs/promises');
+const os = require ('node:os');
+const path = require ('node:path');
+const express = require ('express');
+const argon2 = require ('argon2');
+const { ManagementStore } = require ('../dist/management-store');
+const { AccessControl, protectMutation } = require ('../dist/access-control');
+const { BackupService } = require ('../dist/backup-runtime');
+const { StateStore } = require ('../dist/state-store');
+const { RepositoryLocks } = require ('../dist/repository-lock');
+const { RestoreQueue } = require ('../dist/restore');
+const { restoreRoutes } = require ('../dist/http/restore');
+const { statusRoutes } = require ('../dist/http/status');
+const { logRoutes } = require ('../dist/http/logs');
+
+const delay = ms => new Promise (resolve => { setTimeout (resolve, ms); });
+// Generous: the whole suite runs in parallel, and each fake Borg is a Node process.
+async function until (predicate, what) {
+    for (const deadline = Date.now () + 15000; Date.now () < deadline; await delay (10)) if (await predicate ()) return;
+    throw Error ('Timed out waiting for ' + what);
+}
+
+test ('restore jobs are cancelled by permitted users, audited, and their logs stay readable after a restart', { timeout: 30000 }, async t => {
+    const dir = await fs.mkdtemp (path.join (os.tmpdir (), 'borg-restore-jobs-'));
+    const cwd = process.cwd (), previousPath = process.env.PATH;
+    process.chdir (dir);
+    t.after (async () => { process.chdir (cwd); process.env.PATH = previousPath; await fs.rm (dir, { recursive: true, force: true }); });
+    await fs.mkdir ('bin');
+    process.env.PATH = path.join (dir, 'bin') + path.delimiter + previousPath;
+    process.env.TEST_RESTORE_ROOT = dir;
+    // Extracts until it is terminated, and records that it was.
+    await fs.writeFile ('bin/borg', `#!/usr/bin/env node
+const fs = require('node:fs'), path = require('node:path');
+const args = process.argv.slice(2);
+const handle = path.basename(args[args.indexOf('--patterns-from') + 1]).slice('borg-restore-'.length, -'.patterns'.length);
+process.on('SIGTERM', () => { fs.writeFileSync(path.join(process.env.TEST_RESTORE_ROOT, 'terminated-' + handle), ''); process.exit(143); });
+fs.writeFileSync(path.join(process.env.TEST_RESTORE_ROOT, 'started-' + handle), '');
+console.log('extracting');
+setInterval(() => {}, 1000);
+`, { mode: 0o755 });
+
+    const password = 'restore-test-password';
+    const hash = await argon2.hash (password);
+    const store = await ManagementStore.open (path.join (dir, 'etc'));
+    const user = (id, grant) => ({ id, enabled: true, admin: id === 'admin', passwordHash: hash, grants: grant ? [{ backup: 'b', browse: true, restore: grant === 'restore', run: false }] : [] });
+    await store.update (draft => { draft.users.push (user ('admin'), user ('alice', 'restore'), user ('bob', 'restore'), user ('carol', 'browse')); });
+    const access = new AccessControl (store);
+    const locks = new RepositoryLocks ();
+    const trees = {
+        get: name => name === 'b' ? { archives: [null, '2026-12-01-030000'], restore: path.join (dir, 'restore'), borg_repo: '/repo/b' } : undefined,
+        entries: () => []
+    };
+    const config = () => ({ max_status_entries: 30, client_config: {} });
+    const serve = async state => {
+        const restores = new RestoreQueue (state, locks, { lockWaitSeconds: () => 1 });
+        const service = new BackupService (store, state, async () => 0);
+        const app = express ();
+        app.use (express.json ());
+        app.use (logRoutes ({ access, state }));
+        app.use ('/api', (req, res, next) => access.authenticate (req, res, next));
+        app.use ('/api', protectMutation);
+        app.use ('/api', restoreRoutes ({ access, config, restores, state, store, trees }));
+        app.use ('/api', statusRoutes ({ access, config, legacyLog: { entries: [] }, service, state, store, trees }));
+        app.use ((error, _req, res, _next) => { res.status (error.name === 'ZodError' ? 400 : error.status ?? 500).json ({ error: error.message }); });
+        const server = app.listen (0);
+        await new Promise (resolve => { server.once ('listening', resolve); });
+        const url = 'http://127.0.0.1:' + server.address ().port;
+        const close = async () => { await restores.stop (); server.closeAllConnections (); await new Promise (resolve => { server.close (resolve); }); };
+        t.after (close);
+        const call = (name, route, method = 'GET', body) => fetch (url + route, { method, headers: {
+            Authorization: 'Basic ' + Buffer.from (name + ':' + password).toString ('base64'), 'Content-Type': 'application/json'
+        }, body: body === undefined ? undefined : JSON.stringify (body) });
+        return { restores, call, close };
+    };
+    let state = await StateStore.open (path.join (dir, 'var'));
+    t.after (() => state.close ());
+    const { restores, call, close } = await serve (state);
+    const request = async (list = ['etc/hosts']) => {
+        const response = await call ('alice', '/api/restore/b', 'POST', { archive: '2026-12-01-030000', list });
+        assert.equal (response.status, 200);
+        return state.jobByHandle (await response.json ());
+    };
+    const cancel = (name, job) => call (name, '/api/restores/' + job.id + '/cancel', 'POST', {});
+
+    // A running restore and one queued behind it in the same repository.
+    const running = await request (['etc/hosts', 'etc/passwd']);
+    await until (() => fs.access ('started-' + running.handle).then (() => true, () => false), 'extract start');
+    const queued = await request ();
+    const status = async name => (await (await call (name, '/api/status')).json ()).state;
+    const aliceView = await status ('alice');
+    assert.deepEqual (aliceView.map (entry => [entry.handle, entry.state, entry.cancellable]), [[running.handle, 'run', true], [queued.handle, 'wait', true]]);
+    assert.equal (aliceView[1].info, 'Queued until restore ' + running.handle + ' (alice) has finished');
+    assert.deepEqual (await status ('carol'), []);
+
+    assert.equal ((await cancel ('carol', queued)).status, 403);
+    assert.equal ((await cancel ('bob', queued)).status, 200);
+    assert.equal (state.job (queued.id).state, 'cancelled');
+    assert.equal (state.job (queued.id).message, 'Cancelled before starting');
+
+    assert.equal ((await cancel ('alice', running)).status, 200);
+    await restores.idle ();
+    assert.equal (state.job (running.id).state, 'cancelled');
+    assert.ok (state.job (running.id).finishedAt);
+    await fs.access ('terminated-' + running.handle);
+    assert.match (await fs.readFile ('log/' + running.handle + '.log', 'utf8'), /Cancelled\n/);
+    assert.equal ((await cancel ('alice', running)).status, 409);
+    assert.equal ((await call ('alice', '/api/restores/' + running.id.replace (/^./, '0') + '/cancel', 'POST', {})).status, 404);
+    assert.equal ((await (await call ('alice', '/api/status')).json ()).state[0].state, 'cancelled');
+
+    // A restore waiting for its repository leaves the lock queue when cancelled.
+    const release = await locks.acquire ('/repo/b', 'exclusive', 'backup Web to Local array (create archive)');
+    const waiting = await request ();
+    await until (() => state.job (waiting.id).state === 'waiting', 'repository wait');
+    assert.match (state.job (waiting.id).message, /in use by backup Web to Local array/);
+    assert.equal ((await cancel ('admin', waiting)).status, 200);
+    await until (() => state.job (waiting.id).state === 'cancelled', 'cancellation');
+    assert.deepEqual (locks.state ('/repo/b').waiting, []);
+    release ();
+    await assert.rejects (fs.access ('started-' + waiting.handle));
+
+    const audit = state.auditEntries (undefined, 100);
+    assert.deepEqual (audit.map (entry => [entry.user, entry.action]), [['alice', 'restore.request'], ['alice', 'restore.request'],
+        ['bob', 'restore.cancel'], ['alice', 'restore.cancel'], ['alice', 'restore.request'], ['admin', 'restore.cancel']]);
+    assert.deepEqual (audit[0].detail, { job: running.id, handle: running.handle, archive: '2026-12-01-030000', paths: 2, firstPath: 'etc/hosts' });
+    assert.equal (audit[0].target, 'b');
+
+    // After a restart the saved job authorizes log access: the requester even without a grant, restore users, admins.
+    await close ();
+    state.close ();
+    state = await StateStore.open (path.join (dir, 'var'));
+    await store.update (draft => { draft.users.find (item => item.id === 'alice').grants = []; });
+    const restarted = await serve (state);
+    const log = name => restarted.call (name, '/log/' + running.handle + '.log');
+    for (const [name, expected] of [['alice', 200], ['bob', 200], ['admin', 200], ['carol', 403]]) assert.equal ((await log (name)).status, expected, name);
+    assert.match ((await log ('alice')).headers.get ('content-type'), /^text\/plain/);
+    assert.equal ((await restarted.call ('bob', '/log/0123abcd.log')).status, 403);
+    assert.equal ((await restarted.call ('admin', '/log/0123abcd.log')).status, 404);
+});

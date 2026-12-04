@@ -3,6 +3,8 @@
   "data": [],
   "max_cache_entries": 5000,
   "max_status_entries": 30,
+  "lock_wait_seconds": 600,
+  "job_history_days": 400,
   "client_config": {
     "max_restore_entries_trivial": 1000,
     "max_restore_size_trivial": 104857600

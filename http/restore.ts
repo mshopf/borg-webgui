@@ -1,14 +1,15 @@
 import express from 'express';
 import path from 'node:path';
-import crypto from 'node:crypto';
 import { z } from 'zod';
 import { credentialEnvironment } from '../backup-process';
 import { normalizeRepository } from '../backup-repository';
+import { mayAccessRestore, restoreJob } from '../restore';
 import type { AccessControl } from '../access-control';
 import type { ManagementStore } from '../management-store';
 import type { RestoreQueue } from '../restore';
+import type { StateStore } from '../state-store';
 import type { RestoreTrees } from '../trees';
-import type { Config, RestoreJob } from '../types';
+import type { Config } from '../types';
 
 // Paths become Borg pattern lines: a line break would inject another pattern.
 const restoreRequest = z.object ({
@@ -20,11 +21,12 @@ export interface RestoreDependencies {
     access: AccessControl;
     config: () => Config;
     restores: RestoreQueue;
+    state: StateStore;
     store: ManagementStore;
     trees: RestoreTrees;
 }
 
-export function restoreRoutes ({ access, config, restores, store, trees }: RestoreDependencies): express.Router {
+export function restoreRoutes ({ access, config, restores, state, store, trees }: RestoreDependencies): express.Router {
     const router = express.Router ();
     router.post ('/restore/:backup', (req, res) => {
         const user = access.require (req, req.params.backup, 'restore');
@@ -36,14 +38,23 @@ export function restoreRoutes ({ access, config, restores, store, trees }: Resto
         if (entry === undefined) return res.status (403).send (null);
         if (!entry.archives.includes (archive)) return res.status (404).send (null);
 
-        const job: RestoreJob = { backup: req.params.backup, archive, list, user: user.id, short: (list[0] ?? '').substring (0, 20) + '...',
-            handle: crypto.randomBytes (4).toString ('hex'), tschedule: Date.now (), texecute: null, tfinish: null, state: 'wait', info: 'queued' };
         const repository = entry.borg_repo ?? config ().borg_repo;
         const credential = store.snapshot ().credentials.find (item => item.id === entry.credentialId);
-        // Keep credential/environment snapshots out of the job that status/log JSON serializes.
-        restores.enqueue (job, { repository: repository ? normalizeRepository (repository) : undefined,
-            directory: path.resolve (entry.restore), args: [...entry.borg_args ?? []], env: credentialEnvironment (credential) });
+        // Repository, arguments and credential environment are fixed now; later edits cannot redirect the restore.
+        const job = restores.enqueue ({ backup: req.params.backup, archive, list, user: user.id, directory: path.resolve (entry.restore) },
+            { repository: repository ? normalizeRepository (repository) : undefined, args: [...entry.borg_args ?? []], env: credentialEnvironment (credential) });
+        state.audit (user.id, 'restore.request', req.params.backup, { job: job.id, handle: job.handle, archive, paths: list.length, firstPath: list[0] });
         return res.json (job.handle);
+    });
+    router.post ('/restores/:id/cancel', (req, res) => {
+        const user = access.principal (req);
+        z.strictObject ({}).parse (req.body);
+        const job = restoreJob (state.job (req.params.id));
+        if (!job) return res.status (404).json ({ error: 'Unknown restore' });
+        if (!mayAccessRestore (user, job)) return res.status (403).json ({ error: 'Access denied' });
+        if (!restores.cancel (job.id)) return res.status (409).json ({ error: 'Restore is not active' });
+        state.audit (user.id, 'restore.cancel', job.target, { job: job.id, handle: job.handle });
+        return res.json ({ cancelled: true });
     });
     return router;
 }

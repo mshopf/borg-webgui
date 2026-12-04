@@ -24,6 +24,11 @@ export function dueOccurrence (schedule: BackupSchedule, now: Date): Date | null
     const next = nextOccurrence (schedule, new Date (now.getTime () - 60000));
     return next.getTime () <= now.getTime () ? next : null;
 }
+/** Wall-clock time of a slot in its schedule's timezone, e.g. "03:00". */
+export function slotTime (schedule: BackupSchedule, slot: Date): string {
+    const local = Temporal.Instant.fromEpochMilliseconds (slot.getTime ()).toZonedDateTimeISO (schedule.timezone);
+    return String (local.hour).padStart (2, '0') + ':' + String (local.minute).padStart (2, '0');
+}
 export function archiveTimestamp (date: Date): string {
     return date.toISOString ().slice (0, 19).replace ('T', '-').replaceAll (':', '');
 }

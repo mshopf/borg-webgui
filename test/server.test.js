@@ -204,7 +204,9 @@ if (fs.existsSync(hold) && args.at(-1).includes(fs.readFileSync(hold, 'utf8'))) 
     await fs.appendFile (path.join (dir, 'borg.log'), Array.from ({ length: 40 }, (_, index) => 'legacy line ' + index + '\n').join (''));
     let legacyState = await statusUntil (state => state.some (item => item.info === 'legacy line 39'));
     assert.equal (legacyState.find (item => item.handle === queued).state, 'wait');
-    assert.ok (legacyState.length <= 20 + 2);
+    // Legacy lines are trimmed to max_status_entries; restore jobs are listed separately from the job store.
+    assert.equal (legacyState.filter (item => item.handle === null).length, 20);
+    assert.ok (legacyState.some (item => item.handle === blocker));
     // Rotation: the new file is read from its start, the old lines are not read again.
     await fs.rename (path.join (dir, 'borg.log'), path.join (dir, 'borg.log.1'));
     await fs.writeFile (path.join (dir, 'borg.log'), 'rotated line\n');

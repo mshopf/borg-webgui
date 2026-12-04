@@ -20,6 +20,11 @@ function number (value: unknown, label: string, fallback?: number): number {
     if (typeof value !== 'number' || !Number.isSafeInteger (value) || value < 0) throw Error (label + ' must be a nonnegative integer');
     return value;
 }
+function positive (value: unknown, label: string, fallback: number): number {
+    const result = number (value, label, fallback);
+    if (result < 1) throw Error (label + ' must be at least 1');
+    return result;
+}
 function port (value: unknown, label: string): number | undefined {
     if (value === undefined) return undefined;
     const result = number (value, label);
@@ -63,6 +68,7 @@ export function parseConfigValue (input: unknown): Config {
         max_cache_entries: number (value.max_cache_entries, 'max_cache_entries', 5000),
         max_status_entries: number (value.max_status_entries, 'max_status_entries', 30),
         lock_wait_seconds: number (value.lock_wait_seconds, 'lock_wait_seconds', 600),
+        job_history_days: positive (value.job_history_days, 'job_history_days', 400),
         client_config: {
             max_restore_entries_trivial: number (client.max_restore_entries_trivial, 'max_restore_entries_trivial', 1000),
             max_restore_size_trivial: number (client.max_restore_size_trivial, 'max_restore_size_trivial', 100 * 1024 * 1024)
@@ -126,7 +132,7 @@ export async function initializeJsonSettings (directory: string): Promise<Config
     }
     // A malformed, unreadable, or broken legacy deployment must never become defaults.
     const legacy = legacyExists ? readConfig () : undefined;
-    const settings = legacy ? serverSettings (legacy) : { httpPort: 8080, data: [], max_cache_entries: 5000, max_status_entries: 30, lock_wait_seconds: 600 };
+    const settings = legacy ? serverSettings (legacy) : { httpPort: 8080, data: [], max_cache_entries: 5000, max_status_entries: 30, lock_wait_seconds: 600, job_history_days: 400 };
     await fs.writeFile (filename, JSON.stringify (settings, null, 2) + '\n', { flag: 'wx', mode: 0o600 });
     return legacy;
 }
@@ -134,5 +140,5 @@ export async function initializeJsonSettings (directory: string): Promise<Config
 function serverSettings (config: Config): Omit<Config, 'auth' | 'hook_preroutes' | 'hook_postroutes' | 'hook_poststartup'> {
     const settings: Partial<Config> = { ...config };
     delete settings.auth; delete settings.hook_preroutes; delete settings.hook_postroutes; delete settings.hook_poststartup;
-    return { ...settings, data: config.data, max_cache_entries: config.max_cache_entries, max_status_entries: config.max_status_entries, lock_wait_seconds: config.lock_wait_seconds, client_config: config.client_config };
+    return { ...settings, data: config.data, max_cache_entries: config.max_cache_entries, max_status_entries: config.max_status_entries, lock_wait_seconds: config.lock_wait_seconds, job_history_days: config.job_history_days, client_config: config.client_config };
 }

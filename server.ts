@@ -15,6 +15,7 @@ import { RepositoryLocks } from './repository-lock';
 import { RestoreQueue } from './restore';
 import { RestoreTrees } from './trees';
 import { LegacyLog } from './legacy-log';
+import { StateStore } from './state-store';
 import { statusRoutes } from './http/status';
 import { browseRoutes } from './http/browse';
 import { restoreRoutes } from './http/restore';
@@ -23,9 +24,6 @@ import type { Config } from './types';
 
 function background (task: Promise<unknown>): void {
     void task.catch ((error: unknown) => { console.error (error); });
-}
-function memoryUsage (): void {
-    console.log ('Memory Usage: ' + process.memoryUsage ().heapUsed / (1024 * 1024) + ' MB');
 }
 function errorHandler (error: unknown, _req: Request, res: Response, next: NextFunction): void {
     if (error instanceof ZodError) { res.status (400).json ({ error: error.issues.map (issue => issue.path.join ('.') + ': ' + issue.message).join ('; ') }); return; }
@@ -78,9 +76,12 @@ async function main (): Promise<void> {
     const locks = new RepositoryLocks ();
     const lockWaitSeconds = () => config ().lock_wait_seconds;
     const trees = new RestoreTrees (() => store.snapshot ().backups);
-    const service = await BackupService.open (store, path.resolve ('var'), createBackupExecutor (() => trees.syncManaged (), { locks, lockWaitSeconds }));
+    // Jobs that were active when the server stopped become interrupted here.
+    const state = await StateStore.open (path.resolve ('var'));
+    const service = new BackupService (store, state, createBackupExecutor (() => trees.syncManaged (), { locks, lockWaitSeconds }),
+        { historyDays: () => config ().job_history_days });
     const legacyLog = new LegacyLog (config);
-    const restores = new RestoreQueue (legacyLog.entries, locks, { lockWaitSeconds, onSettled: () => { legacyLog.trim (); memoryUsage (); } });
+    const restores = new RestoreQueue (state, locks, { lockWaitSeconds });
     settings.watch ();
     legacyLog.start ();
     // Trees become browsable once loaded; the server answers meanwhile.
@@ -91,13 +92,14 @@ async function main (): Promise<void> {
     app.use (express.json ());
     app.use (express.urlencoded ({ extended: true }));
     app.use (express.static (path.join (__dirname, '..', 'public')));
-    app.use (logRoutes ({ access, legacyLog }));
+    app.use (logRoutes ({ access, state }));
     app.use ('/api/', access.authenticate);
     app.use ('/api/', protectMutation);
-    app.use ('/api/admin', managementRouter (store, service, access, () => trees.syncManaged (), () => config ().data.map (entry => path.basename (entry.file).replace (/-data-tree\.bin$/, ''))));
-    app.use ('/api', statusRoutes ({ access, config, legacyLog, service, store, trees }));
+    app.use ('/api/admin', managementRouter ({ store, service, access, state, onChanged: () => trees.syncManaged (),
+        legacyIds: () => config ().data.map (entry => path.basename (entry.file).replace (/-data-tree\.bin$/, '')) }));
+    app.use ('/api', statusRoutes ({ access, config, legacyLog, service, state, store, trees }));
     app.use ('/api', browseRoutes ({ access, config, trees }));
-    app.use ('/api', restoreRoutes ({ access, config, restores, store, trees }));
+    app.use ('/api', restoreRoutes ({ access, config, restores, state, store, trees }));
     app.use (errorHandler);
     config ().hook_postroutes?.(app);
 
@@ -114,8 +116,9 @@ async function main (): Promise<void> {
         background ((async () => {
             for (const server of servers) { server.close (); server.closeIdleConnections (); }
             settings.close (); legacyLog.close ();
-            await service.stop ();
+            await Promise.all ([service.stop (), restores.stop ()]);
             await trees.close ();
+            state.close ();
             process.exit (0);
         }) ());
     };

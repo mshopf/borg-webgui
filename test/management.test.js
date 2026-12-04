@@ -7,10 +7,12 @@ const { backupSchema, scheduleSchema, managementSchema, allowed, publicCredentia
 const { ManagementStore } = require ('../dist/management-store');
 const { nextOccurrence, dueOccurrence } = require ('../dist/backup-schedule');
 const { BackupService } = require ('../dist/backup-runtime');
+const { StateStore } = require ('../dist/state-store');
 const { effectiveExclusions } = require ('../dist/exclusion-templates');
 const hash = '$argon2id$test';
 const definition = extra => backupSchema.parse ({ id: 'host-root', name: 'Root', mode: 'local', repository: '/backup/repo', sources: ['/'], ...extra });
 const temporary = async t => { const dir = await fs.mkdtemp (path.join (os.tmpdir (), 'borg-managed-')); t.after (() => fs.rm (dir, { recursive: true, force: true })); return dir; };
+const openState = async (t, dir) => { const state = await StateStore.open (path.join (dir, 'var')); t.after (() => state.close ()); return state; };
 
 test ('backup schema defaults mirror scripts and reject unsafe definitions', () => {
     const backup = definition ({});
@@ -63,22 +65,16 @@ test ('scheduler persists claims, avoids duplicate runs and recovers interrupted
     const store = await ManagementStore.open (path.join (dir, 'etc'));
     await store.update (draft => { draft.backups.push (definition ({ enabled: true, schedule: { timezone: 'UTC', times: ['03:00'] } })); });
     let calls = 0;
-    const service = await BackupService.open (store, path.join (dir, 'var'), async () => { calls++; return 0; });
+    const service = new BackupService (store, await openState (t, dir), async () => { calls++; return 0; });
     const now = new Date ('2026-10-30T03:00:12Z');
     await Promise.all ([service.tick (now), service.tick (now)]);
     await service.idle ();
     assert.equal (calls, 1);
-    const restarted = await BackupService.open (store, path.join (dir, 'var'), async () => { calls++; return 0; });
+    const restarted = new BackupService (store, await openState (t, dir), async () => { calls++; return 0; });
     await restarted.tick (now); await restarted.idle ();
     assert.equal (calls, 1);
     await restarted.enqueue ('host-root'); await restarted.idle ();
     assert.equal (calls, 2);
-    const statePath = path.join (dir, 'var/backup-state.json');
-    const state = JSON.parse (await fs.readFile (statePath, 'utf8'));
-    state.runs[0].state = 'running';
-    await fs.writeFile (statePath, JSON.stringify (state));
-    const recovered = await BackupService.open (store, path.join (dir, 'var'), async () => 0);
-    assert.equal (recovered.runs ()[0].state, 'interrupted');
 });
 
 test ('service serializes work, rejects overlapping runs and can cancel queued work', async t => {
@@ -88,9 +84,9 @@ test ('service serializes work, rejects overlapping runs and can cancel queued w
     let release;
     const pending = new Promise (resolve => { release = resolve; });
     const calls = [];
-    const service = await BackupService.open (store, path.join (dir, 'var'), async backup => { calls.push (backup.id); await pending; return 1; });
+    const service = new BackupService (store, await openState (t, dir), async backup => { calls.push (backup.id); await pending; return 1; });
     const first = await service.enqueue ('host-root');
-    await assert.rejects (service.enqueue ('host-root'), /already/);
+    assert.throws (() => service.enqueue ('host-root'), /already/);
     const second = await service.enqueue ('other');
     await service.cancel (second.id);
     assert.equal (service.runs ().find (run => run.id === second.id).state, 'cancelled');
