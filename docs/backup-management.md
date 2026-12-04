@@ -61,8 +61,9 @@ backup listings, and logs require authentication and are filtered by permissions
 
 ### Sign-in and sessions
 
-The web UI signs in at `/login.html`; every page goes there when it gets a 401 and
-returns to the page afterwards. **Sign out** is in the navigation of every page.
+The web UI (`/`) shows its sign-in view whenever the server has no session for the
+browser and continues where it was afterwards; `/login.html?next=PAGE` leads there and
+back to `PAGE` after signing in. **Sign out** is in the user menu at the top right.
 A sign-in creates a session: the browser receives the cookie `borg_session`
 (`HttpOnly`, `SameSite=Strict`, `Path=/`, and `Secure` when served over HTTPS), and
 `var/state.db` stores only a SHA-256 hash of it with the user, times, client address
@@ -196,8 +197,8 @@ Borg:
   waiting, with the job it waits for (for example "Waiting for the repository; in
   use by backup Web to Local array (create archive)") and the time since when. It
   starts as soon as that step finishes, before the backup's prune step.
-- A backup that finds a restore running on its repository shows **Waiting** in the
-  run history and on the main page, with the restore it waits for.
+- A backup that finds a restore running on its repository shows **Waiting** in Jobs
+  and in the run history, with the restore it waits for.
 - Restores run one at a time per repository and in parallel across repositories;
   a queued restore names the restore ahead of it.
 - Queued backups name the run they are queued behind.
@@ -256,8 +257,9 @@ and saved to the job every 30 seconds. Lock timeouts are recognized by Borg's
 Each run records its `stages` (`{ name, startedAt, finishedAt, exitCode }`):
 `connect` (pull mode, until the source host's Borg reaches the repository),
 `create`, `prune`, `compact`, `index`, or `initialize`; an index refresh of an
-external source has only `index`. The main page shows the percentage while a backup
-runs.
+external source has only `index`. **Jobs** shows a running backup's progress bar,
+numbers and current path, the stages with their durations once it has finished,
+and the log followed live with a Warnings tab; the overview shows the percentage.
 
 ## Remote/pull mode
 
@@ -374,7 +376,20 @@ existed have no saved job and are available only to administrators.
 ### Exclusions
 
 A source's exclusions apply to all its destinations; a destination adds its own
-`extraPatterns`. ## Migration to configuration version 2
+`extraPatterns`.
+
+## Restores
+
+A restore request becomes a job. Restores run one at a time per repository and in
+parallel across repositories; each extracts into its own folder,
+`RESTORE_DIRECTORY/DESTINATION/ARCHIVE/USER-HANDLE`. **Cancel** in Jobs or in the
+restore tray (or `POST /api/jobs/JOB_ID/cancel`) is available to the requester,
+administrators and users with the restore level on the source. A queued restore, or
+one waiting for its repository, is cancelled at once and leaves the queue. A running
+`borg extract` receives SIGTERM and is killed after 60 seconds if it has not
+exited; files extracted so far stay in the restore folder.
+
+## Migration to configuration version 2
 
 The server migrates once at startup, before it reads `server.json`:
 

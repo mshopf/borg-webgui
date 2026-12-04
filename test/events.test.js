@@ -5,7 +5,6 @@ const os = require ('node:os');
 const path = require ('node:path');
 const express = require ('express');
 const argon2 = require ('argon2');
-const { JSDOM } = require ('jsdom');
 const { seed } = require ('./v2');
 const { ManagementStore } = require ('../dist/management-store');
 const { BackupService } = require ('../dist/backup-runtime');
@@ -14,7 +13,6 @@ const { AccessControl, protectMutation } = require ('../dist/access-control');
 const { EventBus } = require ('../dist/events');
 const { sessionRoutes } = require ('../dist/http/session');
 const { eventRoutes } = require ('../dist/http/events');
-const { installEventSource } = require ('./fake-event-source');
 
 const password = 'events-test-password';
 const delay = ms => new Promise (resolve => { setTimeout (resolve, ms); });
@@ -206,58 +204,3 @@ test ('the log stream sends the last 64 KiB, then appended text, and ends with t
     assert.deepEqual (ofType (missing, 'output'), [{ text: '', truncated: false, available: false }]);
 });
 
-test ('pages load a snapshot on every (re)connect and apply events that arrive meanwhile afterwards', async t => {
-    const dom = new JSDOM (await fs.readFile (require.resolve ('../public/index.html'), 'utf8'), { url: 'http://localhost/', runScripts: 'outside-only' });
-    t.after (() => dom.window.close ());
-    const Fake = installEventSource (dom.window);
-    const timers = [];
-    dom.window.setTimeout = (callback, ms) => { timers.push ({ callback, ms }); };
-    const intervals = [];
-    dom.window.setInterval = (_callback, ms) => { intervals.push (ms); };
-    let respond;
-    const requests = [];
-    dom.window.fetch = (url, options) => {
-        requests.push (url);
-        if (url === '/api/session') return Promise.resolve ({ ok: false, status: 401, json: async () => ({}) });
-        return new Promise (resolve => { respond = value => { resolve ({ ok: true, status: 200, json: async () => structuredClone (value) }); }; });
-    };
-    dom.window.eval (await fs.readFile (require.resolve ('../public/session.js'), 'utf8'));
-    dom.window.eval (await fs.readFile (require.resolve ('../public/index.js'), 'utf8'));
-    const settle = async () => { for (let i = 0; i < 20; i++) await new Promise (resolve => { setImmediate (resolve); }); };
-    const doc = dom.window.document;
-    const runs = () => [...doc.querySelectorAll ('#backup-runs p')].map (row => row.textContent);
-    const source = Fake.instances[0];
-    assert.equal (source.url, '/api/events');
-    assert.deepEqual (requests, []);
-    // No polling: only a slow safety refresh.
-    assert.deepEqual (intervals, [300000]);
-    source.open (); await settle ();
-    assert.deepEqual (requests, ['/api/status']);
-    const run = { id: 'r1', kind: 'backup', destinationId: 'web', destinationName: 'Local', state: 'running', message: 'Running', queuedAt: '2026-12-04T03:00:00Z', archive: 'web-1' };
-    // Arrives while the snapshot loads: applied after it, not overwritten by it.
-    source.emit ('job', { kind: 'backup', job: { ...run, state: 'done', message: 'Backup operation finished' } });
-    respond ({ admin: true, backups: {}, state: [], scheduled: [{ id: 'web', name: 'Local', enabled: true, nextRun: '2026-12-05T03:00:00Z', canRun: true }], backupRuns: [run] });
-    await settle ();
-    assert.match (runs ()[0], /^Local: Succeeded — Backup operation finished/);
-    source.emit ('job', { kind: 'restore', restore: { id: 'x', handle: 'abcd0001', state: 'run', archive: 'a', short: 'etc/...', info: 'running', tschedule: 1, texecute: 2, tfinish: null } });
-    const activity = [...doc.querySelectorAll ('#state li')].map (row => row.textContent);
-    assert.match (activity[0], /abcd0001/);
-    source.emit ('schedule', { nextRuns: { web: '2026-12-06T03:00:00Z' } });
-    assert.match (doc.getElementById ('scheduled').textContent, new RegExp (new Date ('2026-12-06T03:00:00Z').toLocaleString ().replace (/[.*+?^${}()|[\]\\]/g, '\\$&')));
-    // A dropped connection reconnects by itself and reloads the snapshot on open.
-    source.fail (false);
-    assert.equal (timers.length, 0);
-    source.open (); await settle ();
-    assert.equal (requests.filter (url => url === '/api/status').length, 2);
-    respond ({ admin: true, backups: {}, state: [], scheduled: [], backupRuns: [] });
-    await settle ();
-    assert.equal (doc.getElementById ('backup-runs').textContent, 'No backup runs yet.');
-    source.emit ('config', { changes: [] });
-    assert.equal (requests.filter (url => url === '/api/status').length, 3);
-    // A refused stream (signed out): the session check leads to the sign-in page; reconnect later.
-    source.fail ();
-    assert.equal (requests.at (-1), '/api/session');
-    assert.deepEqual (timers.map (timer => timer.ms), [5000]);
-    timers[0].callback ();
-    assert.equal (Fake.instances.length, 2);
-});

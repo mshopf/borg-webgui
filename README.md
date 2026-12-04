@@ -20,7 +20,7 @@ The icon is apparently public domain, origins unclear.
 
 # Setup
 
-borg-webgui is implemented as a TypeScript Node/Express server, a pure JavaScript client, and a Node based tool for incrementally writing the compressed data structure the express server works with. By working with out-of-core data structures it is designed to work with huge and lots of backup sets.
+borg-webgui is implemented as a TypeScript Node/Express server, a single-page web UI (TypeScript and Preact), and a Node based tool for incrementally writing the compressed data structure the express server works with. By working with out-of-core data structures it is designed to work with huge and lots of backup sets.
 
 
 ## Install, build, and check
@@ -49,6 +49,13 @@ npm run check        # typecheck, lint, build, and regression tests
 npm start            # build, then start server with source maps
 ```
 
+The web UI lives in `web/` (TypeScript with JSX, `tsconfig.web.json`). `npm run build`
+compiles it to `public/app/` and copies Preact to `public/vendor/` and the Archivo and
+IBM Plex Mono fonts (SIL Open Font License) to `public/fonts/`; the browser loads them
+from the server through an import map, without a bundler and without requests to
+other hosts. These three folders are generated and not committed. `npm run lint`
+checks the web code with the same typed rules as the server.
+
 The existing `node ./server.js` command still works after building. Compiled files
 and source maps live in `dist/`, which is not committed. The shared binary reader
 and tree-building CLI remain JavaScript; `dbuffer.d.ts` describes the binary
@@ -61,7 +68,7 @@ lockfile and both TypeScript aliases so building and linting stay reproducible.
 
 ## Scheduled backups and administration
 
-Use `npm run setup -- admin` to create the first administrator and sign in at `/login.html` (every page leads there when no one is signed in). Scripts keep using HTTP Basic authentication. Runtime settings live in `etc/server.json`; sources, repositories, credentials, schedules and users in `etc/management.json`, with passphrases in `etc/secrets/`.
+Use `npm run setup -- admin` to create the first administrator, open the server's address and sign in. Scripts keep using HTTP Basic authentication. Runtime settings live in `etc/server.json`; sources, repositories, credentials, schedules and users in `etc/management.json`, with passphrases in `etc/secrets/`.
 
 A **source** is what is backed up: local paths, paths on another host pulled over SSH, or archives written elsewhere (an *external* source, of which the server only keeps the restore index). Each source has one or more **destinations**, each with its own **repository**, schedule, retention and compression. Users get an access level per source: browse, restore or operate. Pages update live from a server event stream instead of polling. Jobs, missed or skipped schedule slots and an audit log of administrative actions and restore requests are kept in `var/state.db`; keep it with the server's persistent data.
 
@@ -76,7 +83,7 @@ See the [backup-management guide](docs/backup-management.md) for local and SSH p
 - `max_cache_entries`:\
   Maximum number of cache entries kept in server before purging
 - `max_status_entries`:\
-  Number of finished restores shown on the main page
+  Number of finished restores listed in the restore status (`/api/status`)
 - `lock_wait_seconds`:\
   Seconds Borg waits for a repository lock held by a program outside this server (default 600)
 - `job_history_days`:\
@@ -154,13 +161,49 @@ The server only requires a restart if `httpPort`, `httpsPort` or the server code
 
 # Client Usage
 
-borg-webgui offers two workflows in the **Browse** selector. **Files first** shows the combined history so you can find a deleted file and choose a suitable backup afterwards. **Backup first** lets you choose an individual backup before exploring only the files and directories present in it. Switching the view or backup clears the current selection.
+Open the server's address in a browser and sign in. The top bar leads to **Overview**,
+**Restore** and **Jobs**. The number of running jobs is shown on the right; the user
+menu has **Sign out**. Users who may not run backups start on Restore, and every user
+sees only the sources and jobs their access level allows. Addresses of the former
+pages, such as `/listing.html?backup=NAME`, lead to the corresponding view.
 
-The backup-first view retains directory expansion, selection checkboxes, partial selections, and the same restore confirmation. It omits per-file backup histories. Directories load on demand, with **Load more entries** for directories larger than 200 entries. Selecting a directory restores its entire contents from the selected backup, including children that have not been loaded. Selecting all currently displayed children only selects the entire directory when its last page has been loaded.
+## Restore
 
-Sizes use the latest indexed file metadata and maximum directory totals, as in the files-first view; these are estimates, not historical sizes. Symlink targets are omitted in backup-first mode because the index does not retain historical targets.
+Choose the source at the top left, and its destination when it has several. The table shows one folder; click a
+folder name to show it (the path above the title leads back), or the triangle to
+expand it in place. **All versions** shows every file and folder that ever existed in
+any backup; **One backup** shows only what a single backup contains, page by page for
+large folders (**Load more entries**).
 
-New or rewritten data trees use the indexed `bOt1` format. Older `bOt0` files remain readable, but backup-first browsing needs to scan immediate children in those files. Upgrade once, without accessing Borg, using:
+The right column is the archive timeline. The ruler at the top has one tick per backup,
+oldest on the left; shading marks where backups are daily, weekly or monthly. Each
+row shows when its entry existed: a file's versions alternate between two shades,
+folders are grey. A line marks the **pinned backup**: click the ruler or a bar, use the
+arrow keys on the focused ruler, or **◀ ▶**. Entries that are not in the pinned backup
+are dimmed and tagged "Not in this backup"; entries removed later are tagged "Deleted
+after DATE". **Hide missing entries** hides the dimmed ones. In one-backup mode the
+pinned backup is the one shown.
+
+Tick the files and folders to restore. A ticked folder restores all of it, including
+entries that are not loaded. A partly ticked folder (a dash) has some ticked entries
+below it. In one-backup mode, ticking every loaded entry of a large folder ticks the
+folder only once its last page is loaded. Switching between the two modes, or to
+another backup, keeps the ticked entries that exist there and says how many do not.
+
+The tray at the bottom summarises the selection with upper bounds for the number of
+files and their size. In all-versions mode, **from** lists the backups that hold all
+selected entries; consecutive backups in which nothing selected changed form one
+choice, and you have to choose one. In one-backup mode the pinned backup is used.
+Large restores (see `client_config`) ask for confirmation. After **Restore**, the tray
+follows the restore job: why it waits, where it wrote the files, and a link to it in
+Jobs.
+
+> [!IMPORTANT]
+> Humans consider dates, when they worked on a file, not when a backup is done. As backups are typically done during the night, often past midnight, all backups performed between 12am and 6am are considered to contain the state of the previous date and displayed accordingly. Tooltips and the pinned backup show the true backup times and dates.
+
+The restored entries appear within the source's restore directory in `DESTINATION/DATE-TIME/USER-REQUEST`, for example `fileserver-local/2024-05-02-031500/alice-3fa94c1e/` (external sources, such as migrated legacy trees, leave out the `DESTINATION` level). Every restore request gets its own folder, so two restores from the same backup never overwrite each other. The restore job shows the full path. It is up to the administrator to [remove leftover restoration directories](#Cleanup-restore-directories).
+
+Sizes use the latest indexed file metadata and maximum directory totals; they are estimates, not historical sizes. One-backup mode needs the indexed `bOt1` tree format; older `bOt0` files remain readable but are scanned. Upgrade once, without accessing Borg, using:
 
 ```Shell
 node ./tree.js -i server-data-tree.bin
@@ -168,32 +211,22 @@ node ./tree.js -i server-data-tree.bin
 
 Back up the data tree before upgrading if you need to run an older server: older releases cannot read `bOt1`. Normal archive additions/removals also upgrade the format automatically. See [INTERNALS.txt](INTERNALS.txt) for index storage and query costs.
 
+## Jobs
 
-## Initial view
+Jobs lists backups, index refreshes, repository initializations and restores, the
+active ones first, then by day. Filter by kind or show only problems (failures,
+warnings, missed or skipped runs, timeouts). A job's page shows its state and why it waits, the stages
+with their durations, a running backup's progress (files, sizes, rate, current path,
+and a percentage estimated from the previous backup), and the log, followed live
+while the backup runs, with a **Warnings** tab and **Download log**. **Cancel** stops a
+queued, waiting or running job. Below a backup, the durations of the destination's
+last 30 runs are drawn as bars coloured by result.
 
-After surfing to the configured entry page a list of backup configurations and an event log is presented. Clicking on an event log displays the according log file. Clicking on a backup configuration enters the file/directory selection mode. For those actions, valid credentials have to be entered.
+## Overview
 
-## File/directory selection mode
-
-The action bar contains a `Restore` button that is grayed out as long as no entries are selected for restoration. It contains a backup selector and shows the number of elements and total size of the upcoming restore process. When a big restore process shall be activated, it has to be confirmed explicitly.
-
-Beneath that is a typical tree view of the backed up data. All directories and files that ever existed in the backup are shown, all at once. That is, if a directory `alice` is renamed to `bob`, both will show up. The former will only exist in older backups, the later only in newer. To the right a (shortened) list of available backups is presented. Whenever an entry is unchanged in several backups, those are merged into one item and shown with the oldest date (e.g. `30.3.2020(32)`). Tooltips show the exact times and dates of the backups.
-
-Clicking on the triangle icon or the name will open/close directories.\
-Clicking on the square or the backup dates will select according directory or file for recovery.\
-Half-filled squares on directories indicate that some but not all of the elements beneath are selected.
-
-If all entries of an directory are selected, the system considers this as an request to reconstruct the directory of the selected date as-is. In that case, only files that were actually present in that backup are reconstructed. That is typically what users want.
-
-If too many entries are selected (e.g. all but one in a large directory), chances are that there is not a single backup, in which all selected entries exist. That happens e.g. when you select a large directory, and deselect a single entry of it afterwards.
-
-> [!IMPORTANT]
-> Humans consider dates, when they worked on a file, not when a backup is done. As backups are typically done during the night, often past midnight, all backups performed between 12am and 6am are considered to contain the state of the previous date and displayed accordingly. Tooltips reveal the true backup times and dates.
-
-After selecting the wanted items, one should select the backup date that should be used for restoration and start the process. Back on the entry page the restoration process will show up in the event log, where the requester (and administrators or other users allowed to restore from that backup) can cancel it while it is queued or running.
-
-When the process is finished, the restored entries will show up within the source's restore directory in `DESTINATION/DATE-TIME/USER-REQUEST`, for example `fileserver-local/2024-05-02-031500/alice-3fa94c1e/` (external sources, such as migrated legacy trees, leave out the `DESTINATION` level, as before). Every restore request gets its own folder, so two restores from the same backup never overwrite each other. The entry in the event log shows the full path. It is up to the administrator to [remove leftover restoration directories](#Cleanup-restore-directories).
-
+The overview lists the destinations of the sources you may browse with their last
+result, the last 30 days, the next scheduled run and the number of archives, with
+**Run now** (or **Watch** while one runs) and **Browse**, followed by the latest jobs.
 
 # Bugs, Testing, Limitations, Contributions
 
