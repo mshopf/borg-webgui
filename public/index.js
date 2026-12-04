@@ -38,16 +38,23 @@ async function update_state (state) {
     var html = '<ul>';
     for (const e of state) {
         var info = escapeHtml (e.info);
-        if (e.texecute) {
+        // A restore can wait for a backup of the same repository or for a lock held by another program.
+        if (e.twait) {
+            info += ' - Waiting since ' + (new Date (e.twait) .toLocaleTimeString());
+        }
+        if (e.tretry) {
+            info += ' - Next attempt ' + (new Date (e.tretry) .toLocaleTimeString());
+        }
+        if (e.texecute && !e.twait) {
             info += ' - Started ' + (new Date (e.texecute) .toLocaleTimeString());
-        } else if (e.tschedule) {
-            info += ' - Scheduled ' + (new Date (e.tschedule) .toLocaleString());
+        } else if (e.tschedule && !e.texecute) {
+            info += ' - Requested ' + (new Date (e.tschedule) .toLocaleString());
         }
         if (e.tfinish) {
             info += ' - Finished ' + (new Date (e.tfinish) .toLocaleTimeString());
         }
 
-        html += `<li><div class="entry ${escapeHtml(e.state)}">${info}</div><div class=path><div>`;
+        html += `<li><div class="entry ${e.twait ? 'waiting' : escapeHtml(e.state)}" title="${info}">${info}</div><div class=path><div>`;
         if (e.handle != null) {
             html += `<a href="log/${escapeHtml(e.handle)}.log"><b>${escapeHtml(e.handle)}</b></a> `;
         }
@@ -59,6 +66,7 @@ async function update_state (state) {
     html_state.innerHTML = html+'</ul>';
 }
 
+const runStates = { queued: 'Queued', waiting: 'Waiting', running: 'Running', done: 'Succeeded', warning: 'Warning', error: 'Failed', cancelled: 'Cancelled', interrupted: 'Interrupted', skipped: 'Skipped' };
 function update_scheduled (backups, runs) {
     const root = document.getElementById ('scheduled'); root.replaceChildren ();
     for (const backup of backups) {
@@ -84,9 +92,13 @@ function update_scheduled (backups, runs) {
     const log = document.getElementById ('backup-runs'); log.replaceChildren ();
     for (const run of runs.slice ().reverse ().slice (0, 30)) {
         const row = document.createElement ('p');
-        row.textContent = run.backupId + ': ' + run.state + ' — ' + run.message + ' ';
+        const label = run.destinationName ? (run.sourceName ? run.sourceName + ' to ' : '') + run.destinationName : run.backupId;
+        const since = run.state !== 'waiting' ? '' : (run.waitingSince ? ' (since ' + new Date (run.waitingSince).toLocaleTimeString () + ')' : '') +
+            (run.retryAt ? ' — next attempt ' + new Date (run.retryAt).toLocaleTimeString () : '');
+        row.textContent = label + ': ' + (runStates[run.state] ?? run.state) + ' — ' + run.message + since + ' ';
+        if (['queued', 'waiting'].includes (run.state)) row.className = 'waiting';
         const link = document.createElement ('a'); link.textContent = 'Log'; link.href = '/api/admin/runs/' + encodeURIComponent (run.id) + '/log'; row.appendChild (link); log.appendChild (row);
-        if (['queued', 'running'].includes (run.state)) {
+        if (['queued', 'waiting', 'running'].includes (run.state)) {
             const cancel = document.createElement ('button'); cancel.type = 'button'; cancel.textContent = 'Cancel';
             cancel.addEventListener ('click', async () => {
                 cancel.disabled = true;

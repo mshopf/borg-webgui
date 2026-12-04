@@ -79,3 +79,42 @@ test ('Borg 1 writes independent archives and durable statistics for manual and 
         await fs.rm (root, { recursive: true, force: true });
     }
 });
+
+test ('Borg 1 lock timeouts from an outside program are recognized, attributed and retried', {
+    skip: hasBorg1 ? false : 'Borg 1 is required for the real repository test', timeout: 60000
+}, async () => {
+    const { randomUUID } = require ('node:crypto');
+    const { spawn } = require ('node:child_process');
+    const { backupSchema } = require ('../dist/management-schema');
+    const root = await fs.mkdtemp (path.join (os.tmpdir (), 'borg-real-lock-'));
+    const cwd = process.cwd ();
+    const previous = process.env;
+    process.chdir (root);
+    process.env = { ...previous, BORG_BASE_DIR: root, BORG_CACHE_DIR: path.join (root, 'cache') };
+    try {
+        await fs.mkdir ('source');
+        await fs.writeFile ('source/file.txt', 'content\n');
+        const repository = path.join (root, 'repo');
+        await borg ('borg', ['init', '--encryption=none', repository]);
+        // Another program holds Borg's exclusive lock for two seconds.
+        const holder = spawn ('borg', ['with-lock', repository, 'sleep', '2'], { stdio: 'ignore', env: process.env });
+        const holderExited = new Promise (resolve => { holder.once ('exit', resolve); });
+        for (let i = 0; i < 100 && !(await fs.stat (path.join (repository, 'lock.roster')).catch (() => null)); i++) await new Promise (resolve => { setTimeout (resolve, 20); });
+        const reports = [];
+        const execute = createBackupExecutor (undefined, { lockWaitSeconds: () => 1, retryDelaysMs: [1500] });
+        const backup = backupSchema.parse ({ id: 'lock', name: 'Lock', mode: 'local', repository, sources: [path.join (root, 'source')], templates: [], index: false });
+        const run = { id: randomUUID (), backupId: 'lock', archive: 'lock-2026-12-03-030000', action: 'backup', origin: 'manual', state: 'running', queuedAt: new Date ().toISOString (), message: 'Running' };
+        assert.equal (await execute (backup, undefined, run, new AbortController ().signal, { report: update => { reports.push (update); } }), 0);
+        await holderExited;
+        const waiting = reports.find (update => update.state === 'waiting');
+        assert.ok (waiting, 'the run reported waiting for the outside lock');
+        assert.match (waiting.message, /locked by a program outside this server \(exclusive lock held by .+ process \d+\)/);
+        assert.ok (Date.parse (waiting.retryAt) > Date.parse (waiting.waitingSince));
+        const { stdout } = await borg ('borg', ['list', '--short', repository]);
+        assert.deepEqual (stdout.trim ().split ('\n'), ['lock-2026-12-03-030000']);
+    } finally {
+        process.chdir (cwd);
+        process.env = previous;
+        await fs.rm (root, { recursive: true, force: true });
+    }
+});

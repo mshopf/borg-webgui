@@ -32,7 +32,8 @@ process.stderr.write('diagnostic entry\\n');
 const marker = path.join(process.env.BORG_TEST_ROOT, 'fail-next');
 if (fs.existsSync(marker)) { fs.unlinkSync(marker); process.exitCode = 2; }
 const hold = path.join(process.env.BORG_TEST_ROOT, 'hold-restores');
-if (fs.existsSync(hold)) {
+// The marker holds restores whose repository argument contains its text (all, if empty).
+if (fs.existsSync(hold) && args.at(-1).includes(fs.readFileSync(hold, 'utf8'))) {
   fs.writeFileSync(path.join(process.env.BORG_TEST_ROOT, 'restore-blocked'), '');
   const timer = setInterval(() => { if (!fs.existsSync(hold)) clearInterval(timer); }, 10);
 }
@@ -172,15 +173,21 @@ if (fs.existsSync(hold)) {
     snapshotConfig = await (await request ('/api/admin/configuration')).json ();
     const snapshotBackup = { ...snapshotConfig.backups[0], repository: './repo-a', restoreDirectory: './snapshots-a', credentialId: 'snapshot' };
     assert.equal ((await adminWrite ('/backups/constructor', { revision: snapshotConfig.revision, backup: snapshotBackup })).status, 200);
-    await fs.writeFile (path.join (dir, 'hold-restores'), '');
+    await fs.writeFile (path.join (dir, 'hold-restores'), 'repo-a');
     const blocked = new Promise (resolve => {
         const watcher = require ('node:fs').watch (dir, (_event, filename) => { if (filename === 'restore-blocked') { watcher.close (); resolve (); } });
     });
-    const blocker = await (await post ({ archive: '2024-01-01-120000', list: ['dir/file'] })).json ();
+    // Restores of one repository run one after another; the blocker keeps the second one waiting.
+    const postConstructor = async () => (await fetch (url + '/api/restore/constructor', { method: 'POST', headers: { ...headers, 'Content-Type': 'application/json' }, body: JSON.stringify ({ archive: '2024-01-01-120000', list: ['dir/file'] }) })).json ();
+    const blocker = await postConstructor ();
     await blocked;
-    const queued = await (await fetch (url + '/api/restore/constructor', { method: 'POST', headers: { ...headers, 'Content-Type': 'application/json' }, body: JSON.stringify ({ archive: '2024-01-01-120000', list: ['dir/file'] }) })).json ();
+    const queued = await postConstructor ();
     const queuedStatus = await (await fetch (url + '/api/status', { headers })).json ();
     assert.equal (queuedStatus.state.find (item => item.handle === queued).state, 'wait');
+    assert.equal (queuedStatus.state.find (item => item.handle === queued).info, 'Queued until restore ' + blocker + ' (test) has finished');
+    // A restore from another repository does not wait for that lane.
+    const parallel = await (await post ({ archive: '2024-01-01-120000', list: ['dir/file'] })).json ();
+    await waitForOutput ('Finished restore process ' + parallel);
     // Many legacy log lines while a restore waits must neither drop it nor stall the server.
     const statusUntil = async predicate => {
         for (let attempt = 0; attempt < 200; attempt++) {

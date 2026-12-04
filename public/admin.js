@@ -54,7 +54,7 @@ let watchVersion = 0;
 let view = 'sources';
 let polling = false;
 
-const runActive = run => run.state === 'queued' || run.state === 'running';
+const runActive = run => run.state === 'queued' || run.state === 'waiting' || run.state === 'running';
 const sourceKey = backup => backup.sourceId ?? backup.id;
 const historyPageSize = 12;
 const backupForm = () => document.getElementById ('backup-form');
@@ -269,7 +269,7 @@ function duration (run) {
     return seconds >= 60 ? Math.floor (seconds / 60) + 'm ' + (seconds % 60) + 's' : seconds + 's';
 }
 function runState (state) {
-    return ({ done: 'Succeeded', error: 'Failed', warning: 'Warning', queued: 'Queued', running: 'Running', cancelled: 'Cancelled', interrupted: 'Interrupted' })[state] ?? state;
+    return ({ done: 'Succeeded', error: 'Failed', warning: 'Warning', queued: 'Queued', waiting: 'Waiting', running: 'Running', cancelled: 'Cancelled', interrupted: 'Interrupted', skipped: 'Skipped' })[state] ?? state;
 }
 function renderHistory () {
     const destination = document.getElementById ('history-filter').value;
@@ -297,6 +297,11 @@ function renderHistory () {
             element ('small', run.action === 'initialize' ? 'Repository initialization' : run.origin === 'scheduled' ? 'Scheduled' : 'Manual', time);
             const state = element ('td', undefined, row);
             element ('span', runState (run.state), state, { className: 'status ' + run.state, title: run.message });
+            // Delayed runs say why, without hovering: which job holds the repository, or what is ahead in the queue.
+            if (run.state === 'queued' || run.state === 'waiting' || run.state === 'skipped') {
+                element ('small', run.message + (run.state === 'waiting' && run.waitingSince ? ', since ' + stamp (run.waitingSince) : '') +
+                    (run.state === 'waiting' && run.retryAt ? '; next attempt ' + stamp (run.retryAt) : ''), state, { className: 'reason' });
+            }
             element ('td', duration (run), row);
             const stats = element ('td', bytes (run.statistics?.originalBytes), row);
             if (run.statistics?.files !== undefined) element ('small', run.statistics.files.toLocaleString () + ' files', stats);
@@ -354,6 +359,8 @@ async function updateOutput () {
     const status = document.getElementById ('output-status');
     const state = runState (run.state);
     status.textContent = run.message === state ? state : state + ' · ' + run.message;
+    if (run.state === 'waiting' && run.waitingSince) status.textContent += ' · since ' + stamp (run.waitingSince);
+    if (run.state === 'waiting' && run.retryAt) status.textContent += ' · next attempt ' + stamp (run.retryAt);
     const output = await request (url + '/output');
     if (version !== watchVersion) return;
     const log = document.getElementById ('log-text');

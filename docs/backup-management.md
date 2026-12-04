@@ -107,8 +107,37 @@ current filter. The UI shows the most recent 500 run records and their logs.
 Older log files remain on disk for archival or retention.
 
 Exit code 1 appears as a warning. A failed run leaves other queued destinations
-eligible to run. The server executes one destination at a time and uses
-`--lock-wait 60` to coordinate with restores or external Borg clients.
+eligible to run. The server executes one destination at a time.
+
+### Repository locks and waiting jobs
+
+Borg allows one writer (create, prune, compact, init) or several readers (restore,
+`borg list` for the restore index) per repository. The server coordinates all Borg
+processes it starts itself, so they wait for each other instead of failing inside
+Borg:
+
+- A restore requested while a backup writes to the same repository is shown as
+  waiting, with the job it waits for (for example "Waiting for the repository; in
+  use by backup Web to Local array (create archive)") and the time since when. It
+  starts as soon as that step finishes, before the backup's prune step.
+- A backup that finds a restore running on its repository shows **Waiting** in the
+  run history and on the main page, with the restore it waits for.
+- Restores run one at a time per repository and in parallel across repositories;
+  a queued restore names the restore ahead of it.
+- Queued backups name the run they are queued behind.
+- The backup timeout counts from the moment the run holds its repository.
+- A scheduled run that is still waiting when its next slot is due is recorded as
+  **Skipped** instead of piling up.
+
+Borg's own lock wait (`lock_wait_seconds` in `server.json`, default 600) then only
+covers programs outside this server, such as another host writing to a shared
+repository or an administrator running `borg` by hand. When Borg reports such a
+lock, the job waits and retries after 1, 2, 5 and then every 10 minutes, and names
+the holder from the repository's `lock.roster` when the repository is a local path.
+Scheduled backups stop retrying at their next slot, restores after 12 hours.
+Cancelling a Borg process gives it 60 seconds to release its lock before it is
+killed, and `BORG_HOSTNAME_IS_UNIQUE=yes` lets Borg remove locks left by dead
+processes of this host.
 
 ## Remote/pull mode
 
@@ -166,7 +195,7 @@ also snapshot their repository, destination, arguments and credential environmen
 when accepted, so later edits cannot redirect queued restores. Another run of the
 same definition is rejected until the queued/running operation finishes or is
 cancelled. Different backups queue behind each other. The per-backup timeout
-starts when execution begins. On restart, formerly queued/running entries become
+starts when the run first holds its repository. On restart, formerly queued/running entries become
 `interrupted`; inspect the repository before retrying. The service does not break
 Borg locks or assume that an interrupted archive is complete.
 

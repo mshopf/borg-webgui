@@ -6,11 +6,7 @@ import https from 'node:https';
 import path from 'node:path';
 import fs from 'node:fs';
 import { promises as fs_p } from 'node:fs';
-import { promises as stream_p } from 'node:stream';
-import cp from 'node:child_process';
 import crypto from 'node:crypto';
-import os from 'node:os';
-import byline from 'byline';
 import DBuffer from './dbuffer';
 import { withTree, browseArchive, browseFiles } from './archive-browse';
 import { readConfig, configurationFile } from './config';
@@ -20,6 +16,8 @@ import { managementRouter } from './management-api';
 import { BackupService } from './backup-runtime';
 import { createBackupExecutor, treeFile } from './backup-engine';
 import { credentialEnvironment } from './backup-process';
+import { RepositoryLocks } from './repository-lock';
+import { RestoreQueue } from './restore';
 import { allowed } from './management-schema';
 import { indexMatchesRepository } from './backup-index';
 import { normalizeRepository } from './backup-repository';
@@ -39,13 +37,19 @@ async function main (): Promise<void> {
 const app      = express ();
 const trees = Object.create (null) as Record<string, TreeEntry>;
 const queue: (StatusEntry | RestoreJob)[] = [];
-const restoreContexts = new WeakMap<RestoreJob, { repository?: string; directory: string; args: string[]; env: NodeJS.ProcessEnv }> ();
 
 let config = readConfig ();
 const store = await ManagementStore.open (configurationDirectory (), config);
 const access = new AccessControl (store);
 const managedTrees = new Set<string> ();
-const service = await BackupService.open (store, path.resolve ('var'), createBackupExecutor (async () => { await syncManagedTrees (); }));
+// One lock table for every Borg process this server starts: backups, index refreshes and restores.
+const locks = new RepositoryLocks ();
+const lockWaitSeconds = () => config.lock_wait_seconds;
+const service = await BackupService.open (store, path.resolve ('var'), createBackupExecutor (async () => { await syncManagedTrees (); }, { locks, lockWaitSeconds }));
+const restores = new RestoreQueue (queue, locks, { lockWaitSeconds, onSettled: () => {
+    trim_status ();
+    console.log ('Memory Usage: '+ process.memoryUsage().heapUsed/(1024*1024) + ' MB');
+} });
 const servers = new Set<http.Server> ();
 
 let watching_config = false;
@@ -267,8 +271,8 @@ app.get ('/api/status', function (req, res) {
     for (const [name, entry] of Object.entries (trees)) {
         if (allowed (access.principal (req), name, 'browse')) response.backups[name] = entry.archives.length - 1;
     }
-    response.state = queue.filter (item => access.principal (req).admin || ('backup' in item && allowed (access.principal (req), item.backup, 'restore'))).map (({handle, state, info, tschedule, texecute, tfinish, short, archive}) =>
-        ({handle, state, info, tschedule, texecute, tfinish, short, archive}));
+    response.state = queue.filter (item => access.principal (req).admin || ('backup' in item && allowed (access.principal (req), item.backup, 'restore'))).map (({handle, state, info, tschedule, texecute, tfinish, twait, tretry, short, archive}) =>
+        ({handle, state, info, tschedule, texecute, tfinish, twait, tretry, short, archive}));
     const user = access.principal (req);
     const nextRuns = service.nextRuns ();
     res.json ({ ...response, admin: user.admin, scheduled: store.snapshot ().backups.filter (backup => allowed (user, backup.id, 'browse') || allowed (user, backup.id, 'run')).map (backup => ({ id: backup.id, name: backup.name, enabled: backup.enabled, nextRun: nextRuns[backup.id], canRun: allowed (user, backup.id, 'run') })), backupRuns: service.runs ().filter (run => allowed (user, run.backupId, 'run')) });
@@ -340,153 +344,11 @@ function queue_request (input: RestoreInput, entry: TreeEntry): string {
     const repository = entry.borg_repo ?? config.borg_repo;
     const credential = store.snapshot ().credentials.find (item => item.id === entry.credentialId);
     // Keep credential/environment snapshots out of the job that status/log JSON serializes.
-    restoreContexts.set (obj, { repository: repository ? normalizeRepository (repository) : undefined,
+    restores.enqueue (obj, { repository: repository ? normalizeRepository (repository) : undefined,
         directory: path.resolve (entry.restore), args: [...entry.borg_args ?? []], env: credentialEnvironment (credential) });
-    queue.push (obj);
-    start_restore_worker ();
     return obj.handle;
 }
 
-function next_restore (): RestoreJob | undefined {
-    return queue.find ((item): item is RestoreJob => 'backup' in item && item.state === 'wait');
-}
-let restoreWorker: Promise<void> | undefined;
-function start_restore_worker () {
-    if (restoreWorker) return;
-    restoreWorker = (async () => {
-        // Look for the next waiting job each time: the status list may change while Borg runs.
-        for (let q = next_restore (); q; q = next_restore ()) {
-            console.log ('Starting restore process '+q.handle);
-            q.state  = 'run';
-            q.info     = 'running';
-            q.texecute = Date.now();
-
-            const result = await execute_borg_extract (q).catch ((error: unknown) => ({ error: String (error), lines: 0, target: undefined }));
-            restoreContexts.delete (q);
-
-            if (result.error !== undefined) {
-                q.state = 'err';
-                q.info  = 'error '+result.error;
-            } else {
-                q.state = 'done';
-                q.info  = 'finished restoring '+result.lines+' entries into '+result.target;
-            }
-            q.tfinish  = Date.now();
-            console.log ('Finished restore process '+q.handle+' - '+JSON.stringify (result));
-        }
-    }) ().finally (() => {
-        restoreWorker = undefined;
-        trim_status ();
-        console.log ('Memory Usage: '+ process.memoryUsage().heapUsed/(1024*1024) + ' MB');
-        if (next_restore ()) start_restore_worker ();
-    });
-    background (restoreWorker);
-}
-
-async function execute_borg_extract (q: RestoreJob): Promise<{ error?: string; lines: number; target: string }> {
-    await fs_p.mkdir ('log', { recursive: true });
-    // Restore selections can be sensitive: keep the pattern file in a private directory.
-    const workDirectory = await fs_p.mkdtemp (path.join (os.tmpdir (), 'borg-restore-'));
-    const patternPath = path.join (workDirectory, 'borg-restore-' + q.handle + '.patterns');
-    const log = fs.createWriteStream ('log/'+q.handle+'.log', { flags: 'w', mode: 0o600 });
-    // use absolute path for patterns, as borg runs in a directory somewhere else
-    const logFinished = stream_p.finished (log);
-    // Observe write errors immediately, including before Borg's pipelines exist.
-    void logFinished.catch (() => {});
-    let pat: fs_p.FileHandle | undefined;
-    try {
-        pat = await fs_p.open (patternPath, 'wx', 0o600);
-        // Make log data human readable
-        const qlog = { ... q, texecute: new Date (q.texecute ?? Date.now ()) .toLocaleString(), tschedule: new Date (q.tschedule) .toLocaleString() };
-        log.write (JSON.stringify (qlog, null, 4));
-        log.write ('\n***********\n\n');
-
-        let lastpath = '';
-        for (const e of q.list) {
-            // get all paths elements
-            let index = 0;
-            for (; index >= 0 && index < e.length-1; index = e.indexOf ('/', index+1)) {
-                if (lastpath.substring (0, index) !== e.substring (0, index)) {
-                    break;      // found unwalked directory part
-                }
-            }
-            // walk remaining directory parts
-            for (; index >= 0 && index < e.length-1; index = e.indexOf ('/', index+1)) {
-                log.write           ('dir  '+e.substring (0, index)+'\n');
-                await pat.writeFile ('+pf:'+e.substring (0, index)+'\n');
-            }
-            if (index >= 0) {
-                log.write           ('dir! '+e+'\n');
-                await pat.writeFile ('+pf:'+e.substring (0, index)+'\n');
-                await pat.writeFile ('+pp:'+e+'\n');
-            } else {
-                log.write           ('file '+e+'\n');
-                await pat.writeFile ('+pf:'+e+'\n');
-            }
-            lastpath = e;
-        }
-        // don't extract ANYTHING we haven't specifically added to the pattern
-        // that includes directories (so don't recurse here)
-        await pat.writeFile ('!*\n');
-        await pat.close();
-        pat = undefined;
-
-        const context = restoreContexts.get (q);
-        if (!context) throw Error ('Restore context is missing');
-        // Every request gets its own folder, so concurrent restores of one backup never mix.
-        const cwd = path.join (context.directory, q.archive, q.user + '-' + q.handle);
-        log.write (`\n***********\n\nrestore path: ${cwd}\n`);
-        await fs_p.mkdir (cwd, { recursive: true });
-
-        const repo = context.repository;
-        if (!repo) throw Error ('No Borg repository configured');
-        const args = [ 'extract', '--list', '--lock-wait', '60',
-                       ... context.args,
-                       '--patterns-from', patternPath,
-                        repo+'::'+q.backup+'-'+q.archive];
-        log.write ('borg '+args.join(' ')+'\n');
-        log.write ('\n***********\n\n');
-
-        const borg         = cp.spawn ('borg', args, {stdio: ['ignore', 'pipe', 'pipe'], cwd, env: context.env });
-        const borg_promise = new Promise<{ code: number | null; signal: NodeJS.Signals | null }> ((resolve, reject) => {
-            borg.once ('error', reject);
-            borg.once ('close', (code, signal) => resolve ({ code, signal }));
-        });
-
-        // pipe stdout and stderr of borg to log
-        let lines = 0;
-        async function* countit (source: AsyncIterable<unknown>) {
-            for await (const chunk of source) {
-                lines++;
-                if (typeof chunk !== 'string' && !Buffer.isBuffer (chunk)) throw Error ('Unexpected Borg output');
-                yield chunk.toString () + '\n';
-            }
-        }
-        const stdoutDone = stream_p.pipeline (borg.stdout, new byline.LineStream(), countit, log, { end: false });
-        const stderrDone = stream_p.pipeline (borg.stderr, new byline.LineStream(), countit, log, { end: false });
-
-        const [ { code, signal } ] = await Promise.all ( [ borg_promise, stdoutDone, stderrDone ] ).catch (async (error: unknown) => {
-            borg.kill ();
-            await Promise.allSettled ([borg_promise, stdoutDone, stderrDone]);
-            throw error;
-        });
-
-        log.write ('\n\n***********\n');
-        log.write (`Exit code ${code}, signal ${signal}, lines ${lines}\n`);
-        if (code !== 0 || signal != null) {
-            return { error: `Exit code ${code}, signal ${signal}`, lines, target: cwd };
-        }
-        return { lines, target: cwd };
-    } finally {
-        await pat?.close ();
-        log.end ();
-        try { await logFinished; }
-        finally {
-            log.destroy ();
-            await fs_p.rm (workDirectory, { recursive: true, force: true });
-        }
-    }
-}
 
 
 app.use ((error: unknown, _req: Request, res: Response, next: NextFunction) => {

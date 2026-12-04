@@ -7,6 +7,8 @@ const stream_p = require ('node:stream').promises;
 const DBuffer  = require ('./dbuffer');
 const path     = require ('node:path');
 const jsonConfig = path.resolve (process.env.BORG_WEBGUI_CONFIG_DIR ?? './etc', 'server.json');
+// Seconds Borg waits for a lock held by another program; the server passes its setting.
+const lock_wait = process.env.BORG_WEBGUI_LOCK_WAIT ?? '600';
 const config = fs.existsSync (jsonConfig) ? JSON.parse (fs.readFileSync (jsonConfig, 'utf8')) : eval ('('+fs.readFileSync ('./config.js', 'utf8')+')');
 
 // parse config data
@@ -177,7 +179,7 @@ async function read_tree (archivename, file, archive, tree, _find_tree, _add_tre
         }
     } else {
         const repo = process.env.BORG_WEBGUI_INDEX_REPO ?? config._data[archivename]?.borg_repo ?? config.borg_repo;
-        const cmdargs = ['list', '--lock-wait', '60', '--format', '"{type} {path} {size} {isomtime}"', '--json-lines', repo+'::'+file];
+        const cmdargs = ['list', '--lock-wait', lock_wait, '--format', '"{type} {path} {size} {isomtime}"', '--json-lines', repo+'::'+file];
         console.error ('borg ' + cmdargs.join (' '));
         const child = cp.spawn ('borg', cmdargs, { stdio: ['ignore', 'pipe', 'inherit'] });
         child_promise = new Promise ( (resolve, reject) => {
@@ -447,7 +449,8 @@ function streamToString (stream) {
     });
 }
 async function call_command (bin, args) {
-    const child = cp.spawn (bin, args);
+    // Forward Borg's messages (e.g. a lock timeout) instead of leaving them in an unread pipe.
+    const child = cp.spawn (bin, args, { stdio: ['ignore', 'pipe', 'inherit'] });
     return streamToString (child.stdout);
 }
 
@@ -550,7 +553,7 @@ async function main () {
         const filter = new RegExp (files[0].slice(1));
         obj_archives = {};
         console.error ('reading borg archive list:  borg list --json '+repo);
-        const json = JSON.parse (await call_command ('borg', ['list', '--lock-wait', '60', '--json', repo]));
+        const json = JSON.parse (await call_command ('borg', ['list', '--lock-wait', lock_wait, '--json', repo]));
         for (const e of json.archives) {
             const name = e.name.match (/^((.*\/)?([^\/]*-)?(\d{4}-\d{2}-\d{2}-\d{6})(\.json)?(\.bz2)?)$/);
             if (name == null) {

@@ -77,7 +77,7 @@ test ('source saves are atomic and watching a run requires the destination grant
     const started = new Promise (resolve => { running = resolve; });
     let complete;
     const completion = new Promise (resolve => { complete = resolve; });
-    const { call, config, dir, password, service } = await fixture (t, async (backup, _credential, run, signal, record) => {
+    const { call, config, dir, password, service } = await fixture (t, async (backup, _credential, run, signal, { record }) => {
         await fs.writeFile (path.join ('log', 'backups', run.id + '.log'), 'old beginning\n' + 'x'.repeat (65536) + '\nRunning ' + backup.id + '\n');
         running ();
         await Promise.race ([completion, new Promise (resolve => { signal.addEventListener ('abort', resolve, { once: true }); })]);
