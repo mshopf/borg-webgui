@@ -3,6 +3,8 @@ const readline = require ('node:readline');
 const cp       = require ('child_process');
 const fs_p     = require ('node:fs').promises;
 const stream_p = require ('node:stream').promises;
+const stream_  = require ('node:stream');
+const zlib     = require ('node:zlib');
 const DBuffer  = require ('./dbuffer');
 // Seconds Borg waits for a lock held by another program; the server passes its setting.
 const lock_wait = process.env.BORG_WEBGUI_LOCK_WAIT ?? '600';
@@ -169,6 +171,10 @@ async function read_tree (file, archive, tree, _find_tree, _add_tree, _add_node)
     // A saved listing (borg list --json-lines) instead of the archive.
     if (file.endsWith ('.json')) {
         stream = fs.createReadStream (file);
+    } else if (file.endsWith ('.json.gz') || file.endsWith ('.json.zst')) {
+        // Compressed listings; pipeline() forwards read and decompression errors to readline.
+        const decompress = file.endsWith ('.gz') ? zlib.createGunzip () : zlib.createZstdDecompress ();
+        stream = stream_.pipeline (fs.createReadStream (file), decompress, () => {});
     } else {
         const repo = repository ();
         const cmdargs = ['list', '--lock-wait', lock_wait, '--format', '"{type} {path} {size} {isomtime}"', '--json-lines', repo+'::'+file];
@@ -504,7 +510,7 @@ async function main () {
         console.error ('-c: create - create new archive if not already present');
         console.error ('-m: in-memory tree building  -i: incremental build (single)  -a: incremental build (all, looping)  -p: in-memory print');
         console.error ('/regex: reads in borg list and determines added/removed archives automatically');
-        console.error ('-archive_name: removes archive  +archive_name: adds archive  +archive_file.json: adds a saved borg list --json-lines listing   (multiple possible)');
+        console.error ('-archive_name: removes archive  +archive_name: adds archive  +archive_file.json[.gz|.zst]: adds a saved borg list --json-lines listing   (multiple possible)');
         console.error ('-a: only implemented for /regex so far');
         process.exit (1);
     }
@@ -578,7 +584,7 @@ async function main () {
 
             for (const i in files) {
                 console.error (files[i]);
-                const name = files[i].match (/^([-+])((.*\/)?([^\/]*-)?(\d{4}-\d{2}-\d{2}-\d{6})(\.json)?)$/);
+                const name = files[i].match (/^([-+])((.*\/)?([^\/]*-)?(\d{4}-\d{2}-\d{2}-\d{6})(\.json(?:\.gz|\.zst)?)?)$/);
                 if (name == null || name[1] == null) {
                     console.error ("* does not match parameter pattern");
                     return;
@@ -666,7 +672,7 @@ async function main () {
         else
         {
             // TODO loop over paramters
-            name = files[0]?.match (/^([-+])((.*\/)?([^\/]*-)?(\d{4}-\d{2}-\d{2}-\d{6})(\.json)?)$/);
+            name = files[0]?.match (/^([-+])((.*\/)?([^\/]*-)?(\d{4}-\d{2}-\d{2}-\d{6})(\.json(?:\.gz|\.zst)?)?)$/);
             if (name == null) {
                 console.error ("copying archive ");
                 output_db = await create_tree_incr (datafile+".new", archives);
