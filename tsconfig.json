@@ -12,5 +12,5 @@
     "forceConsistentCasingInFileNames": true,
     "sourceMap": true
   },
-  "include": ["*.ts", "http/*.ts"]
+  "include": ["*.ts", "http/*.ts", "index/*.ts", "bench/*.ts"]
 }
