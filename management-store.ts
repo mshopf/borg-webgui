@@ -4,13 +4,11 @@ import path from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { managementSchema, destinationSources } from './management-schema';
 import type { Collection, ManagedUser, ManagementDocument, SettingSecret, Source } from './management-schema';
-import { migrateDocument } from './management-migrate';
-import type { LegacySettings } from './management-migrate';
+import { describeExpansion, migrateDocument } from './management-migrate';
+import type { LegacySettings, MigrationResult } from './management-migrate';
 import { recordIndexRepository, treeFile } from './backup-index';
 
-export function configurationDirectory (): string {
-    return path.resolve (process.env.BORG_WEBGUI_CONFIG_DIR ?? './etc');
-}
+export { configurationDirectory } from './config';
 /** A saved object: its new revision, or null when it was removed. */
 export interface ConfigChange { collection: Collection; id: string; revision: number | null }
 /** Passphrases (by credential ID) to write (string) or delete (null) together with a change. */
@@ -22,13 +20,17 @@ export interface StoreOptions {
     legacyUsers?: Record<string, { pwd: string }>;
     /** Records a migration in the audit log. */
     audit?: (action: string, target: string, detail: Record<string, unknown>) => void;
+    /** Remove secret files of interrupted saves (default); tools that may run beside the server leave them. */
+    removeOrphans?: boolean;
+    /** Receives lines the administrator should read about a migration (access it widened). */
+    report?: (lines: string[]) => void;
 }
 /** Keys of server.json that the migration moves into management.json. */
 export const LEGACY_SERVER_KEYS = ['data', 'borg_repo', 'borg_backup_log'] as const;
 
 function status (message: string, code: number): Error { return Object.assign (Error (message), { status: code }); }
 function missing (error: unknown): boolean { return error instanceof Error && 'code' in error && error.code === 'ENOENT'; }
-async function readJson (filename: string): Promise<unknown> {
+export async function readJson (filename: string): Promise<unknown> {
     try { return JSON.parse (await fs.readFile (filename, 'utf8')); }
     catch (error) { if (missing (error)) return undefined; throw error; }
 }
@@ -43,6 +45,17 @@ async function writeAtomic (filename: string, content: string): Promise<void> {
     } finally { await fs.rm (temporary, { force: true }); }
 }
 const json = (value: unknown) => JSON.stringify (value, null, 2) + '\n';
+/**
+ * Secret files that no credential names (a save that stopped before its document was written, or after it
+ * removed the credential) and temporary files of interrupted writes. Webhook and metrics tokens stay.
+ */
+async function removeOrphans (directory: string, document: ManagementDocument): Promise<void> {
+    const credentials = new Set (document.credentials.map (credential => 'credential-' + credential.id));
+    for (const name of await fs.readdir (directory)) {
+        if (credentials.has (name)) continue;
+        if (name.startsWith ('credential-') || /\.[0-9a-f-]{36}\.tmp$/.test (name)) await fs.rm (path.join (directory, name), { force: true });
+    }
+}
 
 /**
  * Optimistic locking per object: a write names the revision it read (null to create).
@@ -63,9 +76,17 @@ function canonical (value: unknown): string {
     return JSON.stringify (value, (_key, item: unknown) => typeof item === 'object' && item !== null && !Array.isArray (item)
         ? Object.fromEntries (Object.entries (item).sort (([a], [b]) => a < b ? -1 : a > b ? 1 : 0)) : item);
 }
-/** Gives new and changed objects their next revision; returns what changed. Changed secrets change their object. */
+/**
+ * Gives new and changed objects their next revision; returns what changed. Changed secrets change their
+ * object. New objects start above every removed object's revision, so revisions of an ID never repeat.
+ */
 function assignRevisions (previous: ManagementDocument, next: ManagementDocument, touchedCredentials: ReadonlySet<string>, touchedSettings: boolean): ConfigChange[] {
     const changes: ConfigChange[] = [];
+    next.revisionFloor = previous.revisionFloor;
+    for (const collection of ['sources', 'repositories', 'credentials', 'users'] as const) {
+        const after: readonly { id: string }[] = next[collection];
+        for (const old of previous[collection]) if (!after.some (item => item.id === old.id)) next.revisionFloor = Math.max (next.revisionFloor, old.revision);
+    }
     const strip = (item: { revision: number }) => canonical ({ ...item, revision: 0 });
     if (strip (previous.settings) === strip (next.settings) && !touchedSettings) next.settings.revision = previous.settings.revision;
     else {
@@ -78,12 +99,48 @@ function assignRevisions (previous: ManagementDocument, next: ManagementDocument
         for (const item of after) {
             const old = before.find (entry => entry.id === item.id);
             if (old && strip (old) === strip (item) && !(collection === 'credentials' && touchedCredentials.has (item.id))) { item.revision = old.revision; continue; }
-            item.revision = (old?.revision ?? 0) + 1;
+            item.revision = (old?.revision ?? next.revisionFloor) + 1;
             changes.push ({ collection, id: item.id, revision: item.revision });
         }
         for (const old of before) if (!after.some (item => item.id === old.id)) changes.push ({ collection, id: old.id, revision: null });
     }
     return changes;
+}
+
+/** What `open` makes of management.json and server.json: validated, but nothing written yet. */
+export interface PreparedDocument {
+    document: ManagementDocument;
+    /** management.json did not exist: `document` was made from `legacyUsers`. */
+    created: boolean;
+    /** management.json as read (or made). */
+    input: unknown;
+    /** server.json as an object, with the legacy keys `migration` moved. */
+    server?: Record<string, unknown>;
+    /** Set when a version 1 document or legacy trees were migrated. */
+    migration?: MigrationResult;
+}
+/**
+ * Validates the configuration `open` would write, from management.json (`input`, undefined when missing),
+ * server.json (`server`) and, for a new management.json, the users of config.js.
+ */
+export function prepareDocument (input: unknown, server: unknown, legacyUsers?: Record<string, { pwd: string }>): PreparedDocument {
+    const serverObject = typeof server === 'object' && server !== null && !Array.isArray (server) ? server as Record<string, unknown> : undefined;
+    const legacy: LegacySettings = {};
+    if (Array.isArray (serverObject?.data)) legacy.data = serverObject.data as LegacySettings['data'];
+    if (typeof serverObject?.borg_repo === 'string') legacy.borg_repo = serverObject.borg_repo;
+    const hasLegacy = serverObject !== undefined && LEGACY_SERVER_KEYS.some (key => key in serverObject);
+    const created = input === undefined;
+    if (created) {
+        const users = Object.entries (legacyUsers ?? {});
+        // The account named admin (or else the first one) administers; the others keep browsing and restoring everything.
+        input = { version: 2, users: users.map (([id, user], index) => ({ id, passwordHash: user.pwd, enabled: true, revision: 1,
+            admin: id === 'admin' || (!users.some (([name]) => name === 'admin') && index === 0), access: { '*': 'restore' } })) };
+    }
+    const version = typeof input === 'object' && input !== null && 'version' in input ? input.version : undefined;
+    const prepared = { created, input, ...serverObject ? { server: serverObject } : {} };
+    if (version !== 1 && !hasLegacy) return { ...prepared, document: managementSchema.parse (input) };
+    const migration = migrateDocument (input, legacy);
+    return { ...prepared, document: migration.document, migration };
 }
 
 /**
@@ -108,23 +165,10 @@ export class ManagementStore {
         await fs.chmod (secretsDirectory, 0o700);
         const serverFile = path.join (directory, 'server.json');
         const server = await readJson (serverFile);
-        const serverObject = typeof server === 'object' && server !== null && !Array.isArray (server) ? server as Record<string, unknown> : undefined;
-        const legacy: LegacySettings = {};
-        if (Array.isArray (serverObject?.data)) legacy.data = serverObject.data as LegacySettings['data'];
-        if (typeof serverObject?.borg_repo === 'string') legacy.borg_repo = serverObject.borg_repo;
-        const hasLegacy = serverObject !== undefined && LEGACY_SERVER_KEYS.some (key => key in serverObject);
-        let input = await readJson (filename);
-        const created = input === undefined;
-        if (created) {
-            const users = Object.entries (options.legacyUsers ?? {});
-            // The account named admin (or else the first one) administers; the others keep browsing and restoring everything.
-            input = { version: 2, users: users.map (([id, user], index) => ({ id, passwordHash: user.pwd, enabled: true, revision: 1,
-                admin: id === 'admin' || (!users.some (([name]) => name === 'admin') && index === 0), access: { '*': 'restore' } })) };
-        }
+        const { document, created, input, server: serverObject, migration: result } = prepareDocument (await readJson (filename), server, options.legacyUsers);
         const version = typeof input === 'object' && input !== null && 'version' in input ? input.version : undefined;
-        let document: ManagementDocument;
-        if (version === 1 || hasLegacy) {
-            const result = migrateDocument (input, legacy);
+        const hasLegacy = serverObject !== undefined && LEGACY_SERVER_KEYS.some (key => key in serverObject);
+        if (result) {
             for (const [id, passphrase] of result.secrets) await writeAtomic (path.join (secretsDirectory, 'credential-' + id), passphrase);
             // Existing legacy trees stay bound to the repository they were built from; a missing tree is built by its first index job.
             for (const binding of result.bindings) if (existsSync (treeFile (binding))) await recordIndexRepository (binding);
@@ -139,13 +183,13 @@ export class ManagementStore {
             }
             if (serverObject && typeof serverObject.borg_backup_log === 'string') result.detail.legacyLogRemoved = serverObject.borg_backup_log;
             options.audit?.('config.migrate', 'management.json', result.detail);
-            document = result.document;
-        } else {
-            document = managementSchema.parse (input);
+            if (result.expansions.length) options.report?.(result.expansions.map (describeExpansion));
+        } else if (created) {
             // Exclusive creation avoids overwriting a concurrent first-time setup.
-            if (created) await fs.writeFile (filename, json (document), { flag: 'wx', mode: 0o600 });
+            await fs.writeFile (filename, json (document), { flag: 'wx', mode: 0o600 });
         }
         await fs.chmod (filename, 0o600);
+        if (options.removeOrphans !== false) await removeOrphans (secretsDirectory, document);
         return new ManagementStore (filename, secretsDirectory, document);
     }
     snapshot (): ManagementDocument { return structuredClone (this.document); }
@@ -175,8 +219,10 @@ export class ManagementStore {
 
     /**
      * Applies `mutate` to a copy, validates it, assigns revisions to changed objects and saves. Passphrases
-     * set in `secrets` and tokens set in `settingSecrets` are written after the document (the commit point);
-     * null removes one.
+     * set in `secrets` and tokens set in `settingSecrets` are in place before the document (the commit
+     * point) is written, and put back when it cannot be; null removes one, after the document no longer
+     * names it. A save interrupted by a crash leaves at most a secret file without credential, which the
+     * next open removes.
      */
     async update (mutate: (draft: ManagementDocument, secrets: SecretChanges, settingSecrets: SettingSecretChanges) => void): Promise<{ document: ManagementDocument; changes: ConfigChange[] }> {
         const operation = this.pending.catch (() => {}).then (async () => {
@@ -191,6 +237,7 @@ export class ManagementStore {
             const files: [string, string | null][] = [...[...secrets].map (([id, value]): [string, string | null] => [this.secretFile (id), value]),
                 ...[...settingSecrets].map (([name, value]): [string, string | null] => [path.join (this.secretsDirectory, name), value])];
             const written: string[] = [];
+            const replaced: { filename: string; previous: string | undefined }[] = [];
             try {
                 for (const [filename, value] of files) {
                     if (value === null) continue;
@@ -200,15 +247,25 @@ export class ManagementStore {
                     try { await handle.writeFile (value); await handle.sync (); }
                     finally { await handle.close (); }
                 }
-                await writeAtomic (this.filename, json (validated));
-                this.document = validated;
-                this.sources = undefined;
                 let index = 0;
                 for (const [filename, value] of files) {
-                    if (value === null) await fs.rm (filename, { force: true });
-                    else await fs.rename (written[index++] ?? '', filename);
+                    if (value === null) continue;
+                    replaced.push ({ filename, previous: this.read (filename) });
+                    await fs.rename (written[index++] ?? '', filename);
                 }
+                await writeAtomic (this.filename, json (validated));
+            } catch (error) {
+                for (const { filename, previous } of replaced.reverse ()) {
+                    if (previous === undefined) await fs.rm (filename, { force: true }).catch (() => {});
+                    else await writeAtomic (filename, previous).catch (() => {});
+                }
+                throw error;
             } finally { for (const temporary of written) await fs.rm (temporary, { force: true }); }
+            this.document = validated;
+            this.sources = undefined;
+            for (const [filename, value] of files) {
+                if (value === null) await fs.rm (filename, { force: true }).catch ((error: unknown) => { console.error ('Cannot remove a secret', error); });
+            }
             for (const listener of this.listeners) {
                 try { listener (changes); } catch (error) { console.error ('Configuration listener failed', error); }
             }

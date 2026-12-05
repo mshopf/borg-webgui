@@ -138,6 +138,8 @@ export const credentialSchema = z.strictObject ({
 export const userSchema = z.strictObject ({
     id: userIdSchema,
     revision,
+    /** When the account was created (absent for older accounts): a new account of the same name does not own older restores. */
+    createdAt: z.iso.datetime ().optional (),
     passwordHash: z.string ().startsWith ('$argon2'),
     enabled: z.boolean ().default (true),
     admin: z.boolean ().default (false),
@@ -166,6 +168,8 @@ export const settingsSchema = z.strictObject ({
 
 export const managementSchema = z.strictObject ({
     version: z.literal (2),
+    /** The highest revision any removed object had: a new object starts above it, so a stale revision never matches a recreated object. */
+    revisionFloor: z.number ().int ().min (0).default (0),
     sources: z.array (sourceSchema).max (1000).default ([]),
     repositories: z.array (repositorySchema).max (1000).default ([]),
     credentials: z.array (credentialSchema).max (1000).default ([]),
@@ -180,6 +184,7 @@ export const managementSchema = z.strictObject ({
     }
     const credentials = new Set (value.credentials.map (item => item.id));
     const repositories = new Set (value.repositories.map (item => item.id));
+    const locations = new Map (value.repositories.map (item => [item.id, item.location]));
     for (const repository of value.repositories) {
         if (repository.credential !== undefined && !credentials.has (repository.credential)) issue ('Unknown credential ' + repository.credential + ' in repository ' + repository.id);
     }
@@ -193,6 +198,7 @@ export const managementSchema = z.strictObject ({
         if (external && source.paths.length) issue ('External source ' + source.id + ' has no paths');
         if (external && (source.hooks.before !== null || source.hooks.after !== null)) issue ('External source ' + source.id + ' has no hooks');
         if (!external && !source.paths.length) issue ('Source ' + source.id + ' needs at least one path');
+        // Different IDs may name the same repository: locations decide (normalized when parsed).
         const used = new Set<string> ();
         for (const destination of source.destinations) {
             if (seen.has (destination.id)) issue ('Duplicate destination ID: ' + destination.id);
@@ -201,8 +207,9 @@ export const managementSchema = z.strictObject ({
             const overlapping = destinations.find (other => other.id.startsWith (destination.id + '-'));
             if (overlapping) issue ('Archive prefixes must not overlap: ' + destination.id + ' and ' + overlapping.id);
             if (!repositories.has (destination.repository)) issue ('Unknown repository ' + destination.repository + ' in destination ' + destination.id);
-            if (used.has (destination.repository)) issue ('Two destinations of source ' + source.id + ' use repository ' + destination.repository);
-            used.add (destination.repository);
+            const location = locations.get (destination.repository) ?? destination.repository;
+            if (used.has (location)) issue ('Two destinations of source ' + source.id + ' use repository ' + destination.repository + ' (' + location + ')');
+            used.add (location);
             if (external && (destination.retention !== undefined || destination.compression !== undefined)) {
                 issue ('Destinations of external source ' + source.id + ' have no retention or compression');
             }

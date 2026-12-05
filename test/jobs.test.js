@@ -227,14 +227,14 @@ test ('an older state.db is migrated in place and a newer one is refused', async
     db.close ();
     const migrated = await open ();
     assert.equal (runs (migrated).length, 1);
-    migrated.createSession ({ idHash: 'h', user: 'alice', created: 'c', lastSeen: 'l', expires: 'e', address: 'a', userAgent: 'u' });
-    assert.equal (migrated.session ('h').user, 'alice');
+    migrated.createSession ({ idHash: 'h', user: 'alice', created: 'c', lastSeen: 'l', expires: 'e', address: 'a', userAgent: 'u', credential: 'tag' });
+    assert.deepEqual ([migrated.session ('h').user, migrated.session ('h').credential], ['alice', 'tag']);
     migrated.updateJob (runs (migrated)[0].id, item => { item.stages = [{ name: 'create', startedAt: 's', finishedAt: 'f', exitCode: 0 }]; });
     assert.deepEqual (runs (migrated)[0].stages, [{ name: 'create', startedAt: 's', finishedAt: 'f', exitCode: 0 }]);
     migrated.updateRepositoryStatus ('repo', '/backup/repo', status => { status.sizeBytes = 5; });
     assert.equal (migrated.repositoryStatus ('repo', '/backup/repo').sizeBytes, 5);
     const version = Number (migrated.meta ('schema_version'));
-    assert.equal (version, 5);
+    assert.equal (version, 6);
     migrated.setMeta ('schema_version', String (version + 1));
     migrated.close ();
     await assert.rejects (open (), /schema version \d+; this server supports up to version \d+/);

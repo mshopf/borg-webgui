@@ -63,7 +63,7 @@ Paths are relative to the server's working directory (the checkout). `BORG_WEBGU
 | `data/managed/` | Restore indexes of the destinations |
 | `ssl/server.key`, `ssl/server.crt` | Certificate for HTTPS, see [Certificates](#certificates) |
 
-Configuration and state files are written `0600`; back up `etc` securely. The [backup-management guide](docs/backup-management.md#setup-and-configuration) describes every file.
+Configuration and state files are written `0600`; back up `etc` securely. Backups of local sources never include `etc` (or `BORG_WEBGUI_CONFIG_DIR`) and `var`. The [backup-management guide](docs/backup-management.md#setup-and-configuration) describes every file.
 
 ### Server settings
 
@@ -92,7 +92,7 @@ Configuration and state files are written `0600`; back up `etc` securely. The [b
 - `sendmail_path`:\
   The MTA's sendmail program for notification emails (default `/usr/sbin/sendmail`)
 - `download_max_bytes`:\
-  Largest selection (by the browser's size estimate) that may be downloaded as a `.tar` file instead of restored; `0` disables downloads (default: no limit)
+  Largest selection (by the browser's size estimate, and by the bytes actually sent) that may be downloaded as a `.tar` file instead of restored; `0` disables downloads (default: no limit)
 - `client_config`: Information sent to the browser
   - `max_restore_entries_trivial`: Restoring more files needs an explicit confirmation
   - `max_restore_size_trivial`: Restoring more bytes needs an explicit confirmation
@@ -110,7 +110,7 @@ npm run setup -- migrate --drop-hooks # leaves the hooks out
 
 This writes `etc/server.json`, imports the users of `auth` (the account `admin`, or else the first one, becomes administrator; the others may browse and restore everything) and then migrates `etc/management.json`. JavaScript hooks (`hook_preroutes`, `hook_postroutes`, `hook_poststartup`) are not supported any more; sources have shell-command [hooks](#hooks) around `borg create` instead. `config.js` stays where it is and can be deleted afterwards.
 
-The legacy restore trees (`data`, with `borg_repo`) become *external sources*: one per tree, named after the tree, with its restore directory and `borg_args` as extract arguments (only `--sparse`, `--numeric-ids` and `--strip-components N` are allowed; anything else stops the migration with a message). Their index files stay where they are. The external backup log (`borg_backup_log`) is dropped. A version 1 `management.json` is converted as well. The server does both at every start for what it still finds, keeps the originals as `etc/server.v1.json` and `etc/management.v1.json`, and records a `config.migrate` audit entry; see the [migration notes](docs/backup-management.md#migration-to-configuration-version-2).
+The legacy restore trees (`data`, with `borg_repo`) become *external sources*: one per tree, named after the tree, with its restore directory and `borg_args` as extract arguments (only `--sparse`, `--numeric-ids` and `--strip-components N` are allowed; anything else stops the migration with a message). Their index files stay where they are. The external backup log (`borg_backup_log`) is dropped. A version 1 `management.json` is converted as well. The server does both at every start for what it still finds, keeps the originals as `etc/server.v1.json` and `etc/management.v1.json`, and records a `config.migrate` audit entry. Access levels now apply per source and are cumulative, which can widen access; each such case is printed as `Access widened: …` (and audited), see the [migration notes](docs/backup-management.md#migration-to-configuration-version-2).
 
 ## Running as a service
 
@@ -122,6 +122,8 @@ systemctl daemon-reload
 systemctl enable --now borg-webgui
 journalctl -u borg-webgui -f
 ```
+Restores run as root, too. Before users can enter a restore folder, the server removes setuid and setgid bits and deletes device nodes, FIFOs and sockets in it (the restore log lists each change). File capabilities are restored as Borg stored them: mount the restore directories `nosuid,nodev`.
+
 After an update, run `npm ci && npm run build` and `systemctl restart borg-webgui`. Stopping gives running Borg processes 60 seconds to release their repository locks; jobs that were still active show as **Interrupted** after the next start.
 
 ## Certificates
@@ -162,7 +164,8 @@ A sign-in lasts until the browser is closed, at most `session_idle_minutes` with
 request and `session_max_days` in total. From the fifth failed attempt on, further
 attempts are delayed; `login_lockout_failures` failures lock the user for
 `login_lockout_minutes`. Disabling or deleting a user ends their sessions; a new
-password ends the user's other sessions. Scripts use HTTP Basic authentication instead
+password ends the user's other sessions. Sessions are bound to the password they were
+started with: after upgrading to this version, everyone signs in once more. Scripts use HTTP Basic authentication instead
 (see [API for scripts](#api-for-scripts)).
 
 ## Overview
@@ -347,7 +350,7 @@ variables: [hooks](docs/backup-management.md#hooks).
 
 ## Downloads and cleanup of restore folders
 
-**Download as .tar** streams the selection with `borg export-tar` while holding a shared
+**Download as .tar** asks the server for a one-time link, which the browser opens and saves; the server streams the selection with `borg export-tar` while holding a shared
 repository lock. It is refused when the repository stays busy for 30 seconds; a restore,
 which waits, is the alternative. `download_max_bytes` limits or disables downloads.
 Each download is a job and audited.

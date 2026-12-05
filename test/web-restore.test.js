@@ -218,12 +218,12 @@ test ('downloads: the selection as a tar file; a busy repository or a large sele
     const saved = [];
     window.HTMLAnchorElement.prototype.click = function () { saved.push ({ name: this.download, href: this.href }); };
     check ('file').click (); await settle ();
-    answer = () => new Response (new Uint8Array (2048), { headers: { 'Content-Type': 'application/x-tar', 'Content-Disposition': 'attachment; filename="test-2024-01-02-120000.tar"' } });
+    // The server answers a one-time link, which the browser opens and saves itself.
+    const link = '/api/restore/tar/' + 'a'.repeat (43);
+    answer = () => ({ url: link });
     button (document, 'Download as .tar').click (); await settle ();
     assert.deepEqual (requests.find (request => request.url === '/api/restore/test/tar').body, { archive: '2024-01-02-120000', list: ['file'], estimatedBytes: 2048 });
-    assert.equal (saved.length, 1);
-    assert.equal (saved[0].name, 'test-2024-01-02-120000.tar');
-    assert.match (saved[0].href, /^blob:/);
+    assert.deepEqual (saved, [{ name: '', href: 'http://localhost' + link }]);
     // The selection stays, for a restore instead.
     assert.match (document.querySelector ('.tray').textContent, /Restore file/);
     // A busy repository: the reason, and Restore right there.
@@ -438,6 +438,7 @@ test ('older versions have no known size: the tray says so and always asks', asy
         if (url.startsWith ('/api/jobs?')) return [];
         if (url === '/api/archives/test') return archives;
         if (url === '/api/restore/test') return 'handle07';
+        if (url === '/api/restore/test/tar') return { url: '/api/restore/tar/' + 'b'.repeat (43) };
         // Two versions; the index knows the size of the newer one only.
         return { c: { report: { a: [-1, -2], s: 2048, t: Date.UTC (2024, 0, 2) } } };
     });
@@ -457,6 +458,9 @@ test ('older versions have no known size: the tray says so and always asks', asy
     assert.match (document.querySelector ('.tray .what').textContent, /1 file, size unknown for older versions/);
     // An unknown size is no reason to refuse the download here; the server counts what it sends.
     assert.equal (button (document, 'Download as .tar').disabled, false);
+    window.HTMLAnchorElement.prototype.click = () => {};
+    button (document, 'Download as .tar').click (); await settle ();
+    assert.deepEqual (requests.find (request => request.url === '/api/restore/test/tar').body, { archive: '2024-01-01-120000', list: ['report'] });
     button (document, 'Restore').click (); await settle ();
     assert.equal (requests.some (request => request.url === '/api/restore/test'), false);
     assert.match (document.querySelector ('.tray').textContent, /Size unknown: 1 file/);

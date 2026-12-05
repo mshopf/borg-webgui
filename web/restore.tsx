@@ -1,7 +1,7 @@
 // Restore browser: one backup destination's tree, either with all versions of every entry or as one
 // backup, an archive timeline per entry, and the restore tray (restore, or download as a tar file).
 import { useEffect, useMemo, useRef, useState } from 'preact/hooks';
-import { ApiError, errorText, json, pathUrl, request, saveFile } from './api.js';
+import { ApiError, errorText, json, openDownload, pathUrl, request } from './api.js';
 import { parseArchives, workingDay } from './archives.js';
 import { atLeast } from './access.js';
 import { bytes, count, date } from './format.js';
@@ -351,7 +351,7 @@ function Tray ({ model, ready, destination, config, onPin }: { model: RestoreMod
             setError ('Restore not started: ' + unavailable (reason));
         } finally { setSubmitting (false); }
     };
-    // The browser receives the whole file before saving it; the selection stays for a restore instead.
+    // The server checks the download and answers a one-time link; the browser saves the file itself. The selection stays for a restore instead.
     const download = async () => {
         if (!archive) return;
         setConfirming (false);
@@ -359,9 +359,10 @@ function Tray ({ model, ready, destination, config, onPin }: { model: RestoreMod
         setDownloading (true);
         setError (undefined);
         try {
-            const response = await request ('/api/restore/' + encodeURIComponent (destination) + '/tar',
-                { method: 'POST', body: { archive: archive.name, list: paths, estimatedBytes: summary.size } });
-            await saveFile (response, destination + '-' + archive.name + '.tar');
+            const { url } = await json<{ url: string }> ('/api/restore/' + encodeURIComponent (destination) + '/tar',
+                // Without a known size the server checks its limit on the bytes it sends.
+                { method: 'POST', body: { archive: archive.name, list: paths, ...summary.sizeKnown ? { estimatedBytes: summary.size } : {} } });
+            openDownload (url);
         } catch (reason) {
             if (reason instanceof ApiError && (reason.status === 409 || reason.status === 413)) setRefused (reason.message);
             else setError ('Not downloaded: ' + unavailable (reason));

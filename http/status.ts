@@ -2,6 +2,7 @@ import express from 'express';
 import { permits } from '../management-schema';
 import { activeJob } from '../state-store';
 import { destinationPlans } from '../destinations';
+import { SERVICE_KINDS } from '../backup-runtime';
 import type { AccessControl } from '../access-control';
 import type { BackupService } from '../backup-runtime';
 import type { ManagementStore } from '../management-store';
@@ -41,7 +42,8 @@ export function statusRoutes ({ access, config, service, state, store, trees }: 
             if (permits (user, access.sourceOf (name), 'browse')) backups[name] = entry.archives.length - 1;
         }
         // The newest restores plus every active one, oldest first.
-        const restores = state.jobs ({ kinds: ['restore'], targets: access.destinationsFor (user, 'restore'), requestedBy: user.id, limit: config ().max_status_entries });
+        const restores = state.jobs ({ kinds: ['restore'], targets: access.destinationsFor (user, 'restore'), requestedBy: user.id, limit: config ().max_status_entries })
+            .filter (job => access.mayView (user, job));
         const listed = new Set (restores.map (job => job.id));
         restores.push (...state.activeJobs (['restore']).filter (job => !listed.has (job.id) && access.mayView (user, job)));
         restores.sort ((a, b) => a.queuedAt < b.queuedAt ? -1 : a.queuedAt > b.queuedAt ? 1 : 0);
@@ -51,7 +53,9 @@ export function statusRoutes ({ access, config, service, state, store, trees }: 
             downloads: { enabled: limit !== 0, maxBytes: limit ?? null },
             scheduled: destinationPlans (store.snapshot ()).filter (plan => permits (user, plan.sourceId, 'browse'))
                 .map (plan => ({ id: plan.id, name: plan.name, sourceName: plan.sourceName, enabled: plan.enabled, nextRun: nextRuns[plan.id] ?? null, canRun: permits (user, plan.sourceId, 'operate') })),
-            backupRuns: service.runs ({ limit: STATUS_RUNS, targets: access.destinationsFor (user, 'browse') }) });
+            // Repository jobs are for administrators; cleanups for restore users of their source (as in /api/jobs).
+            backupRuns: service.runs ({ limit: STATUS_RUNS, targets: access.destinationsFor (user, 'browse'), kinds: user.admin ? SERVICE_KINDS : ['backup', 'index', 'cleanup'],
+                visible: job => access.mayView (user, job) }) });
     });
     return router;
 }

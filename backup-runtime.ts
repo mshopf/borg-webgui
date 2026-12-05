@@ -1,4 +1,5 @@
 import path from 'node:path';
+import { promises as fs } from 'node:fs';
 import { randomUUID } from 'node:crypto';
 import type { ManagementStore } from './management-store';
 import { destinationPlan, destinationPlans, repositoryPlan, withSecrets } from './destinations';
@@ -73,6 +74,10 @@ export interface RunPage {
     limit?: number;
     /** Destinations whose jobs the caller may see (null: all, including initializations). */
     targets?: readonly string[] | null;
+    /** Kinds to list (default: backups and index refreshes; all of this service with `targets` null). */
+    kinds?: readonly JobKind[];
+    /** Jobs the caller may see. */
+    visible?: (job: Job) => boolean;
 }
 
 /** Jobs of this service. Each lane runs one job at a time: backups, index refreshes and initializations in one ... */
@@ -126,13 +131,12 @@ export class BackupService {
      * The newest jobs of this service before `before`, oldest first; the first page also contains every
      * active one. Queued jobs say which job they wait for, as each lane executes one at a time.
      */
-    runs ({ before, limit = 100, targets = null }: RunPage = {}): JobView[] {
-        const kinds = targets === null ? SERVICE_KINDS : DESTINATION_KINDS;
-        const jobs = this.state.jobs ({ kinds, targets, before, limit });
+    runs ({ before, limit = 100, targets = null, kinds = targets === null ? SERVICE_KINDS : DESTINATION_KINDS, visible = () => true }: RunPage = {}): JobView[] {
+        const jobs = this.state.jobs ({ kinds, targets, before, limit }).filter (visible);
         const active = this.state.activeJobs (SERVICE_KINDS);
         if (before === undefined) {
             const ids = new Set (jobs.map (job => job.id));
-            jobs.unshift (...active.filter (job => !ids.has (job.id) && kinds.includes (job.kind) && (!targets || targets.includes (job.target))));
+            jobs.unshift (...active.filter (job => !ids.has (job.id) && kinds.includes (job.kind) && (!targets || targets.includes (job.target)) && visible (job)));
             jobs.sort ((a, b) => a.queuedAt < b.queuedAt ? -1 : a.queuedAt > b.queuedAt ? 1 : 0);
         }
         return jobs.map (job => this.present (job, active));
@@ -397,7 +401,12 @@ export class BackupService {
         this.publishSchedule (now);
         if (now.getTime () - this.prunedAt >= 3600000) {
             this.prunedAt = now.getTime ();
-            this.state.prune (new Date (now.getTime () - (this.options.historyDays?.() ?? 400) * DAY_MS));
+            const cleanupSources = this.store.snapshot ().sources.filter (source => source.restore.keepDays > 0).map (source => source.id);
+            const handles = this.state.prune (new Date (now.getTime () - (this.options.historyDays?.() ?? 400) * DAY_MS), cleanupSources);
+            // A later restore may get the same handle: its log must start empty.
+            for (const handle of handles) {
+                void fs.rm (path.resolve ('log', handle + '.log'), { force: true }).catch ((error: unknown) => { console.error ('Cannot remove a restore log', error); });
+            }
         }
     }
     /** Sends the next run times when they differ from the ones sent last (a slot passed, or the configuration changed). */

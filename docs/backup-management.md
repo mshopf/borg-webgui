@@ -41,15 +41,23 @@ copying the files, or use `sqlite3 var/state.db ".backup copy.db"`. Earlier vers
 kept runs in `var/backup-state.json`; it is imported on the first start and renamed
 to `var/backup-state.json.migrated`, which can be deleted afterwards. Jobs,
 slot records and audit entries older than `job_history_days` in `server.json`
-(default 400) are removed; log files stay on disk.
+(default 400) are removed, together with the logs of removed restores (so that a later
+restore with the same handle starts with an empty log); other log files stay on disk.
+Restores of a source with `keepDays` stay until the cleanup handled their folder.
 
 Configuration and state files are written as mode `0600`; newly created private
 directories use `0700`. Management saves are serialized, validated, and replaced
 atomically. Every source, repository, credential and user has its own revision: a
 save names the revision it read, so a stale edit gets a conflict instead of silently
 losing another administrator's change, while edits of different objects never
-conflict. Passphrases are plaintext secrets in `etc/secrets`; they are never returned
-by the API, written to logs or recorded in the audit log. Back up `etc` securely.
+conflict. A deleted object's revisions are not reused: `revisionFloor` in
+`management.json` keeps the highest revision of any removed object, and a new object
+starts above it. Passphrases are plaintext secrets in `etc/secrets`; they are never returned
+by the API, written to logs or recorded in the audit log. A save writes new secret files
+before the document and removes deleted ones after it; when the document cannot be
+written, the secrets are put back. Secret files of a save interrupted by a crash
+(`credential-ID` without a credential, temporary files) are removed at the next start.
+Back up `etc` securely.
 
 Set `BORG_WEBGUI_CONFIG_DIR` to use another directory for `server.json`,
 `management.json` and `secrets`. The working directory still determines `var`, `log`,
@@ -72,7 +80,11 @@ A sign-in creates a session: the browser receives the cookie `borg_session`
 and user agent. A session ends after `session_idle_minutes` without a request
 (default 480) and at the latest `session_max_days` after sign-in (default 7); the
 cookie itself lasts until the browser is closed. Disabling or deleting a user ends
-all of their sessions; a new password ends the user's other sessions.
+all of their sessions; a new password ends the user's other sessions. Each session is
+bound to a fingerprint of the password hash it was started with, so a changed password
+ends old sessions even if the server stopped before deleting them; sessions from
+before this binding existed end once, after the upgrade. Open event and log streams
+check the session, the account and the access level again before they send anything.
 
 Scripts keep using HTTP Basic authentication on every request
 (`curl -u user:password https://host/api/status`). A successful Basic verification is
@@ -83,10 +95,14 @@ never shows its own Basic-auth dialog.
 Failed sign-ins, by form or Basic authentication, are counted per user name and per
 client address in memory. From the fifth failure on, the next attempt must wait
 1, 2, 4, … seconds (at most a minute); earlier attempts get `429` with
-`Retry-After` without checking the password. `login_lockout_failures` failures
-(default 10) lock the user for `login_lockout_minutes` (default 15), also for the
-correct password and for scripts. Counters are forgotten after a restart or when
-no failure happened for the lockout period.
+`Retry-After` without checking the password. Attempts still being checked count as
+failures, so parallel requests cannot get past the delay. `login_lockout_failures`
+failures (default 10) lock the user for `login_lockout_minutes` (default 15), also for
+the correct password and for scripts. Counters are forgotten after a restart or when
+no failure happened for the lockout period. At most four passwords are checked at
+once (Argon2 takes 64 MiB each) and 32 more wait; further sign-ins get `429`. A
+password changed or an account disabled while its password is being checked wins:
+the attempt fails.
 
 | API | Purpose |
 | --- | --- |
@@ -111,7 +127,10 @@ the older `X-Borg-Admin: 1` is still accepted.
   ID is the archive prefix (`ID-YYYY-MM-DD-hhmmss`) and the name of its restore index;
   to change it, add a new destination. Destination IDs are unique, and none may be
   another's prefix followed by `-`, so that a prune never matches another
-  destination's archives. Two destinations of one source use different repositories.
+  destination's archives. Two destinations of one source use different repositories
+  (compared by their normalized location). A destination ID that still has job history
+  of another source cannot be added (`409`), so that history never appears under the
+  wrong source; it can be reused once that history is older than `job_history_days`.
 - A **repository** is a Borg repository (`location`: a path, relative to the server's
   working directory, or a Borg SSH address) with an optional credential and
   maintenance settings (scheduled checks, compaction; see
@@ -384,14 +403,15 @@ tab; the overview shows the percentage.
 ### Restores: downloads and cleanup
 
 Besides a restore into the restore directory, a selection can be **downloaded as a
-`.tar` file** (`POST /api/restore/DESTINATION/tar`): `borg export-tar` streams it to the
-browser with the same selection rules, while a shared lock keeps backups from changing
+`.tar` file** (`POST /api/restore/DESTINATION/tar` answers a one-time link that the
+browser opens and saves itself): `borg export-tar` streams it with the same selection
+rules, while a shared lock keeps backups from changing
 the repository meanwhile. When the repository stays busy for 30 seconds (a backup or
 check, or a program outside this server holding Borg's lock), the download is refused
 with the reason, and a restore is the alternative: it waits for the repository. Each
 download is a job (the requester, the selection, the bytes sent) and audited.
 `download_max_bytes` in `server.json` limits downloads by the size the browser
-estimates for the selection; `0` turns downloads off. Downloads hold their lock and Borg
+estimates for the selection and by the bytes actually sent; `0` turns downloads off. Downloads hold their lock and Borg
 process while the browser receives the file; closing the browser or cancelling the job
 ends them.
 
@@ -403,9 +423,18 @@ maintenance time removes the folders of that source's restores that finished mor
 nothing else is left in it; anything else in the restore directory stays. A folder is
 only removed when it lies below the source's current restore directory and every folder
 on the way is a real directory, not a symbolic link. What was removed is listed in the job and the audit log
-(`restore.cleanup`). Restores older than `job_history_days` are no longer known, so their
-folders are not removed; keep `keepDays` below it. The example script in the README
-(`find … -delete`) is not needed for sources with `keepDays`.
+(`restore.cleanup`). Restores of such a source are kept in the job history until the
+cleanup handled their folder, even beyond `job_history_days`. The example script in the
+README (`find … -delete`) is not needed for sources with `keepDays`.
+
+Restores run as root. Borg extracts into a folder that only root can enter (`0700`);
+afterwards the server removes setuid and setgid bits of regular files and deletes device
+nodes, FIFOs and sockets, without following symbolic links, lists each change in the
+restore log, and only then gives the folder its normal mode. File capabilities
+(`security.capability`) and other extended attributes are restored as Borg stored them,
+so mount the restore directory `nosuid,nodev` (with `nosuid`, the kernel ignores file
+capabilities, too). A restore is refused when its folder would not lie below the
+source's restore directory, or when a folder on the way is a symbolic link.
 
 ## Remote/pull mode
 
@@ -521,7 +550,11 @@ existed have no saved job and are available only to administrators.
 ### Exclusions
 
 A source's exclusions apply to all its destinations; a destination adds its own
-`extraPatterns`.
+`extraPatterns`. Local sources always exclude this service's configuration directory
+(`etc`, or the directory `BORG_WEBGUI_CONFIG_DIR` names: passphrases, password hashes),
+its state directory `var` (session hashes, the audit log) and the local repositories,
+whether or not the **webgui** template is selected; that template adds the logs,
+restore indexes and restore directories. Back up `etc` separately and securely.
 
 ## Restores
 
@@ -547,8 +580,13 @@ The server migrates once at startup, before it reads `server.json`:
   first destination; `compact` becomes `maintenance.compact: "after-prune"`.
   Grants become levels per source (`run` → operate, `restore` → restore, `browse` →
   browse; the highest wins; `*` stays `*`). Note that levels are cumulative: a user
-  who could only run a backup may now also browse and restore it. Passphrases move
-  to `etc/secrets`. Existing indexes and their repository bindings stay valid.
+  who could only run a backup may now also browse and restore it, and a level applies
+  to every destination of its source. Every destination where a user gains rights is
+  listed in the audit entry (`accessExpansions`: user, source, new level, the old
+  grants per destination, what is added and why) and printed as an `Access widened: …`
+  line by `npm run setup -- migrate` and in the server log; review them after the
+  migration. Passphrases move to `etc/secrets`. Existing indexes and their repository
+  bindings stay valid.
 - The legacy restore trees in `server.json` (`data`, `borg_repo`) become external
   sources, one per tree, named after it, disabled (enable their schedule to let the
   server refresh the index instead of a cron job) and bound to their repository.
@@ -560,7 +598,10 @@ The server migrates once at startup, before it reads `server.json`:
 The originals stay as `etc/management.v1.json` and `etc/server.v1.json`, and the
 audit log has a `config.migrate` entry. `config.js` is no longer evaluated; starting
 with only `config.js` fails with a message naming `npm run setup -- migrate`, which
-converts it (and refuses JavaScript hooks unless `--drop-hooks` is given).
+converts it (and refuses JavaScript hooks unless `--drop-hooks` is given). It
+validates the whole conversion (settings, users, legacy trees) before it writes any
+file; when an earlier attempt stopped after writing `server.json` but before
+`management.json`, running it again still imports the users of `config.js`.
 
 ## Validation
 

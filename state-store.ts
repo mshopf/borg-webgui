@@ -124,11 +124,9 @@ export interface Session {
     expires: string;
     address: string;
     userAgent: string;
+    /** Fingerprint of the user's password hash at sign-in; sessions saved before it existed have none and no longer count. */
+    credential?: string;
 }
-const sessionRowSchema = z.object ({
-    id_hash: z.string (), user: z.string (), created: z.string (), last_seen: z.string (), expires: z.string (), address: z.string (), user_agent: z.string ()
-}).transform (row => ({ idHash: row.id_hash, user: row.user, created: row.created, lastSeen: row.last_seen, expires: row.expires,
-    address: row.address, userAgent: row.user_agent }));
 export interface JobQuery {
     kinds: readonly JobKind[];
     /** Restrict to these targets (null: all) ... */
@@ -156,6 +154,11 @@ const legacyRunSchema = z.strictObject ({
 const legacyStateSchema = z.strictObject ({ version: z.literal (1), slots: z.record (z.string (), z.string ()), runs: z.array (legacyRunSchema).max (500) });
 
 const text = z.string ().nullable ().transform (value => value ?? undefined);
+const sessionRowSchema = z.object ({
+    id_hash: z.string (), user: z.string (), created: z.string (), last_seen: z.string (), expires: z.string (), address: z.string (), user_agent: z.string (),
+    credential: text
+}).transform (row => defined ({ idHash: row.id_hash, user: row.user, created: row.created, lastSeen: row.last_seen, expires: row.expires,
+    address: row.address, userAgent: row.user_agent, credential: row.credential }));
 function json<T extends z.ZodType> (schema: T) {
     return z.string ().nullable ().transform ((value): unknown => value === null ? undefined : JSON.parse (value)).pipe (schema.optional ());
 }
@@ -232,7 +235,8 @@ const MIGRATIONS = [
     `ALTER TABLE jobs ADD COLUMN details TEXT;
     CREATE TABLE repository_status (repository_id TEXT PRIMARY KEY, location TEXT NOT NULL, status TEXT NOT NULL) STRICT, WITHOUT ROWID;`,
     `CREATE TABLE notifications (key TEXT PRIMARY KEY, active INTEGER NOT NULL, since TEXT NOT NULL, notified INTEGER NOT NULL, notified_at TEXT,
-        reported INTEGER NOT NULL, data TEXT NOT NULL) STRICT, WITHOUT ROWID;`
+        reported INTEGER NOT NULL, data TEXT NOT NULL) STRICT, WITHOUT ROWID;`,
+    'ALTER TABLE sessions ADD COLUMN credential TEXT'
 ];
 const SCHEMA_VERSION = 1 + MIGRATIONS.length;
 const JOB_COLUMNS = 'rowid AS seq, id, kind, target, source_id, source_name, destination_name, origin, requested_by, state, queued_at, started_at, ' +
@@ -295,6 +299,7 @@ export class StateStore {
             since: db.prepare (`SELECT ${JOB_COLUMNS} FROM jobs WHERE kind IN (SELECT value FROM json_each ($kinds)) AND queued_at >= $since
                 ORDER BY queued_at, rowid`),
             lastArchive: db.prepare (`SELECT max (archive) AS archive FROM jobs WHERE target = ? AND kind = 'backup'`),
+            otherSource: db.prepare (`SELECT source_id FROM jobs WHERE target = ? AND kind IN ('backup', 'index', 'restore', 'download') AND source_id IS NOT ? LIMIT 1`),
             toClean: db.prepare (`SELECT ${JOB_COLUMNS} FROM jobs WHERE kind = 'restore' AND source_id = ? AND finished_at < ?
                 AND state NOT IN ('queued', 'waiting', 'running') AND json_extract (details, '$.cleanedAt') IS NULL ORDER BY finished_at LIMIT 1000`),
             lastFiles: db.prepare (`SELECT json_extract (statistics, '$.files') AS files FROM jobs WHERE target = ? AND kind = 'backup'
@@ -312,12 +317,15 @@ export class StateStore {
             audit: db.prepare ('INSERT INTO audit (at, user, action, target, detail) VALUES (?, ?, ?, ?, ?)'),
             listAudit: db.prepare ('SELECT id, at, user, action, target, detail FROM audit WHERE ($before IS NULL OR at < $before) ORDER BY at DESC, id DESC LIMIT $limit'),
             sameAuditTime: db.prepare ('SELECT id, at, user, action, target, detail FROM audit WHERE at = ? AND id < ? ORDER BY id DESC'),
-            pruneJobs: db.prepare (`DELETE FROM jobs WHERE queued_at < ? AND state NOT IN ('queued', 'waiting', 'running')`),
+            pruneJobs: db.prepare (`DELETE FROM jobs WHERE queued_at < $cutoff AND state NOT IN ('queued', 'waiting', 'running')
+                AND NOT (kind = 'restore' AND json_extract (details, '$.cleanedAt') IS NULL AND source_id IN (SELECT value FROM json_each ($sources)))
+                RETURNING kind, handle`),
             pruneSlots: db.prepare ('DELETE FROM schedule_slots WHERE slot < ?'),
             pruneAudit: db.prepare ('DELETE FROM audit WHERE at < ?'),
-            putSession: db.prepare ('INSERT INTO sessions VALUES (?, ?, ?, ?, ?, ?, ?)'),
+            putSession: db.prepare ('INSERT INTO sessions (id_hash, user, created, last_seen, expires, address, user_agent, credential) VALUES (?, ?, ?, ?, ?, ?, ?, ?)'),
             getSession: db.prepare ('SELECT * FROM sessions WHERE id_hash = ?'),
             touchSession: db.prepare ('UPDATE sessions SET last_seen = ? WHERE id_hash = ?'),
+            bindSession: db.prepare ('UPDATE sessions SET credential = ? WHERE id_hash = ?'),
             deleteSession: db.prepare ('DELETE FROM sessions WHERE id_hash = ?'),
             deleteUserSessions: db.prepare ('DELETE FROM sessions WHERE user = ? AND id_hash IS NOT ?'),
             pruneSessions: db.prepare ('DELETE FROM sessions WHERE expires <= ? OR last_seen <= ?'),
@@ -431,6 +439,12 @@ export class StateStore {
     restoresToClean (sourceId: string, before: string): Job[] {
         return this.statements.toClean.all (sourceId, before).map (row => toJob (jobRowSchema.parse (row)));
     }
+    /** A source other than `sourceId` that has jobs of the destination `target` (null: jobs without a source), if any. */
+    otherSourceOf (target: string, sourceId: string): string | null | undefined {
+        const row = this.statements.otherSource.get (target, sourceId);
+        if (row === undefined) return undefined;
+        return typeof row.source_id === 'string' ? row.source_id : null;
+    }
     lastArchive (target: string): string | undefined {
         const value = this.statements.lastArchive.get (target)?.archive;
         return typeof value === 'string' ? value : undefined;
@@ -478,24 +492,32 @@ export class StateStore {
         return rows.reverse ();
     }
 
-    /** Removes finished jobs, slot records and audit entries older than `cutoff`. */
-    prune (cutoff: Date): void {
+    /**
+     * Removes finished jobs, slot records and audit entries older than `cutoff`. Restores of `cleanupSources`
+     * (sources that remove old restore folders) stay until a cleanup handled their folder. Returns the
+     * handles of the removed restores, whose logs are due for removal.
+     */
+    prune (cutoff: Date, cleanupSources: readonly string[] = []): string[] {
         const time = cutoff.toISOString ();
-        this.transaction (() => {
-            this.statements.pruneJobs.run (time);
+        return this.transaction (() => {
+            const removed = this.statements.pruneJobs.all ({ cutoff: time, sources: JSON.stringify (cleanupSources) });
             this.statements.pruneSlots.run (time);
             this.statements.pruneAudit.run (time);
+            return removed.flatMap (row => row.kind === 'restore' && typeof row.handle === 'string' ? [row.handle] : []);
         });
     }
 
     createSession (session: Session): void {
-        this.statements.putSession.run (session.idHash, session.user, session.created, session.lastSeen, session.expires, session.address, session.userAgent);
+        this.statements.putSession.run (session.idHash, session.user, session.created, session.lastSeen, session.expires, session.address, session.userAgent,
+            session.credential ?? null);
     }
     session (idHash: string): Session | undefined {
         const row = this.statements.getSession.get (idHash);
         return row === undefined ? undefined : sessionRowSchema.parse (row);
     }
     touchSession (idHash: string, at: Date): void { this.statements.touchSession.run (at.toISOString (), idHash); }
+    /** Moves a session to a new password (the user changed the own password in it). */
+    bindSession (idHash: string, credential: string): void { this.statements.bindSession.run (credential, idHash); }
     deleteSession (idHash: string): void { this.statements.deleteSession.run (idHash); }
     /** Ends every session of `user`, except the one with hash `except`; returns how many ended. */
     deleteUserSessions (user: string, except?: string): number {

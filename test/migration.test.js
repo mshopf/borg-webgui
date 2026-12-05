@@ -13,9 +13,10 @@ async function sandbox (t) {
     const previous = process.cwd (); process.chdir (dir);
     t.after (async () => { process.chdir (previous); await fs.rm (dir, { recursive: true, force: true }); });
     await fs.mkdir ('etc');
-    const audit = [];
-    const open = () => ManagementStore.open (path.join (dir, 'etc'), { audit: (action, target, detail) => { audit.push ({ action, target, detail }); } });
-    return { dir, audit, open };
+    const audit = [], reported = [];
+    const open = () => ManagementStore.open (path.join (dir, 'etc'), { audit: (action, target, detail) => { audit.push ({ action, target, detail }); },
+        report: lines => { reported.push (...lines); } });
+    return { dir, audit, open, reported };
 }
 const write = (file, value) => fs.writeFile (file, JSON.stringify (value, null, 2));
 const read = async file => JSON.parse (await fs.readFile (file, 'utf8'));
@@ -23,7 +24,7 @@ const backup = (id, extra) => ({ id, name: id + ' disk', mode: 'local', reposito
 const user = (id, grants, admin = false) => ({ id, passwordHash: hash, enabled: true, admin, grants });
 
 test ('a version 1 document becomes sources with destinations, shared repositories, access levels and secret files', async t => {
-    const { audit, open } = await sandbox (t);
+    const { audit, open, reported } = await sandbox (t);
     const v1 = { version: 1, revision: 17,
         backups: [
             backup ('web-local', { sourceId: 'web', sourceName: 'Web', repository: '/repo/web', credentialId: 'key', exclusions: ['*.tmp', '*.iso'], compact: true, enabled: true }),
@@ -77,6 +78,13 @@ test ('a version 1 document becomes sources with destinations, shared repositori
     assert.match (audit[0].detail.conflicts.join ('\n'), /source web: one-file-system and exclude-caches options of web-local kept, web-offsite differed/);
     assert.match (audit[0].detail.conflicts.join ('\n'), /source web: restore directory of web-local kept, web-offsite differed/);
     assert.match (audit[0].detail.conflicts.join ('\n'), /user dave: grant for unknown backup gone dropped/);
+    // Levels per source can widen access: each case is audited and reported.
+    assert.deepEqual (audit[0].detail.accessExpansions, [
+        { user: 'alice', source: 'web', level: 'restore', destinations: [{ id: 'web-local', before: ['browse'], added: ['restore'], reason: 'another destination of the source had a higher grant' }] },
+        { user: 'bob', source: 'mail', level: 'operate', destinations: [{ id: 'mail', before: ['run'], added: ['browse', 'restore'], reason: 'run became operate, which includes browse and restore' }] }]);
+    assert.deepEqual (reported, [
+        'Access widened: user alice has restore on source web: web-local (was browse; another destination of the source had a higher grant)',
+        'Access widened: user bob has operate on source mail: mail (was run; run became operate, which includes browse and restore)']);
     assert.equal (JSON.stringify (audit).includes ('p@ss'), false);
     // Opening again changes nothing.
     await open ();

@@ -20,7 +20,7 @@ contract for the UI: what each route takes, returns and requires.
   each `path: problem`), `401`, `403` (not permitted), `404` (unknown, or not visible to
   this user), `409` (conflict: stale revision, object in use, job already active or no
   longer active, repository busy), `413` (a download larger than allowed), `415`, `429`
-  (sign-in throttled; `Retry-After`), `503` (stopping).
+  (sign-in throttled or too many sign-ins at once; `Retry-After`), `503` (stopping).
 - **Times** are ISO 8601 strings in UTC (`2026-12-04T03:00:00.000Z`). Archive names are
   `DESTINATION-YYYY-MM-DD-hhmmss` (UTC); browsing and restoring use the
   `YYYY-MM-DD-hhmmss` part.
@@ -133,7 +133,8 @@ repository's credential has a passphrase and its key was never exported.
 | `GET /api/data/:destination/PATH?revision=R` | browse | union view of all archives: `{ a, s, t, l, C, S, c: { NAME: node } }` |
 | `GET /api/data/:destination/PATH?archive=N&cursor=C&revision=R` | browse | one archive, 200 entries per page: `{ c: { NAME: node }, next }` (`next` is the next cursor or null) |
 | `POST /api/restore/:destination` | restore | body `{ archive, list }` → the restore handle (a JSON string) |
-| `POST /api/restore/:destination/tar` | restore | body `{ archive, list, estimatedBytes? }` → the selection as `DESTINATION-ARCHIVE.tar` (`application/x-tar`, streamed) |
+| `POST /api/restore/:destination/tar` | restore | body `{ archive, list, estimatedBytes? }` → `{ url }`: a one-time download link, valid for 60 seconds |
+| `GET /api/restore/tar/:ticket` | restore | the selection as `DESTINATION-ARCHIVE.tar` (`application/x-tar`, streamed, `Content-Disposition: attachment`) |
 
 A destination without a restore index answers `404`. Directory names in `c` start with
 `/`; nodes have `s` size, `t` time, `l` link target, `C`/`S` file count and size of a
@@ -156,21 +157,42 @@ later changes do not affect it. It extracts into
 
 A **download** sends the same selection (the same Borg patterns) as a tar file from
 `borg export-tar`, with `--strip-components` of the extract arguments (the others do not
-apply). It takes a shared repository lock: when the repository is busy for 30 seconds
+apply). It takes two steps, so that the browser saves the file itself instead of holding
+it in memory: `POST …/tar` checks access, the selection, the limit and the repository and
+answers `{ url }`; `GET` on that URL (once, within 60 seconds, by the same user and, for
+the web UI, the same session; otherwise `404`) checks access and the limit again and
+streams the file. Scripts do the same with their Basic credentials:
+
+```Shell
+url=$(curl -su user:password -H 'Content-Type: application/json' \
+  -d '{"archive":"2026-11-30-030000","list":["etc/hosts"]}' https://host/api/restore/fileserver-local/tar | jq -r .url)
+curl -su user:password -OJ "https://host$url"
+```
+
+A download takes a shared repository lock: when the repository is busy for 30 seconds
 (a backup, a check, or a program outside this server), it is refused with `409` and the
-reason ("The repository is in use by …; request a restore instead"). `download_max_bytes`
-in `server.json` limits downloads by the client's `estimatedBytes` (then required; `413`
-when larger, `400` when missing); `0` disables downloads (`403`); the overview's and
-`/api/status`'s `downloads` say so. Errors before the first byte are answered as usual
-(`500` when Borg fails); a failure while streaming ends the connection, so the file is
-incomplete rather than wrong. Each download is a `download` job of the requester (running
-while it streams; `details` has the selection and the bytes sent), audited as
-`restore.download`. Cancelling it, or closing the connection, stops Borg.
+reason ("The repository is in use by …; request a restore instead"), by the `POST`
+before a link is issued and, should it be busy again then, by the `GET`.
+`download_max_bytes` in `server.json` limits downloads by the client's `estimatedBytes`
+(`413` at the `POST` when larger; it may be left out when sizes are unknown) and by the
+bytes actually sent: a larger tar stops Borg, ends the connection and leaves the job as an
+error ("Over the download limit; request a restore"). `0` disables downloads (`403`); the
+overview's and `/api/status`'s `downloads` say so. The `GET` answers errors before the
+first byte with a short `text/plain` message (`409` busy or cancelled first, `413` over
+the limit, `500` "The download failed; see the job log", with Borg's output in the job
+log); a failure while streaming ends the connection, so the file is incomplete rather
+than wrong. Each download is a `download` job of the requester (running while it streams;
+`details` has the selection and the bytes sent), audited as `restore.download`.
+Cancelling it, or closing the connection, stops Borg. Restore and download logs hide the
+repository passphrase like backup logs.
+
+A request body that is not valid JSON is answered `400` "Invalid JSON".
 
 `GET /api/status`: browsable trees (`backups`: destination → archive count), the client
 limits (`config`), `downloads` (as in the overview; the restore browser offers **Download
 as .tar** only when enabled), and, for scripts, restore rows (`state`), `scheduled`
-destinations and `backupRuns` (jobs).
+destinations and `backupRuns` (jobs the user may see, as in `/api/jobs`: repository
+jobs only for administrators).
 
 ## Jobs
 
@@ -235,7 +257,8 @@ which job it waits for in `message`.
 
 `GET /api/events` (`Accept: text/event-stream`) sends what changes, each event filtered
 with the user's current levels. A comment line every 25 seconds keeps it open; it ends
-when the session ends or the user is disabled. Reload the REST data after every
+when the session ends, the password changes or the user is disabled (checked before
+every event). A followed job log ends as soon as the user may no longer read it. Reload the REST data after every
 (re)connect, then apply events.
 
 | Event | Data | Sent to |
@@ -273,7 +296,10 @@ stored revision (`409` "was changed meanwhile; reload before saving", or "no lon
 exists"); edits of other objects never conflict. A `revision` inside the object is
 ignored, so the object from `GET` can be sent back. The ID in the path must equal the
 object's ID. `changes` lists every object the write changed (deleting a source also
-changes the users that had access to it). Unknown objects in `DELETE` are `404`.
+changes the users that had access to it). Unknown objects in `DELETE` are `404`. An
+object created after a deletion gets a revision above the deleted one's, so a stale
+revision never matches its replacement. Adding a destination whose ID has job history of
+another source is `409`.
 
 **Source**
 
@@ -366,7 +392,12 @@ source host. Deleting a credential in use is `409`.
   "password": "…" }                                     // write only, 12–1024 characters; required for new users
 ```
 
-Disabling a user ends its sessions; a new password ends its other sessions. The last
+The server records `createdAt` when it creates a user (not returned): restores and
+downloads requested before that time belong to an earlier account of the same name, so
+the new account does not see, read or cancel them as their requester.
+
+Disabling a user ends its sessions; a new password ends its other sessions (sessions
+are bound to the password hash, so this holds even after a crash). The last
 enabled administrator cannot be removed or disabled (`409`).
 
 **Settings**
@@ -478,7 +509,7 @@ and, for local sources, every absolute repository location (`pp:`).
 | `restore.download`, `download.cancel` | job ID; archive, number of paths and first path |
 | `restore.cleanup` (user `system`, target the source) | job ID, number of folders removed, the first 100 of them, how many were already gone |
 | `session.login`, `session.logout`, `session.failed`, `session.lockout` | client address (method, lockout end) |
-| `config.migrate` (user `system`) | version migrated from, sources, repositories, moved passphrases, legacy trees, conflicts |
+| `config.migrate` (user `system`) | version migrated from, sources, repositories, moved passphrases, legacy trees, conflicts, access widened by the migration (`accessExpansions`) |
 | `settings.save` | number of recipients, webhook host (never its path or query), whether tokens changed, stale hours, warnings, metrics |
 | `notification.test` | each channel's result |
 | `notification.failed` (user `system`, target the channel) | title of the message, error |

@@ -1,6 +1,7 @@
 import path from 'node:path';
 import { promises as fs } from 'node:fs';
 import { BackupLog } from './backup-process';
+import { plainBelow } from './restore-folder';
 import type { Job } from './state-store';
 
 /** A folder a restore job extracted into: `…/ARCHIVE/USER-HANDLE`. */
@@ -15,21 +16,6 @@ export function cleanupFolder (job: Job): CleanupFolder | undefined {
     return { job: job.id, directory: job.params.directory, archive: job.params.archive, user: job.requestedBy, handle: job.handle };
 }
 function missing (error: unknown): boolean { return error instanceof Error && 'code' in error && error.code === 'ENOENT'; }
-/**
- * True when `directory` lies below `root` and every folder from there down is a real directory: a
- * symbolic link put in place of the archive folder (or of the folder itself) must not redirect the removal.
- */
-async function plainBelow (root: string, directory: string): Promise<boolean> {
-    const relative = path.relative (root, directory);
-    if (!relative || relative.startsWith ('..') || path.isAbsolute (relative)) return false;
-    let current = root;
-    for (const part of relative.split (path.sep)) {
-        current = path.join (current, part);
-        if (!(await fs.lstat (current)).isDirectory ()) return false;
-    }
-    return true;
-}
-
 /**
  * Removes the folders of finished restores, and nothing else: each must be an absolute directory named
  * `USER-HANDLE` of its job inside a folder named after its archive (which is removed, too, when empty),
