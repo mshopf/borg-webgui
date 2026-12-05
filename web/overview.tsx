@@ -56,7 +56,7 @@ export function OverviewView () {
                     {overview.sources.length ? (
                         <div class="scroll-x">
                             <table class="t status">
-                                <thead><tr><th>Destination</th><th>Last result</th><th>Last 30 days</th><th>Next run</th><th class="r">Archives</th><th class="r">Stored</th><th /></tr></thead>
+                                <thead><tr><th>Destination</th><th>Last result</th><th>Last 30 days</th><th>Next run</th><th class="r">Archives</th><th class="r" title="Original size of the last successful backup">Backup size</th><th /></tr></thead>
                                 <tbody>
                                     {overview.sources.map (source => <SourceRows key={source.id} source={source} now={now} busy={busy} onRun={run} onCancel={cancel} />)}
                                 </tbody>
