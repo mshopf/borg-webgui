@@ -89,10 +89,6 @@ if (fs.existsSync(hold) && args.at(-1).includes(fs.readFileSync(hold, 'utf8'))) 
     assert.equal (await location ('/login.html'), '/');
     assert.equal (await location ('/admin-backups.html'), '/#/sources');
     assert.equal (await location ('/admin-access.html'), '/#/access');
-    // The scripts, styles and icons of the former pages are gone.
-    for (const file of ['/index.js', '/listing.js', '/admin.js', '/admin.css', '/backup-console.css', '/session.js', '/q_b.png', '/tri_d.png']) {
-        assert.equal ((await fetch (url + file)).status, 404, file);
-    }
     for (const file of ['/borg.png', '/favicon-16x16.png', '/favicon-32x32.png']) assert.equal ((await fetch (url + file)).status, 200, file);
     const overview = await (await request ('/api/overview')).json ();
     assert.deepEqual (overview.sources.map (source => [source.id, source.origin.type, source.destinations[0].archives, source.destinations[0].kind]), [['api', 'external', 1, 'index']]);

@@ -1,9 +1,9 @@
 # Scheduled backup management
 
-The TypeScript server now runs the backup workflow alongside restore browsing. It
-supports Borg **1.x** (matching the supplied scripts), OpenSSH, and Linux/Unix
-socket forwarding. It does not run backups while you configure or test this
-checkout: a definition must be enabled for its schedule, or explicitly run.
+The server runs backups of local and SSH-pulled sources, keeps the restore indexes
+and maintains the repositories. It supports Borg **1.x**, OpenSSH, and Linux/Unix
+socket forwarding. Nothing runs until a destination's schedule is switched on or it
+is run explicitly.
 
 ## Setup and configuration
 
@@ -63,8 +63,8 @@ backup listings, and logs require authentication and are filtered by permissions
 ### Sign-in and sessions
 
 The web UI (`/`) shows its sign-in view whenever the server has no session for the
-browser and continues where it was afterwards; `/login.html?next=PAGE` leads there and
-back to `PAGE` after signing in. **Sign out** is in the user menu at the top right.
+browser and continues where it was afterwards; `/?next=PATH` returns to `PATH` after
+signing in. **Sign out** is in the user menu at the top right.
 A sign-in creates a session: the browser receives the cookie `borg_session`
 (`HttpOnly`, `SameSite=Strict`, `Path=/`, and `Secure` when served over HTTPS), and
 `var/state.db` stores only a SHA-256 hash of it with the user, times, client address
@@ -132,14 +132,13 @@ and keep it separately according to your Borg recovery procedures.
 Administrators edit this model in the web UI: **Sources** (each source with its
 destinations, schedules and retention), **Repositories** (repositories, Initialize and
 credentials) and **Access** (levels per user and source, users, the audit log); see the
-README's client usage. Each object is saved on its own with the revision it was read
+README's [web UI](../README.md#using-the-web-ui). Each object is saved on its own with the revision it was read
 at, so two administrators editing different objects never conflict; when the same
 object was saved meanwhile, the UI keeps the draft and offers to reload. Passphrases and
-passwords are write-only in the UI as in the API. The former administration pages
-(`/admin-backups.html`, `/admin-access.html`) redirect to these views. Every setting is
-also available through the API described in [api.md](api.md).
+passwords are write-only in the UI as in the API. Every setting is also available
+through the API described in [api.md](api.md).
 
-The local/active workflow replaces `borg.sh`:
+A backup run:
 
 1. Create an archive named `ID-YYYY-MM-DD-hhmmss` (timestamp in UTC).
 2. Use lz4 by default, no atime/BSD-flag recording, numeric ownership, one filesystem
@@ -406,8 +405,8 @@ folders are not removed; keep `keepDays` below it. The example script in the REA
 
 ## Remote/pull mode
 
-Pull mode replaces `borgpull.sh` and the remote `borg.sh` invocation with
-server-managed Borg commands. The source host needs:
+In pull mode the server runs `borg create` on the source host over SSH, writing into
+a repository on the server. The source host needs:
 
 - Borg 1.x and `socat` in the remote account's PATH (and `timeout` for hooks);
 - SSH key authentication from the server and permission to read the source paths;
@@ -418,8 +417,7 @@ The service creates a unique private local Unix socket. Each accepted connection
 runs `borg serve --append-only --restrict-to-repository ABSOLUTE_REPOSITORY`.
 OpenSSH forwards a unique remote socket to it using `-R`. On the source host,
 Borg runs with a `BORG_RSH` command that connects to that socket through `socat`.
-The repository path must be absolute on the server. `backupall.sh` and a separate
-local `socat` daemon are no longer needed.
+The repository path must be absolute on the server.
 
 The command and optional repository passphrase go through SSH stdin. The
 passphrase is absent from SSH process arguments and API responses. SSH is

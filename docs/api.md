@@ -164,8 +164,8 @@ while it streams; `details` has the selection and the bytes sent), audited as
 
 `GET /api/status`: browsable trees (`backups`: destination → archive count), the client
 limits (`config`), `downloads` (as in the overview; the restore browser offers **Download
-as .tar** only when enabled), and for scripts of the former main page restore rows
-(`state`), `scheduled` destinations and `backupRuns` (jobs).
+as .tar** only when enabled), and, for scripts, restore rows (`state`), `scheduled`
+destinations and `backupRuns` (jobs).
 
 ## Jobs
 

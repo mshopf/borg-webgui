@@ -164,7 +164,7 @@ test ('every route checks the access level of the source', { timeout: 60000 }, a
         'backup,backup,backup,download,download,download,initialize,restore,restore,restore']);
     const filtered = await (await call ('admin', '/api/jobs?kind=restore&destination=web-local')).json ();
     assert.deepEqual (filtered.map (item => item.destinationId), ['web-local', 'web-local', 'web-local']);
-    // The main page and the overview.
+    // The status and the overview.
     const status = [];
     for (const level of LEVELS) status.push (Object.keys ((await (await call (level, '/api/status')).json ()).backups).join (','));
     assert.deepEqual (status, ['', 'web-local', 'web-local', 'web-local', 'web-local']);
