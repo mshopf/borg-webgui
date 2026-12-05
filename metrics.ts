@@ -104,7 +104,7 @@ export function metricsRoutes ({ access, config, maintenance, state, store, cloc
                 metrics.sample (repository + 'last_check_result', labels, status.lastCheckResult === undefined ? undefined : status.lastCheckResult === 'ok' ? 0 : 2);
             }
         }
-        const active = state.activeJobs ([...SERVICE_KINDS, 'restore']);
+        const active = state.activeJobs ([...SERVICE_KINDS, 'restore', 'download']);
         metrics.family ('borg_webgui_jobs_running', 'Jobs running now.');
         metrics.family ('borg_webgui_jobs_waiting', 'Jobs queued or waiting for their repository.');
         metrics.sample ('borg_webgui_jobs_running', {}, active.filter (job => job.state === 'running').length);

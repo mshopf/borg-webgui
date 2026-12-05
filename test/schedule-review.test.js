@@ -291,3 +291,126 @@ test ('a stalled free-space reading neither delays the other locations nor stop 
     await maintenance.stop ();
     assert.ok (Date.now () - stopping < 40);
 });
+
+const { lastFailure } = require ('../dist/health');
+let sequence = 0;
+/** A finished job of `target`, queued at `queuedAt`. */
+const finished = (target, fields) => ({ id: 'job-' + String (++sequence), kind: 'backup', target, origin: 'manual', state: 'done', message: 'done',
+    queuedAt: '2026-11-01T03:00:00.000Z', finishedAt: '2026-11-01T04:00:00.000Z', ...fields });
+
+test ('a destination moved to another repository does not inherit the old repository\'s runs', async t => {
+    const { store, state, defer } = await sandbox (t);
+    const service = new BackupService (store, state, async () => 0);
+    defer (() => service.stop ());
+    service.tick (new Date ('2026-11-01T00:00:00Z'));
+    state.putJob (finished ('web', { details: { repository: 'repo' }, statistics: { files: 500 } }));
+    const plan = () => destinationPlan (store.snapshot (), 'web');
+    const health = at => destinationHealth (plan (), state, new Date (at), 36);
+    assert.equal (health ('2026-11-01T10:00:00Z').success.finishedAt, '2026-11-01T04:00:00.000Z');
+    // Moved on December 4th: no success into the new repository yet, and stale counts from the move.
+    await store.update (draft => { draft.sources[0].destinations[0].repository = 'other'; });
+    service.tick (new Date ('2026-12-04T10:00:00Z'));
+    let moved = health ('2026-12-04T12:00:00Z');
+    assert.deepEqual ([moved.success, moved.latest?.kind === 'backup' ? moved.latest.state : undefined, moved.stale], [undefined, 'skipped', false]);
+    assert.equal (health ('2026-12-06T12:00:00Z').stale, true);
+    assert.equal (state.lastFileCount ('web', 'other'), undefined);
+    assert.equal (state.lastFileCount ('web', 'repo'), 500);
+    // Rows from before repositories were recorded still count.
+    state.putJob (finished ('web', { queuedAt: '2026-12-05T03:00:00.000Z', finishedAt: '2026-12-05T04:00:00.000Z' }));
+    moved = health ('2026-12-05T12:00:00Z');
+    assert.equal (moved.success.finishedAt, '2026-12-05T04:00:00.000Z');
+    // New runs record their repository.
+    const run = service.enqueue ('web');
+    await service.idle ();
+    assert.equal (state.job (run.id).details.repository, 'other');
+});
+
+test ('cancellations by a user never end a failure, however many follow it', async t => {
+    const { store, state } = await sandbox (t);
+    state.putJob (finished ('web', { state: 'error', message: 'Backup operation failed; see log' }));
+    for (let i = 0; i < 60; i++) state.putJob (finished ('web', { state: 'cancelled', message: 'Cancelled', queuedAt: '2026-11-02T03:' + String (i).padStart (2, '0') + ':00.000Z' }));
+    assert.equal (destinationHealth (destinationPlan (store.snapshot (), 'web'), state, new Date ('2026-11-03T00:00:00Z'), 36).failed?.state, 'error');
+    // A timeout is a failure, too.
+    state.putJob (finished ('web', { state: 'cancelled', message: 'Timed out after 720 minutes', queuedAt: '2026-11-02T05:00:00.000Z' }));
+    assert.equal (destinationHealth (destinationPlan (store.snapshot (), 'web'), state, new Date ('2026-11-03T00:00:00Z'), 36).failed?.message, 'Timed out after 720 minutes');
+    // Compactions and cleanups alike.
+    state.putJob (finished ('repo', { kind: 'compact', state: 'error', message: 'Compaction failed; see log' }));
+    state.putJob (finished ('repo', { kind: 'compact', state: 'cancelled', message: 'Cancelled', queuedAt: '2026-11-02T03:00:00.000Z' }));
+    assert.equal (lastFailure (state, 'repo', ['compact'])?.message, 'Compaction failed; see log');
+    state.putJob (finished ('web', { kind: 'cleanup', state: 'error', message: 'Some restore folders could not be removed; see log' }));
+    state.putJob (finished ('web', { kind: 'cleanup', state: 'cancelled', message: 'Cancelled', queuedAt: '2026-11-02T03:00:00.000Z' }));
+    assert.equal (lastFailure (state, 'web', ['cleanup'])?.state, 'error');
+});
+
+test ('pruning goes by when jobs finished and keeps the outcomes health is computed from', async t => {
+    const { store, state, defer } = await sandbox (t);
+    const service = new BackupService (store, state, async () => 0, { historyDays: () => 30 });
+    defer (() => service.stop ());
+    const success = finished ('web', { queuedAt: '2026-09-01T03:00:00.000Z', finishedAt: '2026-09-01T04:00:00.000Z' });
+    const failure = finished ('web', { state: 'error', queuedAt: '2026-09-02T03:00:00.000Z', finishedAt: '2026-09-02T04:00:00.000Z' });
+    const cancelled = finished ('web', { state: 'cancelled', message: 'Cancelled', queuedAt: '2026-09-03T03:00:00.000Z', finishedAt: '2026-09-03T04:00:00.000Z' });
+    const older = finished ('web', { queuedAt: '2026-08-01T03:00:00.000Z', finishedAt: '2026-08-01T04:00:00.000Z' });
+    // Queued long ago, but finished within the history.
+    const long = finished ('mail-check', { kind: 'check', target: 'other', queuedAt: '2026-10-01T03:00:00.000Z', finishedAt: '2026-11-20T03:00:00.000Z' });
+    const check = finished ('repo', { kind: 'check', state: 'error', queuedAt: '2026-08-01T05:00:00.000Z', finishedAt: '2026-08-01T06:00:00.000Z' });
+    const oldCheck = finished ('repo', { kind: 'check', queuedAt: '2026-07-01T05:00:00.000Z', finishedAt: '2026-07-01T06:00:00.000Z' });
+    for (const job of [success, failure, cancelled, older, long, check, oldCheck]) state.putJob (job);
+    // Slot records outlive the history: at least 60 days.
+    state.claimSlot ('web', '2026-10-20T03:00:00.000Z', 'queued', success.id);
+    state.claimSlot ('web', '2026-09-20T03:00:00.000Z', 'queued', success.id);
+    service.tick (new Date ('2026-12-04T10:00:00Z'));
+    const left = new Set (state.jobs ({ kinds: ['backup', 'check'], limit: 100 }).map (job => job.id));
+    // Newest job (cancelled), newest decisive (failure), newest success; the older success and check go.
+    assert.deepEqual ([success, failure, cancelled, older, long, check, oldCheck].map (job => left.has (job.id)), [true, true, true, false, true, true, true]);
+    assert.deepEqual ([state.slotOutcome ('web', '2026-10-20T03:00:00.000Z'), state.slotOutcome ('web', '2026-09-20T03:00:00.000Z')], ['queued', undefined]);
+});
+
+test ('with job_history_days 1 and keepDays 3, a restore stays until the cleanup removed its folder', async t => {
+    const { store, state, defer, dir } = await sandbox (t);
+    await store.update (draft => { draft.sources[0].restore.keepDays = 3; });
+    const { createBackupExecutor } = require ('../dist/backup-engine');
+    let now = new Date ('2026-12-01T10:00:00Z');
+    const service = new BackupService (store, state, createBackupExecutor (), { historyDays: () => 1, clock: () => now });
+    defer (() => service.stop ());
+    const maintenance = maintenanceOf (store, state, service, { clock: () => now });
+    const directory = path.join (dir, 'restore/web/2026-11-30-030000/alice-abcd0001');
+    await fs.mkdir (directory, { recursive: true });
+    state.putJob ({ id: 'restored', kind: 'restore', target: 'web', sourceId: 'web', origin: 'manual', requestedBy: 'alice', state: 'done', handle: 'abcd0001',
+        queuedAt: '2026-12-01T09:00:00.000Z', finishedAt: '2026-12-01T09:05:00.000Z', message: 'done',
+        params: { archive: '2026-11-30-030000', list: ['etc/'], short: 'etc/...', directory } });
+    for (const day of ['2026-12-02', '2026-12-03', '2026-12-04']) {
+        now = new Date (day + 'T05:00:05Z');
+        service.tick (now);
+        maintenance.tick (now);
+        await service.idle ();
+        assert.ok (state.job ('restored'), 'the restore is kept on ' + day);
+    }
+    await fs.access (directory);
+    now = new Date ('2026-12-05T05:00:05Z');
+    maintenance.tick (now);
+    await service.idle ();
+    await assert.rejects (fs.access (directory));
+    assert.ok (state.job ('restored').details.cleanedAt);
+    now = new Date ('2026-12-05T07:00:00Z');
+    service.tick (now);
+    assert.equal (state.job ('restored'), undefined);
+});
+
+test ('running downloads count in the running-jobs gauge', async t => {
+    const express = require ('express');
+    const argon2 = require ('argon2');
+    const { AccessControl } = require ('../dist/access-control');
+    const { metricsRoutes } = require ('../dist/metrics');
+    const { store, state } = await sandbox (t);
+    const passwordHash = await argon2.hash ('metrics-test-password');
+    await store.update (draft => { draft.settings.metrics.enabled = true; draft.users.push ({ id: 'admin', admin: true, passwordHash }); });
+    state.putJob ({ id: 'download', kind: 'download', target: 'web', sourceId: 'web', origin: 'manual', requestedBy: 'admin', state: 'running', queuedAt: new Date ().toISOString (), message: 'Sending' });
+    const maintenance = maintenanceOf (store, state, new BackupService (store, state, async () => 0));
+    const app = express ();
+    app.use (metricsRoutes ({ access: new AccessControl (store, state), config: () => ({ stale_hours: 36 }), maintenance, state, store }));
+    const server = app.listen (0);
+    await new Promise (resolve => { server.once ('listening', resolve); });
+    t.after (() => new Promise (resolve => { server.closeAllConnections (); server.close (resolve); }));
+    const text = await (await fetch ('http://127.0.0.1:' + server.address ().port + '/metrics', { headers: { Authorization: 'Basic ' + Buffer.from ('admin:metrics-test-password').toString ('base64') } })).text ();
+    assert.match (text, /^borg_webgui_jobs_running 1$/m);
+});

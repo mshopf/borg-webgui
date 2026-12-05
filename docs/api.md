@@ -218,7 +218,8 @@ compactions, restores, downloads and cleanups of restore folders are jobs:
   "progress": { "files", "originalBytes", "compressedBytes", "deduplicatedBytes", "path", "updatedAt", "expectedFiles", "percent" },  // while a backup runs
   "stages": [{ "name": "create", "startedAt": "…", "finishedAt": "…", "exitCode": 0 }],   // connect, before-hook, create, after-hook, prune, compact, index, initialize, check
   "details": { "verifyData": true },          // checks: whether data was verified; downloads: { archive, paths, firstPath, bytes };
-                                              // cleanups: { removed: [folders], missing }; restores: { cleanedAt } once their folder was removed
+                                              // cleanups: { removed: [folders], missing }; restores: { cleanedAt } once their folder was removed;
+                                              // backups and index refreshes: { repository } they were queued for
   "restore": { "handle": "3fa94c1e", "archive": "2026-12-01-030000", "paths": 2, "firstPath": "etc/hosts", "directory": "/restore/…" },  // restores
   "canOperate": true                          // the user may cancel it (while active) and read its log
 }
@@ -483,7 +484,7 @@ text format 0.0.4, all gauges; samples without a value are left out:
 | `borg_webgui_repository_free_bytes` | `repository` | free space (local repositories) |
 | `borg_webgui_repository_last_check_timestamp_seconds` | `repository` | end of the last check |
 | `borg_webgui_repository_last_check_result` | `repository` | 0 passed, 2 failed, found problems, timed out or was interrupted |
-| `borg_webgui_jobs_running`, `borg_webgui_jobs_waiting` | – | jobs running; queued or waiting for their repository |
+| `borg_webgui_jobs_running`, `borg_webgui_jobs_waiting` | – | jobs running (downloads included); queued or waiting for their repository |
 
 ### Exclusion preview
 

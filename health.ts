@@ -2,12 +2,12 @@ import { DESTINATION_KINDS } from './backup-runtime';
 import { scheduled } from './destinations';
 import type { DestinationPlan } from './destinations';
 import type { ManagementDocument } from './management-schema';
-import { timedOut } from './state-store';
+import { FINISHED_STATES, timedOut } from './state-store';
 import type { Job, JobKind, JobState, StateStore } from './state-store';
 import type { Config } from './types';
 
 /** States of jobs that ran (or were stopped); skipped slots never ran. */
-export const FINISHED: readonly JobState[] = ['done', 'warning', 'error', 'interrupted', 'cancelled'];
+export const FINISHED: readonly JobState[] = FINISHED_STATES;
 
 export { timedOut };
 /** An error, an interruption by a server stop, or a timeout; a cancellation by a user is not a failure. */
@@ -32,16 +32,20 @@ export interface DestinationHealth {
     /** Runs on schedule, and no success for `staleHours` since the last success or since the scheduler first saw it. */
     stale: boolean;
 }
+/**
+ * Only runs into the destination's current repository count (and older ones that recorded none): a
+ * destination moved to another repository does not inherit the old one's successes.
+ */
 export function destinationHealth (plan: DestinationPlan, state: StateStore, now: Date, hours: number): DestinationHealth {
-    const latest = state.latestJob (plan.id, DESTINATION_KINDS);
-    const finished = state.latestJob (plan.id, DESTINATION_KINDS, FINISHED);
+    const repository = plan.repository.id;
+    const latest = state.latestJob (plan.id, DESTINATION_KINDS, undefined, repository);
+    const finished = state.latestJob (plan.id, DESTINATION_KINDS, FINISHED, repository);
     // A run a user cancelled says nothing about the destination: the run before it decides (a timeout counts).
-    const userCancelled = (job: Job) => job.state === 'cancelled' && !timedOut (job);
-    const decisive = finished && userCancelled (finished)
-        ? state.jobs ({ kinds: DESTINATION_KINDS, targets: [plan.id], limit: 50 }).reverse ().find (job => FINISHED.includes (job.state) && !userCancelled (job))
-        : finished;
-    const success = state.latestJob (plan.id, DESTINATION_KINDS, ['done', 'warning']);
-    const reference = success?.finishedAt ?? state.destinationSeen (plan.id)?.firstSeen;
+    const decisive = state.latestDecisive (plan.id, DESTINATION_KINDS, repository);
+    const success = state.latestJob (plan.id, DESTINATION_KINDS, ['done', 'warning'], repository);
+    // Without a success, stale counts from when the destination got its current repository.
+    const seen = state.destinationSeen (plan.id);
+    const reference = success?.finishedAt ?? (seen && (seen.repositorySince > seen.firstSeen ? seen.repositorySince : seen.firstSeen));
     const health: DestinationHealth = { stale: scheduled (plan) && reference !== undefined && now.getTime () - Date.parse (reference) > hours * 3600000 };
     if (latest) health.latest = latest;
     if (finished) health.finished = finished;
@@ -51,8 +55,8 @@ export function destinationHealth (plan: DestinationPlan, state: StateStore, now
     if (latest?.state === 'skipped') health.missed = latest;
     return health;
 }
-/** The newest finished job of `kinds` for `target`, when it failed (compactions of a repository, cleanups of a source). */
+/** The newest decisive job of `kinds` for `target`, when it failed (compactions of a repository, cleanups of a source); user cancellations do not count. */
 export function lastFailure (state: StateStore, target: string, kinds: readonly JobKind[]): Job | undefined {
-    const finished = state.latestJob (target, kinds, FINISHED);
-    return finished && failed (finished) ? finished : undefined;
+    const decisive = state.latestDecisive (target, kinds);
+    return decisive && failed (decisive) ? decisive : undefined;
 }

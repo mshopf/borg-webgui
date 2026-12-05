@@ -95,7 +95,8 @@ export function overviewRoutes ({ access, config, locks, maintenance, service, s
                 attention.push ({ level: 'warning', kind: 'stale', message: label + ': no successful run for ' + String (hours) + ' hours',
                     detail: success?.finishedAt ? 'Last success ' + success.finishedAt : 'No successful run since it was added', target, actions: canRun ? ['run'] : [] });
             }
-            const jobs = recent.get (plan.id) ?? [];
+            // Runs into another repository say nothing about the current one (rows without one recorded count).
+            const jobs = (recent.get (plan.id) ?? []).filter (job => job.details?.repository === undefined || job.details.repository === plan.repository.id);
             const tree = trees.get (plan.id);
             return {
                 id: plan.id, name: plan.name, kind: plan.origin.type === 'external' ? 'index' : 'backup',

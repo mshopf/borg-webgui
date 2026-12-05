@@ -16,6 +16,13 @@ export const REPOSITORY_KINDS: readonly JobKind[] = ['initialize', 'check', 'com
 /** What happened to a scheduled slot: run, rejected while the previous run was active, missed while stopped, or run late. */
 export type SlotOutcome = 'queued' | 'skipped-busy' | 'missed' | 'caught-up';
 const activeStates: readonly JobState[] = ['queued', 'waiting', 'running'];
+/** Jobs that ran (or were stopped); skipped slots never ran. */
+export const FINISHED_STATES: readonly JobState[] = ['done', 'warning', 'error', 'interrupted', 'cancelled'];
+const FINISHED_SQL = "('done', 'warning', 'error', 'interrupted', 'cancelled')";
+/** A finished job that says how its target is: everything but a cancellation by a user (a timeout counts). */
+const DECISIVE_SQL = `state IN ${FINISHED_SQL} AND NOT (state = 'cancelled' AND substr (message, 1, 9) <> 'Timed out')`;
+/** Jobs without a recorded repository (older rows) count for every repository. */
+const REPOSITORY_SQL = `($repository IS NULL OR json_extract (details, '$.repository') IS NULL OR json_extract (details, '$.repository') = $repository)`;
 /** Why a job ended as interrupted: the server stopped (on shutdown, or found it active at the next start). */
 const RUN_INTERRUPTED = 'Server stopped before this run finished; inspect the repository before retrying';
 export const INTERRUPTED: Record<JobKind, string> = { backup: RUN_INTERRUPTED, index: RUN_INTERRUPTED, initialize: RUN_INTERRUPTED, check: RUN_INTERRUPTED,
@@ -50,6 +57,8 @@ export type RestoreParams = z.infer<typeof restoreParamsSchema>;
 export const jobDetailsSchema = z.strictObject ({
     /** Checks: whether the data was verified. */
     verifyData: z.boolean ().optional (),
+    /** Backups and index refreshes: the repository (ID) of the destination when queued; health only counts runs of its current one. */
+    repository: z.string ().optional (),
     /** Downloads: the selection and the bytes sent. */
     archive: z.string ().optional (), paths: count.optional (), firstPath: z.string ().optional (), bytes: count.optional (),
     /** Restores: when the cleanup handled their folder (removed it, or found it gone). */
@@ -312,15 +321,17 @@ export class StateStore {
             activeFor: db.prepare (`SELECT 1 AS found FROM jobs WHERE target = ? AND state IN ('queued', 'waiting', 'running')
                 AND kind IN (SELECT value FROM json_each (?)) LIMIT 1`),
             latest: db.prepare (`SELECT ${JOB_COLUMNS} FROM jobs WHERE target = $target AND kind IN (SELECT value FROM json_each ($kinds))
-                AND state IN (SELECT value FROM json_each ($states)) ORDER BY queued_at DESC, rowid DESC LIMIT 1`),
+                AND state IN (SELECT value FROM json_each ($states)) AND ${REPOSITORY_SQL} ORDER BY queued_at DESC, rowid DESC LIMIT 1`),
+            decisive: db.prepare (`SELECT ${JOB_COLUMNS} FROM jobs WHERE target = $target AND kind IN (SELECT value FROM json_each ($kinds))
+                AND ${DECISIVE_SQL} AND ${REPOSITORY_SQL} ORDER BY queued_at DESC, rowid DESC LIMIT 1`),
             since: db.prepare (`SELECT ${JOB_COLUMNS} FROM jobs WHERE kind IN (SELECT value FROM json_each ($kinds)) AND queued_at >= $since
                 ORDER BY queued_at, rowid`),
             lastArchive: db.prepare (`SELECT max (archive) AS archive FROM jobs WHERE target = ? AND kind = 'backup'`),
             otherSource: db.prepare (`SELECT source_id FROM jobs WHERE target = ? AND kind IN ('backup', 'index', 'restore', 'download') AND source_id IS NOT ? LIMIT 1`),
             toClean: db.prepare (`SELECT ${JOB_COLUMNS} FROM jobs WHERE kind = 'restore' AND source_id = ? AND finished_at < ?
                 AND state NOT IN ('queued', 'waiting', 'running') AND json_extract (details, '$.cleanedAt') IS NULL ORDER BY finished_at LIMIT 1000`),
-            lastFiles: db.prepare (`SELECT json_extract (statistics, '$.files') AS files FROM jobs WHERE target = ? AND kind = 'backup'
-                AND state IN ('done', 'warning') AND json_extract (statistics, '$.files') IS NOT NULL ORDER BY queued_at DESC, rowid DESC LIMIT 1`),
+            lastFiles: db.prepare (`SELECT json_extract (statistics, '$.files') AS files FROM jobs WHERE target = $target AND kind = 'backup'
+                AND state IN ('done', 'warning') AND json_extract (statistics, '$.files') IS NOT NULL AND ${REPOSITORY_SQL} ORDER BY queued_at DESC, rowid DESC LIMIT 1`),
             interrupt: db.prepare (`UPDATE jobs SET state = 'interrupted', finished_at = $now, waiting_since = NULL, retry_at = NULL,
                 message = CASE kind ${Object.entries (INTERRUPTED).map (([kind, text]) => 'WHEN ' + sqlText (kind) + ' THEN ' + sqlText (text)).join (' ')} END
                 WHERE state IN ('queued', 'waiting', 'running')`),
@@ -335,8 +346,20 @@ export class StateStore {
             audit: db.prepare ('INSERT INTO audit (at, user, action, target, detail) VALUES (?, ?, ?, ?, ?)'),
             listAudit: db.prepare ('SELECT id, at, user, action, target, detail FROM audit WHERE ($before IS NULL OR at < $before) ORDER BY at DESC, id DESC LIMIT $limit'),
             sameAuditTime: db.prepare ('SELECT id, at, user, action, target, detail FROM audit WHERE at = ? AND id < ? ORDER BY id DESC'),
-            pruneJobs: db.prepare (`DELETE FROM jobs WHERE queued_at < $cutoff AND state NOT IN ('queued', 'waiting', 'running')
+            // Per destination (and repository), repository or source, the newest job, finished job, success and decisive outcome stay:
+            // health is computed from them, and removing them would invent recoveries or stale alerts.
+            pruneJobs: db.prepare (`WITH grouped AS (
+                    SELECT id, rowid AS seq, target, queued_at, state, message, CASE WHEN kind IN ('backup', 'index') THEN 'destination' ELSE kind END AS grp,
+                        coalesce (json_extract (details, '$.repository'), '') AS repo
+                    FROM jobs WHERE kind IN ('backup', 'index', 'check', 'compact', 'cleanup')),
+                kept AS (
+                    SELECT id, row_number () OVER (PARTITION BY target, grp, repo ORDER BY queued_at DESC, seq DESC) AS n FROM grouped
+                    UNION ALL SELECT id, row_number () OVER (PARTITION BY target, grp, repo ORDER BY queued_at DESC, seq DESC) FROM grouped WHERE state IN ${FINISHED_SQL}
+                    UNION ALL SELECT id, row_number () OVER (PARTITION BY target, grp, repo ORDER BY queued_at DESC, seq DESC) FROM grouped WHERE state IN ('done', 'warning')
+                    UNION ALL SELECT id, row_number () OVER (PARTITION BY target, grp, repo ORDER BY queued_at DESC, seq DESC) FROM grouped WHERE ${DECISIVE_SQL})
+                DELETE FROM jobs WHERE coalesce (finished_at, queued_at) < $cutoff AND state NOT IN ('queued', 'waiting', 'running')
                 AND NOT (kind = 'restore' AND json_extract (details, '$.cleanedAt') IS NULL AND source_id IN (SELECT value FROM json_each ($sources)))
+                AND id NOT IN (SELECT id FROM kept WHERE n = 1)
                 RETURNING kind, handle`),
             pruneSlots: db.prepare ('DELETE FROM schedule_slots WHERE slot < ?'),
             pruneAudit: db.prepare ('DELETE FROM audit WHERE at < ?'),
@@ -444,9 +467,14 @@ export class StateStore {
     hasActive (target: string, kinds: readonly JobKind[]): boolean {
         return this.statements.activeFor.get (target, JSON.stringify (kinds)) !== undefined;
     }
-    /** The newest job of `target` in one of `states`. */
-    latestJob (target: string, kinds: readonly JobKind[], states: readonly JobState[] = jobStates): Job | undefined {
-        const row = this.statements.latest.get ({ target, kinds: JSON.stringify (kinds), states: JSON.stringify (states) });
+    /** The newest job of `target` in one of `states`; with `repository`, only jobs of that repository (or without one recorded). */
+    latestJob (target: string, kinds: readonly JobKind[], states: readonly JobState[] = jobStates, repository?: string): Job | undefined {
+        const row = this.statements.latest.get ({ target, kinds: JSON.stringify (kinds), states: JSON.stringify (states), repository: repository ?? null });
+        return row === undefined ? undefined : toJob (jobRowSchema.parse (row));
+    }
+    /** The newest finished job of `target` that is not a cancellation by a user (timeouts and interruptions count). */
+    latestDecisive (target: string, kinds: readonly JobKind[], repository?: string): Job | undefined {
+        const row = this.statements.decisive.get ({ target, kinds: JSON.stringify (kinds), repository: repository ?? null });
         return row === undefined ? undefined : toJob (jobRowSchema.parse (row));
     }
     /** Every job queued at or after `since`, oldest first. */
@@ -468,9 +496,9 @@ export class StateStore {
         return typeof value === 'string' ? value : undefined;
     }
 
-    /** Files in the newest successful (or warning) backup of `target`. */
-    lastFileCount (target: string): number | undefined {
-        const value = this.statements.lastFiles.get (target)?.files;
+    /** Files in the newest successful (or warning) backup of `target` into `repository`. */
+    lastFileCount (target: string, repository?: string): number | undefined {
+        const value = this.statements.lastFiles.get ({ target, repository: repository ?? null })?.files;
         return typeof value === 'number' ? value : undefined;
     }
 
@@ -528,15 +556,16 @@ export class StateStore {
     }
 
     /**
-     * Removes finished jobs, slot records and audit entries older than `cutoff`. Restores of `cleanupSources`
-     * (sources that remove old restore folders) stay until a cleanup handled their folder. Returns the
-     * handles of the removed restores, whose logs are due for removal.
+     * Removes jobs that finished before `cutoff` (except the outcomes health needs), audit entries older
+     * than `cutoff`, and slot records older than `slotCutoff`. Restores of `cleanupSources` (sources that
+     * remove old restore folders) stay until a cleanup handled their folder. Returns the handles of the
+     * removed restores, whose logs are due for removal.
      */
-    prune (cutoff: Date, cleanupSources: readonly string[] = []): string[] {
+    prune (cutoff: Date, cleanupSources: readonly string[] = [], slotCutoff = cutoff): string[] {
         const time = cutoff.toISOString ();
         return this.transaction (() => {
             const removed = this.statements.pruneJobs.all ({ cutoff: time, sources: JSON.stringify (cleanupSources) });
-            this.statements.pruneSlots.run (time);
+            this.statements.pruneSlots.run (slotCutoff.toISOString ());
             this.statements.pruneAudit.run (time);
             return removed.flatMap (row => row.kind === 'restore' && typeof row.handle === 'string' ? [row.handle] : []);
         });

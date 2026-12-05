@@ -39,11 +39,15 @@ The primary files, relative to the server's working directory, are:
 it and must be kept (or backed up) together with it. Stop the server before
 copying the files, or use `sqlite3 var/state.db ".backup copy.db"`. Earlier versions
 kept runs in `var/backup-state.json`; it is imported on the first start and renamed
-to `var/backup-state.json.migrated`, which can be deleted afterwards. Jobs,
-slot records and audit entries older than `job_history_days` in `server.json`
-(default 400) are removed, together with the logs of removed restores (so that a later
+to `var/backup-state.json.migrated`, which can be deleted afterwards. Jobs that
+finished more than `job_history_days` (`server.json`, default 400) ago and older audit
+entries are removed, together with the logs of removed restores (so that a later
 restore with the same handle starts with an empty log); other log files stay on disk.
-Restores of a source with `keepDays` stay until the cleanup handled their folder.
+What health is computed from stays: per destination (and repository), repository and
+source the newest job, the newest finished one, the newest success and the newest
+outcome that is not a user's cancellation. Restores of a source with `keepDays` stay
+until the cleanup handled their folder. Records of scheduled slots, which keep a slot
+from running twice, are kept for 60 days or `job_history_days`, whichever is longer.
 
 Configuration and state files are written as mode `0600`; newly created private
 directories use `0700`. Management saves are serialized, validated, and replaced
@@ -526,6 +530,11 @@ break Borg locks or assume that an interrupted archive is complete. A normal
 shutdown (SIGTERM) terminates running Borg processes with the same 60-second grace
 period as a cancellation; their jobs, and queued ones, end as **Interrupted**, not as
 cancelled.
+
+A backup or index refresh records the repository it was queued for. When a destination
+moves to another repository, its health (last success, failures, stale, the 30-day
+strip, the percent estimate) only counts runs into the new one, and stale counts from
+the move; runs recorded before this version count for any repository.
 
 An index is bound to its repository identity. Changing a repository hides its old
 index immediately, and the next backup rebuilds it from scratch. Reusing a removed

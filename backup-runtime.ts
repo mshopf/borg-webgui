@@ -92,6 +92,7 @@ const DAY_MS = 24 * 3600000;
 /** Missed slots are looked for at most this far back, so an old installation does not produce a flood. */
 const MISSED_LOOKBACK_MS = 7 * DAY_MS;
 const CHECKED_UNTIL = 'scheduler_checked_until';
+const SLOT_DAYS = 60;
 /** Jobs without a configurable timeout; a check with `--verify-data` of a large repository can take days. */
 const FIXED_TIMEOUT_MINUTES: Partial<Record<JobKind, number>> = { initialize: 720, check: 10080, compact: 1440, cleanup: 720 };
 /** Messages for exit codes 0 and 1 (Borg's warning), and for failures. */
@@ -207,6 +208,7 @@ export class BackupService {
             if (found.origin.type === 'external' && !found.index) throw conflict ('Destination ' + id + ' keeps no restore index; enable its index to refresh it');
             destination = withSecrets (found, passphrase);
             plan = destination.origin.type === 'external' ? { kind: 'index', destination } : { kind: 'backup', destination };
+            details = { repository: destination.repository.id };
         } else {
             const found = repositoryPlan (document, id);
             if (!found) throw Object.assign (Error ('Unknown repository'), { status: 404 });
@@ -280,7 +282,7 @@ export class BackupService {
                 if (this.stopped) { finish ('interrupted', INTERRUPTED[kind]); return; }
                 if (controller.signal.aborted) { finish ('cancelled', 'Cancelled before starting'); return; }
                 this.update (job.id, { state: 'running', message: 'Running', startedAt: this.now ().toISOString () });
-                const expectedFiles = kind === 'backup' ? this.state.lastFileCount (id) : undefined;
+                const expectedFiles = kind === 'backup' ? this.state.lastFileCount (id, destination?.repository.id) : undefined;
                 const signal = AbortSignal.any ([controller.signal, timeout.signal]);
                 // The timeout starts when the run first holds its repository, not while it waits for it.
                 const started = () => {
@@ -424,7 +426,9 @@ export class BackupService {
         if (now.getTime () - this.prunedAt >= 3600000) {
             this.prunedAt = now.getTime ();
             const cleanupSources = this.store.snapshot ().sources.filter (source => source.restore.keepDays > 0).map (source => source.id);
-            const handles = this.state.prune (new Date (now.getTime () - (this.options.historyDays?.() ?? 400) * DAY_MS), cleanupSources);
+            const days = this.options.historyDays?.() ?? 400;
+            // Slot records protect against running a slot twice: kept at least 60 days, whatever the history.
+            const handles = this.state.prune (new Date (now.getTime () - days * DAY_MS), cleanupSources, new Date (now.getTime () - Math.max (days, SLOT_DAYS) * DAY_MS));
             // A later restore may get the same handle: its log must start empty.
             for (const handle of handles) {
                 void fs.rm (path.resolve ('log', handle + '.log'), { force: true }).catch ((error: unknown) => { console.error ('Cannot remove a restore log', error); });
@@ -471,7 +475,8 @@ export class BackupService {
     }
     private recordSkipped (plan: DestinationPlan, slot: string, outcome: 'missed' | 'skipped-busy', message: string, now: Date): void {
         const job: Job = { id: randomUUID (), kind: plan.origin.type === 'external' ? 'index' : 'backup', target: plan.id, sourceId: plan.sourceId, sourceName: plan.sourceName,
-            destinationName: plan.name, origin: 'scheduled', state: 'skipped', queuedAt: slot, finishedAt: now.toISOString (), message, slot };
+            destinationName: plan.name, origin: 'scheduled', state: 'skipped', queuedAt: slot, finishedAt: now.toISOString (), message, slot,
+            details: { repository: plan.repository.id } };
         this.state.transaction (() => {
             if (this.state.claimSlot (plan.id, slot, outcome, job.id)) this.state.putJob (job);
         });
