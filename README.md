@@ -318,7 +318,7 @@ Notifications report changes, not every failed run: a destination's first failur
 its recovery, a destination that becomes stale, missed or skipped runs, warnings (when
 enabled), failed compactions, failed or overdue checks and low disk space, each with a
 message when it is over. A condition gets at most one message an hour, and what was
-reported survives restarts. Email goes through the local MTA (`sendmail_path`); the
+delivered survives restarts (what was not, is sent after one). Email goes through the local MTA (`sendmail_path`); the
 webhook gets a JSON POST. Failed deliveries are logged and audited. Details:
 [notifications](docs/backup-management.md#notifications).
 

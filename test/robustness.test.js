@@ -200,9 +200,11 @@ test ('a problem that reached no channel is sent again later, and no recovery fo
     state.putJob (job ('error', '2026-12-05T02:00:00.000Z'));
     let online = false;
     const attempts = [];
-    const notifier = new Notifier (store, state, { health () { return { status: {} }; } }, { config () { return { stale_hours: 36 }; }, rateLimitMs: 100 });
+    // Messages are dispatched at the time of the clock.
+    let now = new Date ('2026-12-05T04:00:00Z');
+    const notifier = new Notifier (store, state, { health () { return { status: {} }; } }, { config () { return { stale_hours: 36 }; }, rateLimitMs: 100, clock: () => now });
     notifier.deliver = async message => { attempts.push ([message.event, online]); return [online ? { channel: 'webhook', ok: true } : { channel: 'webhook', ok: false, error: 'offline' }]; };
-    const at = ms => new Date (Date.parse ('2026-12-05T04:00:00Z') + ms);
+    const at = ms => { now = new Date (Date.parse ('2026-12-05T04:00:00Z') + ms); return now; };
     notifier.evaluate (at (0)); await notifier.idle ();
     notifier.evaluate (at (10)); await notifier.idle ();
     assert.deepEqual (attempts, [['problem', false]], 'not again within the hourly limit');

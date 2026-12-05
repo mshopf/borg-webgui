@@ -444,8 +444,9 @@ message), evaluated after every finished job and every minute:
 | `low-disk` | repository | as the attention item | enough free space |
 
 Each condition gets at most one message an hour; a change within that hour is sent when
-it is over, if it still holds. What was sent is kept in `var/state.db`, so a restart
-sends nothing twice. A problem whose begin reached no channel (none configured then, or
+it is over, if it still holds; the hour counts from the dispatch, and a message whose
+condition ended while it waited is not sent. What was delivered is kept in
+`var/state.db`, so a restart sends what is still due and repeats nothing delivered. A problem whose begin reached no channel (none configured then, or
 a warning without `warnings`) sends no end either. A removed destination or repository,
 and a disabled destination's staleness, are forgotten without a message.
 

@@ -77,12 +77,15 @@ function mailText (message: Message): { subject: string; body: string } {
 /**
  * Notifications about changes: a problem that begins (a failed or missed run, warnings, a stale
  * destination, a failed or overdue check, low disk space) and its end. Conditions are evaluated from the
- * saved jobs and repository health, after every finished job and every minute; what was reported is kept in
- * var/state.db, so a restart sends nothing twice. Each condition gets at most one message an hour; a change
- * that falls into that hour is reported when it is over, if it still holds.
+ * saved jobs and repository health, after every finished job and every minute; what was delivered is kept in
+ * var/state.db, so a restart sends what is still due and nothing that was delivered (a crash during a
+ * delivery may repeat that one). Each condition gets at most one message an hour, counted from its
+ * dispatch; a change that falls into that hour is reported when it is over, if it still holds.
  */
 export class Notifier {
     private delivering: Promise<unknown> = Promise.resolve ();
+    /** Conditions whose message waits for delivery or is being delivered, so it is not queued twice. */
+    private inFlight = new Set<string> ();
     private timer?: ReturnType<typeof setInterval>;
     private soon?: ReturnType<typeof setTimeout>;
     private unsubscribe: (() => void)[] = [];
@@ -167,38 +170,36 @@ export class Notifier {
         });
         this.flush (now);
     }
+    /** A message for this condition was sent (or tried) less than an hour ago. */
+    private quiet (row: NotificationState, now: Date): boolean {
+        return row.notifiedAt !== undefined && now.getTime () - Date.parse (row.notifiedAt) < (this.options.rateLimitMs ?? HOUR_MS);
+    }
+    /** Whether a message about `row` goes anywhere: an end always (if its begin was reported), a begin to the channels it is for. */
+    private wanted (row: NotificationState): boolean {
+        const settings = this.store.snapshot ().settings.notifications;
+        return !row.active || ((settings.email.length > 0 || settings.webhook !== null) && (row.data.kind !== 'warning' || settings.warnings));
+    }
     /**
-     * Sends the begin or end of each condition whose state differs from what was reported, at most once an
-     * hour per condition. A begin that reached no channel (none configured, or warnings turned off) is
-     * recorded as reported without a message, and so is its end.
+     * Queues the begin or end of each condition whose state differs from what was reported, at most once an
+     * hour per condition. A begin that reaches no channel (none configured, or warnings turned off) is
+     * recorded as reported without a message, and so is its end. What was reported is only saved after a
+     * delivery, so a stop or a crash before it leads to the message being sent after the restart.
      */
     private flush (now: Date): void {
-        const limit = this.options.rateLimitMs ?? HOUR_MS;
-        const settings = this.store.snapshot ().settings.notifications;
-        const channels = settings.email.length > 0 || settings.webhook !== null;
         for (const row of this.state.notificationStates ()) {
-            const quiet = row.notifiedAt !== undefined && now.getTime () - Date.parse (row.notifiedAt) < limit;
             if (row.active === row.notified) {
-                if (!row.active && !quiet) this.state.deleteNotificationState (row.key);
+                if (!row.active && !this.quiet (row, now)) this.state.deleteNotificationState (row.key);
                 continue;
             }
             // The end of a begin that was never delivered needs no message, and does not wait.
             if (!row.active && !row.reported) { this.state.putNotificationState ({ ...row, notified: false }); continue; }
-            if (quiet) continue;
-            const deliver = row.active ? channels && (row.data.kind !== 'warning' || settings.warnings) : true;
-            this.state.putNotificationState ({ ...row, notified: row.active, reported: row.active && deliver, notifiedAt: now.toISOString () });
-            if (deliver) this.send (this.message (row, now), row);
+            if (this.quiet (row, now) || this.inFlight.has (row.key)) continue;
+            if (!this.wanted (row)) { this.state.putNotificationState ({ ...row, notified: true, reported: false, notifiedAt: now.toISOString () }); continue; }
+            this.inFlight.add (row.key);
+            this.send (row.key);
         }
     }
-    /**
-     * A message that reached no channel is due again (after the hourly limit, as `notifiedAt` stays): a
-     * begin is not reported, so no end follows it until it is; an end is retried.
-     */
-    private undelivered (sent: NotificationState): void {
-        const row = this.state.notificationStates ().find (item => item.key === sent.key);
-        if (!row || row.notified !== sent.active || row.active !== sent.active) return;
-        this.state.putNotificationState ({ ...row, notified: !sent.active, reported: sent.active ? false : row.reported });
-    }
+    private row (key: string): NotificationState | undefined { return this.state.notificationStates ().find (item => item.key === key); }
     private message (row: NotificationState, now: Date): Message {
         const { data } = row;
         const message: Message = { event: row.active ? 'problem' : 'recovery', kind: data.kind, level: row.active ? data.level : 'ok',
@@ -207,16 +208,32 @@ export class Notifier {
         if (data.jobId !== undefined) message.jobId = data.jobId;
         return message;
     }
-    /** Delivers in the background, one message after another; failures are logged and audited, never thrown. */
-    private send (message: Message, row: NotificationState): void {
+    /**
+     * Delivers in the background, one message after another; failures are logged and audited, never thrown.
+     * At dispatch the condition must still be due and outside its hourly limit, so a backlog cannot send a
+     * problem that ended meanwhile, or a problem and its end back to back. A message that reached no channel
+     * is tried again after the hourly limit.
+     */
+    private send (key: string): void {
         this.delivering = this.delivering.then (async () => {
-            const results = await this.deliver (message);
-            for (const result of results) {
-                if (result.ok) continue;
-                console.error ('Notification by ' + result.channel + ' failed: ' + String (result.error));
-                this.state.audit ('system', 'notification.failed', result.channel, { title: message.title, error: result.error });
-            }
-            if (results.length > 0 && !results.some (result => result.ok)) this.undelivered (row);
+            try {
+                const now = this.now ();
+                const row = this.row (key);
+                if (!row || row.active === row.notified || this.quiet (row, now) || (!row.active && !row.reported)) return;
+                const message = this.message (row, now);
+                const results = this.wanted (row) ? await this.deliver (message) : [];
+                for (const result of results) {
+                    if (result.ok) continue;
+                    console.error ('Notification by ' + result.channel + ' failed: ' + String (result.error));
+                    this.state.audit ('system', 'notification.failed', result.channel, { title: message.title, error: result.error });
+                }
+                // The condition may have changed during the delivery: what was sent is recorded on its current state.
+                const current = this.row (key);
+                if (!current) return;
+                const reached = results.some (result => result.ok);
+                if (reached || results.length === 0) this.state.putNotificationState ({ ...current, notified: row.active, reported: row.active && reached, notifiedAt: now.toISOString () });
+                else this.state.putNotificationState ({ ...current, notifiedAt: now.toISOString () });
+            } finally { this.inFlight.delete (key); }
         }).catch ((error: unknown) => { console.error ('Notification failed', error); });
     }
     /** Sends a message to every configured channel. */

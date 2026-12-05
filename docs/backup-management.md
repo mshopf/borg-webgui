@@ -301,9 +301,13 @@ Notifications report changes: the first failure of a destination, not every fail
 its recovery when a run succeeds again; a destination that becomes stale; a missed or
 skipped slot; warnings (when enabled); a failed compaction; a check that fails or
 becomes overdue; low disk space; each with a message when it is over. A condition gets
-at most one message an hour; what changed within that hour is sent when it is over, if
-it still holds. Conditions are evaluated after every finished job and once a minute, and
-what was reported is kept in `var/state.db`, so restarts do not repeat messages.
+at most one message an hour, counted from when it was sent (a slow channel delays the
+next one); what changed within that hour is sent when it is over, if it still holds, and
+a message that waited behind slow deliveries is dropped if its condition ended meanwhile.
+Conditions are evaluated after every finished job and once a minute. A message counts as
+reported only once a delivery reached a channel; this is kept in `var/state.db`, so a
+restart sends what was still due and does not repeat delivered messages (a crash during a
+delivery may repeat that one).
 Problems that existed before a channel was configured are not reported later.
 Deliveries that fail are logged and appear in the audit log (`notification.failed`);
 they never stop a job. `stale_hours` of `server.json` is the default for the stale hours
