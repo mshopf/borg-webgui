@@ -68,7 +68,7 @@ lockfile and both TypeScript aliases so building and linting stay reproducible.
 
 ## Scheduled backups and administration
 
-Use `npm run setup -- admin` to create the first administrator, open the server's address and sign in. Scripts keep using HTTP Basic authentication. Runtime settings live in `etc/server.json`; sources, repositories, credentials, schedules and users in `etc/management.json`, with passphrases in `etc/secrets/`.
+Use `npm run setup -- admin` to create the first administrator, open the server's address and sign in, then set up **Repositories**, **Sources** and **Access** in the top bar (see [Client Usage](#client-usage)). Scripts keep using HTTP Basic authentication. Runtime settings live in `etc/server.json`; sources, repositories, credentials, schedules and users in `etc/management.json`, with passphrases in `etc/secrets/`.
 
 A **source** is what is backed up: local paths, paths on another host pulled over SSH, or archives written elsewhere (an *external* source, of which the server only keeps the restore index). Each source has one or more **destinations**, each with its own **repository**, schedule, retention and compression. Users get an access level per source: browse, restore or operate. Pages update live from a server event stream instead of polling. Jobs, missed or skipped schedule slots and an audit log of administrative actions and restore requests are kept in `var/state.db`; keep it with the server's persistent data.
 
@@ -162,15 +162,28 @@ The server only requires a restart if `httpPort`, `httpsPort` or the server code
 # Client Usage
 
 Open the server's address in a browser and sign in. The top bar leads to **Overview**,
-**Restore** and **Jobs**. The number of running jobs is shown on the right; the user
-menu has **Sign out**. Users who may not run backups start on Restore, and every user
-sees only the sources and jobs their access level allows. Addresses of the former
-pages, such as `/listing.html?backup=NAME`, lead to the corresponding view.
+**Restore** and **Jobs**; administrators also see **Sources**, **Repositories** and
+**Access**. The number of running jobs is shown on the right; the user menu has
+**Sign out**. Users who may not run backups start on Restore, and every user sees only
+the sources and jobs their access level allows. Addresses of the former pages, such as
+`/listing.html?backup=NAME` or `/admin-backups.html`, lead to the corresponding view.
+
+## Overview
+
+The start page first lists what needs attention: a destination whose last run failed
+(**Open log**, **Run again**), missed scheduled runs, and destinations without a
+successful backup for `stale_hours`. Below, every destination is listed under its
+source with its last result, a strip of the last 30 days (one cell per day: succeeded,
+warnings, failed, missed, running, no run), the next run, the number of archives and
+the size of the last backup. **Run now** (**Refresh index** for external sources)
+needs the operate level; while a job runs, its progress shows with **Watch** and
+**Cancel**; **Browse** opens the restore browser. Recent restores and, for
+administrators, the repositories and whether a job uses them follow.
 
 ## Restore
 
-Choose the source at the top left, and its destination when it has several. The table shows one folder; click a
-folder name to show it (the path above the title leads back), or the triangle to
+Choose the source at the top left, and its destination when it has several. The table
+shows one folder; click a folder name to show it (the path above the title leads back), or the triangle to
 expand it in place. **All versions** shows every file and folder that ever existed in
 any backup; **One backup** shows only what a single backup contains, page by page for
 large folders (**Load more entries**).
@@ -222,11 +235,49 @@ while the backup runs, with a **Warnings** tab and **Download log**. **Cancel** 
 queued, waiting or running job. Below a backup, the durations of the destination's
 last 30 runs are drawn as bars coloured by result.
 
-## Overview
+## Sources
 
-The overview lists the destinations of the sources you may browse with their last
-result, the last 30 days, the next scheduled run and the number of archives, with
-**Run now** (or **Watch** while one runs) and **Browse**, followed by the latest jobs.
+Administrators manage what is backed up under **Sources**. A source's editor has two
+parts:
+
+- **What to back up**: name, where files are read (**This server**, **Another host
+  (SSH pull)** with host, user, port and SSH key, or **External writer** for archives
+  another program writes, of which the server only keeps the restore index), paths,
+  exclusion templates with their number of patterns, other patterns, **Show effective
+  patterns** (what `borg create` will exclude), the restore folder, extract options and
+  the Borg options.
+- **Where and when**: one row per destination with an **On** switch for its schedule.
+  **Edit** opens the destination: repository, archive prefix (it names the archives and
+  cannot change once saved; add a new destination instead), runs (every day, on
+  weekdays or on days of the month, at one or more times, in a timezone, with an
+  optional catch-up window), retention with a preview of the archives Borg's prune will
+  keep on a logarithmic age axis, compression, timeout, restore index and exclusions of
+  this destination only.
+
+**Save source** saves the source and all its destinations; the header counts unsaved
+fields and **Discard** drops them. If someone else saves the same source meanwhile,
+your changes stay and **Reload** shows the saved version. Deleting a source keeps its
+archives, restore indexes and logs.
+
+## Repositories
+
+**Repositories** lists each Borg repository with its location, credential, the
+destinations using it, the Borg ID recorded from its first backup and whether a job
+uses it now. **Edit** changes name, location, credential and compaction after pruning,
+can forget the recorded Borg ID, and offers **Initialize** (`borg init --encryption
+repokey-blake2`; needs a credential with a passphrase). **Credentials** on the same page
+hold a passphrase and/or an SSH key file. The passphrase is write-only: an empty field
+keeps the stored one, **Remove passphrase** deletes it, and it is never shown again.
+
+## Access
+
+**Access** shows users against sources, one level per cell: **None**, **Browse** (file
+names), **Restore** (and restoring files) or **Operate** (and starting and cancelling
+backups). **All sources** applies to every source, including future ones; where it gives
+more than a source's own entry, the inherited level shows in italics. Choosing a level
+saves it at once. **Add user** and **Edit** set the password (at least 12 characters),
+whether the user can sign in and the administrator flag. The audit log below lists
+configuration changes, sign-ins, runs and restore requests, newest first.
 
 # Bugs, Testing, Limitations, Contributions
 
@@ -247,7 +298,7 @@ result, the last 30 days, the next scheduled run and the number of archives, wit
 
 Bug tracking is not set up yet.
 
-`npm test` runs tree, index, server, and UI regression tests. When Borg 1 is installed, it also creates temporary repositories to verify backup archives and run statistics. The legacy scripts `test.sh` and `test_data.js` require old external fixtures and are not part of this test suite.
+`npm test` runs tree, index, server and UI regression tests: every view in jsdom against a fake API and event stream, and one end-to-end test of the compiled UI against the real server. When Borg 1 is installed, it also creates temporary repositories to verify backup archives and run statistics. The legacy scripts `test.sh` and `test_data.js` require old external fixtures and are not part of this test suite.
 
 [ ] write buffer full\
   (node:414855) MaxListenersExceededWarning: Possible EventEmitter memory leak detected. 11 drain listeners added to [WriteStream]. Use emitter.setMaxListeners() to increase limit

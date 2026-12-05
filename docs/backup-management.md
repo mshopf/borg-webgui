@@ -126,8 +126,15 @@ repositories use `repokey-blake2` encryption. Existing repositories, including o
 with another encryption mode, are used without reinitialization. Repository keys must
 be exported and kept separately according to your Borg recovery procedures.
 
-The administration pages of earlier versions are replaced by the new web UI; every
-setting is also available through the API described in [api.md](api.md).
+Administrators edit this model in the web UI: **Sources** (each source with its
+destinations, schedules and retention), **Repositories** (repositories, Initialize and
+credentials) and **Access** (levels per user and source, users, the audit log); see the
+README's client usage. Each object is saved on its own with the revision it was read
+at, so two administrators editing different objects never conflict; when the same
+object was saved meanwhile, the UI keeps the draft and offers to reload. Passphrases and
+passwords are write-only in the UI as in the API. The former administration pages
+(`/admin-backups.html`, `/admin-access.html`) redirect to these views. Every setting is
+also available through the API described in [api.md](api.md).
 
 The local/active workflow replaces `borg.sh`:
 
@@ -139,7 +146,10 @@ The local/active workflow replaces `borg.sh`:
    [repository identity](#repository-identity)).
 4. For exit codes 0 or 1, prune only archives named
    `ID-YYYY-MM-DD-hhmmss`. The defaults keep 14 daily, 8 weekly, 24 monthly and
-   10 yearly archives. A failed create skips pruning and indexing.
+   10 yearly archives. A failed create skips pruning and indexing. The source editor
+   previews what these rules keep once the schedule has run for long enough (one
+   archive per scheduled day, Borg's rules applied newest first): how many archives
+   and how far back.
 5. Optionally compact the repository to reclaim space (repository setting
    `maintenance.compact: "after-prune"`, off by default).
 6. Refresh the binary restore tree through `tree.js -c -a`; newly indexed backups
@@ -218,7 +228,7 @@ processes of this host.
 
 ### Live updates
 
-The pages do not poll. They load their data once and then follow one
+The web UI does not poll. It loads its data once and then follows one
 Server-Sent-Events stream, `GET /api/events` (cookie or Basic authentication):
 
 | Event | Data | Sent to |
@@ -230,8 +240,9 @@ Server-Sent-Events stream, `GET /api/events` (cookie or Basic authentication):
 
 Permissions are checked for every event, with the user's current access levels. A
 comment line every 25 seconds keeps proxies from closing the stream; the stream
-ends when its session ends. After a reconnect the page reloads its data, and it
-refreshes it every five minutes in case anything was missed. A reverse proxy must
+ends when its session ends. After a reconnect the UI reloads its data, and it
+refreshes it every five minutes in case anything was missed; a change of the user's
+own account reloads what the user may see. A reverse proxy must
 not buffer these responses (they carry `X-Accel-Buffering: no` for nginx).
 
 ### Progress and stages
@@ -422,7 +433,8 @@ converts it (and refuses JavaScript hooks unless `--drop-hooks` is given).
 `npm run check` runs native TypeScript 7 checking, typed ESLint, and regression
 tests. Tests use temporary directories, simulated Borg and SSH commands, a local
 socket relay, the migration of version 1 configurations, and every route under each
-access level. With Borg 1 installed,
+access level. The web UI is tested view by view in jsdom against a fake API and event
+stream, and once end to end against the real server. With Borg 1 installed,
 the suite also creates temporary repositories and verifies that manual and
 scheduled destinations produce separate archives, apply exclusions, and retain
 statistics across a restart. CI installs Borg for this test.
