@@ -489,7 +489,7 @@ and, for local sources, every absolute repository location (`pp:`).
 | `restore.download`, `download.cancel` | job ID; archive, number of paths and first path |
 | `restore.cleanup` (user `system`, target the source) | job ID, number of folders removed, the first 100 of them, how many were already gone |
 | `session.login`, `session.logout`, `session.failed`, `session.lockout` | client address (method, lockout end) |
-| `config.migrate` (user `system`) | version migrated from, sources, repositories, moved passphrases, legacy trees, conflicts |
+| `config.migrate` (user `system`) | version migrated from, sources, repositories, moved passphrases, legacy trees, conflicts, access widened by the migration (`accessExpansions`) |
 | `settings.save` | number of recipients, webhook host (never its path or query), whether tokens changed, stale hours, warnings, metrics |
 | `notification.test` | each channel's result |
 | `notification.failed` (user `system`, target the channel) | title of the message, error |

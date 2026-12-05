@@ -4,8 +4,8 @@ import path from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { managementSchema, destinationSources } from './management-schema';
 import type { Collection, ManagedUser, ManagementDocument, SettingSecret, Source } from './management-schema';
-import { migrateDocument } from './management-migrate';
-import type { LegacySettings } from './management-migrate';
+import { describeExpansion, migrateDocument } from './management-migrate';
+import type { LegacySettings, MigrationResult } from './management-migrate';
 import { recordIndexRepository, treeFile } from './backup-index';
 
 export { configurationDirectory } from './config';
@@ -22,13 +22,15 @@ export interface StoreOptions {
     audit?: (action: string, target: string, detail: Record<string, unknown>) => void;
     /** Remove secret files of interrupted saves (default); tools that may run beside the server leave them. */
     removeOrphans?: boolean;
+    /** Receives lines the administrator should read about a migration (access it widened). */
+    report?: (lines: string[]) => void;
 }
 /** Keys of server.json that the migration moves into management.json. */
 export const LEGACY_SERVER_KEYS = ['data', 'borg_repo', 'borg_backup_log'] as const;
 
 function status (message: string, code: number): Error { return Object.assign (Error (message), { status: code }); }
 function missing (error: unknown): boolean { return error instanceof Error && 'code' in error && error.code === 'ENOENT'; }
-async function readJson (filename: string): Promise<unknown> {
+export async function readJson (filename: string): Promise<unknown> {
     try { return JSON.parse (await fs.readFile (filename, 'utf8')); }
     catch (error) { if (missing (error)) return undefined; throw error; }
 }
@@ -105,6 +107,42 @@ function assignRevisions (previous: ManagementDocument, next: ManagementDocument
     return changes;
 }
 
+/** What `open` makes of management.json and server.json: validated, but nothing written yet. */
+export interface PreparedDocument {
+    document: ManagementDocument;
+    /** management.json did not exist: `document` was made from `legacyUsers`. */
+    created: boolean;
+    /** management.json as read (or made). */
+    input: unknown;
+    /** server.json as an object, with the legacy keys `migration` moved. */
+    server?: Record<string, unknown>;
+    /** Set when a version 1 document or legacy trees were migrated. */
+    migration?: MigrationResult;
+}
+/**
+ * Validates the configuration `open` would write, from management.json (`input`, undefined when missing),
+ * server.json (`server`) and, for a new management.json, the users of config.js.
+ */
+export function prepareDocument (input: unknown, server: unknown, legacyUsers?: Record<string, { pwd: string }>): PreparedDocument {
+    const serverObject = typeof server === 'object' && server !== null && !Array.isArray (server) ? server as Record<string, unknown> : undefined;
+    const legacy: LegacySettings = {};
+    if (Array.isArray (serverObject?.data)) legacy.data = serverObject.data as LegacySettings['data'];
+    if (typeof serverObject?.borg_repo === 'string') legacy.borg_repo = serverObject.borg_repo;
+    const hasLegacy = serverObject !== undefined && LEGACY_SERVER_KEYS.some (key => key in serverObject);
+    const created = input === undefined;
+    if (created) {
+        const users = Object.entries (legacyUsers ?? {});
+        // The account named admin (or else the first one) administers; the others keep browsing and restoring everything.
+        input = { version: 2, users: users.map (([id, user], index) => ({ id, passwordHash: user.pwd, enabled: true, revision: 1,
+            admin: id === 'admin' || (!users.some (([name]) => name === 'admin') && index === 0), access: { '*': 'restore' } })) };
+    }
+    const version = typeof input === 'object' && input !== null && 'version' in input ? input.version : undefined;
+    const prepared = { created, input, ...serverObject ? { server: serverObject } : {} };
+    if (version !== 1 && !hasLegacy) return { ...prepared, document: managementSchema.parse (input) };
+    const migration = migrateDocument (input, legacy);
+    return { ...prepared, document: migration.document, migration };
+}
+
 /**
  * etc/management.json (version 2) and the passphrases in etc/secrets/credential-ID. Saves are serialized,
  * validated and atomic; the in-memory document changes only after the rename succeeded.
@@ -127,23 +165,10 @@ export class ManagementStore {
         await fs.chmod (secretsDirectory, 0o700);
         const serverFile = path.join (directory, 'server.json');
         const server = await readJson (serverFile);
-        const serverObject = typeof server === 'object' && server !== null && !Array.isArray (server) ? server as Record<string, unknown> : undefined;
-        const legacy: LegacySettings = {};
-        if (Array.isArray (serverObject?.data)) legacy.data = serverObject.data as LegacySettings['data'];
-        if (typeof serverObject?.borg_repo === 'string') legacy.borg_repo = serverObject.borg_repo;
-        const hasLegacy = serverObject !== undefined && LEGACY_SERVER_KEYS.some (key => key in serverObject);
-        let input = await readJson (filename);
-        const created = input === undefined;
-        if (created) {
-            const users = Object.entries (options.legacyUsers ?? {});
-            // The account named admin (or else the first one) administers; the others keep browsing and restoring everything.
-            input = { version: 2, users: users.map (([id, user], index) => ({ id, passwordHash: user.pwd, enabled: true, revision: 1,
-                admin: id === 'admin' || (!users.some (([name]) => name === 'admin') && index === 0), access: { '*': 'restore' } })) };
-        }
+        const { document, created, input, server: serverObject, migration: result } = prepareDocument (await readJson (filename), server, options.legacyUsers);
         const version = typeof input === 'object' && input !== null && 'version' in input ? input.version : undefined;
-        let document: ManagementDocument;
-        if (version === 1 || hasLegacy) {
-            const result = migrateDocument (input, legacy);
+        const hasLegacy = serverObject !== undefined && LEGACY_SERVER_KEYS.some (key => key in serverObject);
+        if (result) {
             for (const [id, passphrase] of result.secrets) await writeAtomic (path.join (secretsDirectory, 'credential-' + id), passphrase);
             // Existing legacy trees stay bound to the repository they were built from; a missing tree is built by its first index job.
             for (const binding of result.bindings) if (existsSync (treeFile (binding))) await recordIndexRepository (binding);
@@ -158,11 +183,10 @@ export class ManagementStore {
             }
             if (serverObject && typeof serverObject.borg_backup_log === 'string') result.detail.legacyLogRemoved = serverObject.borg_backup_log;
             options.audit?.('config.migrate', 'management.json', result.detail);
-            document = result.document;
-        } else {
-            document = managementSchema.parse (input);
+            if (result.expansions.length) options.report?.(result.expansions.map (describeExpansion));
+        } else if (created) {
             // Exclusive creation avoids overwriting a concurrent first-time setup.
-            if (created) await fs.writeFile (filename, json (document), { flag: 'wx', mode: 0o600 });
+            await fs.writeFile (filename, json (document), { flag: 'wx', mode: 0o600 });
         }
         await fs.chmod (filename, 0o600);
         if (options.removeOrphans !== false) await removeOrphans (secretsDirectory, document);

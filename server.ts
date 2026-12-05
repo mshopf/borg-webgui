@@ -71,7 +71,8 @@ async function main (): Promise<void> {
     // Jobs that were active when the server stopped become interrupted here.
     const state = await StateStore.open (path.resolve ('var'));
     // Migrates a version 1 configuration and the legacy trees of server.json once, before server.json is read.
-    const store = await ManagementStore.open (configurationDirectory (), { audit: (action, target, detail) => { state.audit ('system', action, target, detail); } });
+    const store = await ManagementStore.open (configurationDirectory (), { audit: (action, target, detail) => { state.audit ('system', action, target, detail); },
+        report: lines => { for (const line of lines) console.log (line); } });
     const settings = new LiveConfig (readConfig ());
     const config = () => settings.current;
     // Every job change, schedule change and configuration change reaches the event streams.

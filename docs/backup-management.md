@@ -577,8 +577,13 @@ The server migrates once at startup, before it reads `server.json`:
   first destination; `compact` becomes `maintenance.compact: "after-prune"`.
   Grants become levels per source (`run` → operate, `restore` → restore, `browse` →
   browse; the highest wins; `*` stays `*`). Note that levels are cumulative: a user
-  who could only run a backup may now also browse and restore it. Passphrases move
-  to `etc/secrets`. Existing indexes and their repository bindings stay valid.
+  who could only run a backup may now also browse and restore it, and a level applies
+  to every destination of its source. Every destination where a user gains rights is
+  listed in the audit entry (`accessExpansions`: user, source, new level, the old
+  grants per destination, what is added and why) and printed as an `Access widened: …`
+  line by `npm run setup -- migrate` and in the server log; review them after the
+  migration. Passphrases move to `etc/secrets`. Existing indexes and their repository
+  bindings stay valid.
 - The legacy restore trees in `server.json` (`data`, `borg_repo`) become external
   sources, one per tree, named after it, disabled (enable their schedule to let the
   server refresh the index instead of a cron job) and bound to their repository.
@@ -590,7 +595,10 @@ The server migrates once at startup, before it reads `server.json`:
 The originals stay as `etc/management.v1.json` and `etc/server.v1.json`, and the
 audit log has a `config.migrate` entry. `config.js` is no longer evaluated; starting
 with only `config.js` fails with a message naming `npm run setup -- migrate`, which
-converts it (and refuses JavaScript hooks unless `--drop-hooks` is given).
+converts it (and refuses JavaScript hooks unless `--drop-hooks` is given). It
+validates the whole conversion (settings, users, legacy trees) before it writes any
+file; when an earlier attempt stopped after writing `server.json` but before
+`management.json`, running it again still imports the users of `config.js`.
 
 ## Validation
 

@@ -3,7 +3,7 @@ import path from 'node:path';
 import { createInterface } from 'node:readline/promises';
 import { Writable } from 'node:stream';
 import argon2 from 'argon2';
-import { ManagementStore, configurationDirectory } from './management-store';
+import { ManagementStore, configurationDirectory, prepareDocument, readJson } from './management-store';
 import { convertLegacyConfig, initializeJsonSettings } from './config';
 import { userSchema } from './management-schema';
 import { StateStore } from './state-store';
@@ -19,7 +19,7 @@ async function openStore (legacyUsers?: Record<string, { pwd: string }>): Promis
         return await ManagementStore.open (configurationDirectory (), { legacyUsers, removeOrphans: false, audit: (action, target, detail) => {
             state.audit ('system', action, target, detail);
             console.log ('Migrated the configuration: ' + JSON.stringify (detail));
-        } });
+        }, report: lines => { for (const line of lines) console.log (line); } });
     } finally { state.close (); }
 }
 
@@ -31,14 +31,21 @@ async function migrate (dropHooks: boolean): Promise<void> {
     const directory = configurationDirectory ();
     await fs.mkdir (directory, { recursive: true, mode: 0o700 });
     const serverFile = path.join (directory, 'server.json');
+    const managementFile = path.join (directory, 'management.json');
     let users: Record<string, { pwd: string }> | undefined;
-    if (await exists ('config.js') && !await exists (serverFile)) {
+    const written = await exists (serverFile);
+    // Without management.json, a previous attempt stopped after writing server.json: its users are still due.
+    if (await exists ('config.js') && (!written || !await exists (managementFile))) {
         const conversion = convertLegacyConfig (await fs.readFile ('config.js', 'utf8'), dropHooks);
         // Users are imported only into a new management.json; an existing one already holds them.
-        if (!await exists (path.join (directory, 'management.json'))) users = conversion.users;
-        await fs.writeFile (serverFile, JSON.stringify (conversion.settings, null, 2) + '\n', { flag: 'wx', mode: 0o600 });
-        if (conversion.droppedHooks.length) console.log ('Left out hooks: ' + conversion.droppedHooks.join (', '));
-        console.log ('Wrote ' + serverFile + '. config.js is no longer read; keep it for reference or delete it.');
+        if (!await exists (managementFile)) users = conversion.users;
+        if (!written) {
+            // The whole conversion must be valid before the first file is written.
+            prepareDocument (await readJson (managementFile), conversion.settings, users);
+            await fs.writeFile (serverFile, JSON.stringify (conversion.settings, null, 2) + '\n', { flag: 'wx', mode: 0o600 });
+            if (conversion.droppedHooks.length) console.log ('Left out hooks: ' + conversion.droppedHooks.join (', '));
+            console.log ('Wrote ' + serverFile + '. config.js is no longer read; keep it for reference or delete it.');
+        }
     }
     if (!await exists (serverFile)) throw Error ('Nothing to migrate: neither config.js nor ' + serverFile + ' exists');
     await openStore (users);
