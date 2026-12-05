@@ -38,7 +38,7 @@ export interface Repository {
     location: string;
     credential?: string;
     borgId?: string | null;
-    maintenance: { compact: 'never' | 'after-prune'; checkEveryDays?: number; verifyData?: boolean };
+    maintenance: { compact: 'never' | 'after-prune' | 'weekly'; checkEveryDays: number; verifyData: boolean };
     keyExportedAt?: string | null;
 }
 export interface Credential {

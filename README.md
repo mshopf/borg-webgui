@@ -182,13 +182,17 @@ the sources and jobs their access level allows. Addresses of the former pages, s
 
 The start page first lists what needs attention: a destination whose last run failed
 (**Open log**, **Run again**), missed scheduled runs, and destinations without a
-successful backup for `stale_hours`. Below, every destination is listed under its
+successful backup for the stale hours. Administrators also see repositories whose check
+failed or is overdue (**Run check**), that have little disk space left, or whose key
+was never exported (**Export key**), and failed compactions or removals of old restore
+folders. Below, every destination is listed under its
 source with its last result, a strip of the last 30 days (one cell per day: succeeded,
 warnings, failed, missed, running, no run), the next run, the number of archives and
 the size of the last backup. **Run now** (**Refresh index** for external sources)
 needs the operate level; while a job runs, its progress shows with **Watch** and
 **Cancel**; **Browse** opens the restore browser. Recent restores and, for
-administrators, the repositories and whether a job uses them follow.
+administrators, the repositories follow: their size, free disk space, last check and
+whether a job uses them.
 
 ## Restore
 
@@ -274,10 +278,14 @@ archives, restore indexes and logs.
 ## Repositories
 
 **Repositories** lists each Borg repository with its location, credential, the
-destinations using it, the Borg ID recorded from its first backup and whether a job
-uses it now. **Edit** changes name, location, credential and compaction after pruning,
-can forget the recorded Borg ID, and offers **Initialize** (`borg init --encryption
-repokey-blake2`; needs a credential with a passphrase). **Credentials** on the same page
+destinations using it, its size (all archives after deduplication, from the last
+backup), the free space of its disk (local repositories), when it was last checked and
+whether a job uses it now. **Edit** changes name, location and credential, compaction
+(never, after pruning, or weekly) and scheduled checks (every so many days, optionally
+verifying all data; `0` checks only when started), can forget the recorded Borg ID,
+and offers **Initialize** (`borg init --encryption repokey-blake2`; needs a credential
+with a passphrase), **Run check** and **Export key**, which downloads the output of
+`borg key export`: keep it apart from the backups. **Credentials** on the same page
 hold a passphrase and/or an SSH key file. The passphrase is write-only: an empty field
 keeps the stored one, **Remove passphrase** deletes it, and it is never shown again.
 

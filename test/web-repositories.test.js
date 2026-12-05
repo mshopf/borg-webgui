@@ -18,12 +18,17 @@ const configuration = () => ({
     users: [admin], templates: [], serverTimezone: 'UTC'
 });
 
+const DAY = 86400000;
+const local = () => ({ id: 'local', name: 'Local array', location: '/backup/borg', destinations: [], lock: { holders: ['backup File server to Local array (create archive)'], waiting: [] },
+    maintenance: { compact: 'never', checkEveryDays: 0, verifyData: false }, keyExportedAt: null, sizeBytes: 2540000000000, freeBytes: 2900000000000, totalBytes: 12600000000000,
+    lastCheckAt: new Date (Date.now () - 6 * DAY).toISOString (), lastCheckResult: 'ok', lastCheckJob: 'chk-1' });
+
 async function open (t, api) {
-    const state = { config: configuration () };
+    const state = { config: configuration (), repositories: [local ()], attention: [] };
     const page = await webDom (t, 'http://localhost/#/repositories', async (url, options, body) => {
         if (url === '/api/session') return admin;
         if (url === '/api/status') return emptyStatus;
-        if (url === '/api/overview') return { ...emptyOverview, repositories: [{ id: 'local', name: 'Local array', location: '/backup/borg', destinations: [], lock: { holders: ['backup File server to Local array (create archive)'], waiting: [] } }] };
+        if (url === '/api/overview') return { ...emptyOverview, attention: state.attention, repositories: state.repositories };
         if (url.startsWith ('/api/jobs?')) return [];
         if (url === '/api/admin/config') return structuredClone (state.config);
         const answer = await api (url, options, body, state);
@@ -62,8 +67,8 @@ test ('repositories: list, a new repository, Borg ID, Initialize and delete', as
     assert.deepEqual (texts (document, '.bar nav a'), ['Overview', 'Restore', 'Sources', 'Repositories', 'Jobs', 'Access']);
     const rows = [...panel (0).querySelectorAll ('tbody tr')].map (row => [...row.cells].map (cell => cell.textContent));
     assert.deepEqual (rows, [
-        ['Local arraylocal', '/backup/borg', 'Local array key Passphrase', 'File server to Local array', '5d175d17', 'In use', 'Edit'],
-        ['Spare diskspare', '/mnt/spare', 'None', 'Unused', 'Not recorded', 'Idle', 'Edit']]);
+        ['Local arraylocal', '/backup/borg', 'Local array key Passphrase', 'File server to Local array', '2.54 TB', '2.9 TB', '6 days ago', 'In use', 'Edit'],
+        ['Spare diskspare', '/mnt/spare', 'None', 'Unused', 'Unknown', 'Not reported', 'Never', 'Idle', 'Edit']]);
     // A new repository: the ID follows the name until it is edited.
     button (panel (0), 'Add repository').click (); await settle ();
     await input (control ('Repository name'), 'Offsite copy');
@@ -83,7 +88,7 @@ test ('repositories: list, a new repository, Borg ID, Initialize and delete', as
     await input (control ('Location'), '/backup/borg');
     // Initialize needs a credential with a passphrase and no unsaved changes.
     button (document, 'Initialize').click (); await settle ();
-    assert.equal (document.querySelector ('.edg a').getAttribute ('href'), '#/jobs/job-init');
+    assert.equal ([...document.querySelectorAll ('.edg a')].find (link => link.textContent === 'Initialization queued').getAttribute ('href'), '#/jobs/job-init');
     [...panel (0).querySelectorAll ('.edg input[type=checkbox]')].find (box => box.parentElement.textContent === 'Forget it').click (); await settle ();
     assert.equal (button (document, 'Initialize').disabled, true);
     button (document, 'Save repository').click (); await settle ();
@@ -156,4 +161,70 @@ test ('credentials: passphrases are write-only, removable, and conflicts keep th
     await input (control ('SSH key file'), '/root/.ssh/id_web');
     button (document, 'Save credential').click (); await settle ();
     assert.deepEqual (puts.at (-1), { revision: null, credential: { id: 'web-ssh-key', name: 'Web SSH key', sshIdentityFile: '/root/.ssh/id_web' } });
+});
+
+test ('repositories: maintenance, Run check, Export key, and checks or disk space that need attention', async t => {
+    const puts = [];
+    let keyAnswer = () => new Response ('BORG_KEY 5d17\n', { status: 200, headers: { 'Content-Type': 'text/plain', 'Content-Disposition': 'attachment; filename="local.key"' } });
+    const page = await open (t, (url, options, body, state) => {
+        if (url === '/api/admin/repositories/local' && options.method === 'PUT') {
+            puts.push (body);
+            const repository = { ...body.repository, revision: body.revision + 1 };
+            state.config.repositories = state.config.repositories.map (item => item.id === 'local' ? repository : item);
+            return { revision: repository.revision, repository, changes: [] };
+        }
+        if (url === '/api/admin/repositories/local/check') {
+            assert.deepEqual (body, {});
+            return reply ({ id: 'chk-2', kind: 'check', repositoryId: 'local', state: 'queued', queuedAt: new Date ().toISOString (), origin: 'manual', message: 'Queued', canOperate: true }, 202);
+        }
+        if (url === '/api/admin/repositories/local/key-export') return keyAnswer ();
+        return undefined;
+    });
+    const { document, window, input, control, panel, state, EventSource } = page;
+    const saved = [];
+    window.HTMLAnchorElement.prototype.click = function () { saved.push ({ href: this.href, name: this.download }); };
+    button (panel (0).querySelector ('tbody tr'), 'Edit').click (); await settle ();
+    const editor = () => panel (0).querySelector ('.edg');
+    // Maintenance: compaction, scheduled checks and data verification.
+    button (editor (), 'Weekly').click (); await settle ();
+    assert.match (editor ().textContent, /Sundays at the maintenance time/);
+    await input (control ('Check every so many days'), '30');
+    [...editor ().querySelectorAll ('input[type=checkbox]')].find (box => box.parentElement.textContent === 'Verify data').click (); await settle ();
+    assert.equal (button (editor (), 'Export key').disabled, true);
+    button (document, 'Save repository').click (); await settle ();
+    assert.deepEqual (puts[0].repository.maintenance, { compact: 'weekly', checkEveryDays: 30, verifyData: true });
+    // The last check and its log; a new check links to its job and shows while it runs.
+    assert.match (editor ().textContent, /Last check6 days ago/);
+    assert.equal ([...editor ().querySelectorAll ('a')].find (link => link.textContent === 'Open log').getAttribute ('href'), '#/jobs/chk-1');
+    button (editor (), 'Run check').click (); await settle ();
+    assert.equal ([...editor ().querySelectorAll ('a')].find (link => link.textContent === 'Show check in Jobs').getAttribute ('href'), '#/jobs/chk-2');
+    EventSource.instances[0].emit ('job', { kind: 'check', job: { id: 'chk-2', kind: 'check', repositoryId: 'local', state: 'running', queuedAt: new Date ().toISOString (), startedAt: new Date ().toISOString (), origin: 'manual', message: 'Running' } });
+    await settle ();
+    assert.equal (button (editor (), 'Run check').disabled, true);
+    assert.deepEqual (texts (panel (0), 'tbody tr:first-child td:nth-child(7)'), ['Checking']);
+    // Export key saves Borg's output as a file and the export time comes back with the configuration.
+    assert.match (editor ().textContent, /KeyNever exported/);
+    button (editor (), 'Export key').click (); await settle ();
+    assert.equal (saved.length, 1);
+    assert.equal (saved[0].name, 'local.key');
+    assert.match (saved[0].href, /^blob:/);
+    state.config.repositories = state.config.repositories.map (item => item.id === 'local' ? { ...item, keyExportedAt: new Date ().toISOString (), revision: item.revision + 1 } : item);
+    EventSource.instances[0].emit ('config', { changes: [{ collection: 'repositories', id: 'local', revision: 4 }] });
+    await settle ();
+    assert.match (editor ().textContent, /KeyExported today \d\d:\d\d/);
+    keyAnswer = () => reply ({ error: 'Borg cannot export the key: repository not encrypted' }, 409);
+    button (editor (), 'Export key').click (); await settle ();
+    assert.equal (editor ().querySelector ('[role=alert]').textContent, 'Key not exported: Borg cannot export the key: repository not encrypted');
+    assert.equal (saved.length, 1);
+    // Overdue checks and low disk space show in the list.
+    state.attention = [{ level: 'warning', kind: 'check-overdue', message: 'm', detail: 'd', target: { repositoryId: 'local' }, actions: ['check'] },
+        { level: 'warning', kind: 'low-disk', message: 'm', detail: 'd', target: { repositoryId: 'local' }, actions: [] }];
+    state.repositories = [{ ...local (), lock: { holders: [], waiting: [] } }];
+    EventSource.instances[0].emit ('job', { kind: 'check', job: { id: 'chk-2', kind: 'check', repositoryId: 'local', state: 'done', queuedAt: new Date ().toISOString (), origin: 'manual', message: 'Done' } });
+    await new Promise (resolve => { setTimeout (resolve, 1100); });
+    await settle ();
+    const row = panel (0).querySelector ('tbody tr');
+    assert.equal (row.querySelector ('.st.warn').textContent, '6 days ago');
+    assert.equal (row.querySelector ('.disk').className, 'disk low');
+    assert.equal (row.querySelector ('.disk').title, '2.9 TB of 12.6 TB free');
 });
