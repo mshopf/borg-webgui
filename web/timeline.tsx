@@ -16,7 +16,7 @@ function positionOf (event: MouseEvent, count: number): number {
 }
 
 /** Width of an element, kept current. */
-function useWidth (fallback: number): [RefObject<HTMLDivElement>, number] {
+function useWidth (fallback: number): [RefObject<HTMLDivElement | null>, number] {
     const ref = useRef<HTMLDivElement> (null);
     const [width, setWidth] = useState (fallback);
     useEffect (() => {

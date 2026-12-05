@@ -32,8 +32,10 @@ async function webDom (t, url, route) {
     // Effects run soon after a render instead of after an animation frame.
     options.requestAnimationFrame = callback => { setTimeout (callback, 0); };
     const container = window.document.getElementById ('app');
-    t.after (() => {
+    t.after (async () => {
         render (null, container);
+        // Preact 11 runs the effect cleanups of unmounted components after the next frame.
+        await settle ();
         window.close ();
         delete globalThis.window;
         delete globalThis.document;

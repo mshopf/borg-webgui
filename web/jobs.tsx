@@ -155,7 +155,7 @@ function Stages ({ job, now }: { job: Job; now: number }) {
 
 function Progress ({ id, progress }: { id: string; progress: BackupProgress }) {
     // The rate comes from successive progress events of this run.
-    const previous = useRef<{ id: string; bytes: number; at: number }> ();
+    const previous = useRef<{ id: string; bytes: number; at: number } | undefined> (undefined);
     const [rate, setRate] = useState<number> ();
     useEffect (() => {
         const at = Date.parse (progress.updatedAt);
