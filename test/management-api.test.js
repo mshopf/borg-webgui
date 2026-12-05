@@ -228,7 +228,8 @@ test ('preview-exclusions shows the patterns of an unsaved source and one of its
     const preview = body => admin ('/preview-exclusions', 'POST', body);
     const unsaved = source ('files', [destination ('files-local', 'local', { extraPatterns: ['*.vdi'] })], { exclude: { templates: ['webgui'], patterns: ['*.iso'] } });
     const withDestination = await (await preview ({ source: unsaved, destinationId: 'files-local' })).json ();
-    assert.deepEqual (withDestination, ['*.iso', '*.vdi', 'pp:' + path.resolve ('log'), 'pp:' + path.resolve ('data/managed'), 'pp:' + path.resolve ('restore'), 'pp:/repo/local']);
+    assert.deepEqual (withDestination, ['*.iso', '*.vdi', 'pp:' + path.resolve ('log'), 'pp:' + path.resolve ('data/managed'), 'pp:' + path.resolve ('restore'),
+        'pp:' + path.resolve ('etc'), 'pp:' + path.resolve ('var'), 'pp:/repo/local']);
     const sourceOnly = await (await preview ({ source: unsaved })).json ();
     assert.equal (sourceOnly.includes ('*.vdi'), false);
     assert.ok (sourceOnly.includes ('pp:/repo/local'));

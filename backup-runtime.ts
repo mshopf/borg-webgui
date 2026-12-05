@@ -74,6 +74,10 @@ export interface RunPage {
     limit?: number;
     /** Destinations whose jobs the caller may see (null: all, including initializations). */
     targets?: readonly string[] | null;
+    /** Kinds to list (default: backups and index refreshes; all of this service with `targets` null). */
+    kinds?: readonly JobKind[];
+    /** Jobs the caller may see. */
+    visible?: (job: Job) => boolean;
 }
 
 /** Jobs of this service. Each lane runs one job at a time: backups, index refreshes and initializations in one ... */
@@ -127,13 +131,12 @@ export class BackupService {
      * The newest jobs of this service before `before`, oldest first; the first page also contains every
      * active one. Queued jobs say which job they wait for, as each lane executes one at a time.
      */
-    runs ({ before, limit = 100, targets = null }: RunPage = {}): JobView[] {
-        const kinds = targets === null ? SERVICE_KINDS : DESTINATION_KINDS;
-        const jobs = this.state.jobs ({ kinds, targets, before, limit });
+    runs ({ before, limit = 100, targets = null, kinds = targets === null ? SERVICE_KINDS : DESTINATION_KINDS, visible = () => true }: RunPage = {}): JobView[] {
+        const jobs = this.state.jobs ({ kinds, targets, before, limit }).filter (visible);
         const active = this.state.activeJobs (SERVICE_KINDS);
         if (before === undefined) {
             const ids = new Set (jobs.map (job => job.id));
-            jobs.unshift (...active.filter (job => !ids.has (job.id) && kinds.includes (job.kind) && (!targets || targets.includes (job.target))));
+            jobs.unshift (...active.filter (job => !ids.has (job.id) && kinds.includes (job.kind) && (!targets || targets.includes (job.target)) && visible (job)));
             jobs.sort ((a, b) => a.queuedAt < b.queuedAt ? -1 : a.queuedAt > b.queuedAt ? 1 : 0);
         }
         return jobs.map (job => this.present (job, active));

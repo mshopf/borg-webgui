@@ -210,3 +210,37 @@ test ('a reused restore handle never sees an old log; pruning removes the logs o
     await later.stop ();
     assert.equal (state.job ('old-dddddddd'), undefined);
 });
+
+test ('/api/status lists only the jobs a "* = browse" user may see', async t => {
+    const argon2 = require ('argon2');
+    const { ManagementStore } = require ('../dist/management-store');
+    const { StateStore } = require ('../dist/state-store');
+    const { BackupService } = require ('../dist/backup-runtime');
+    const { AccessControl } = require ('../dist/access-control');
+    const { statusRoutes } = require ('../dist/http/status');
+    const { seed } = require ('./v2');
+    const dir = await sandbox (t);
+    const store = await ManagementStore.open (path.join (dir, 'etc'));
+    const passwordHash = await argon2.hash ('status-test-password');
+    await seed (store, { backups: [{ id: 'web', name: 'Web', mode: 'local', repository: '/repo/web', sources: ['/srv'] }],
+        users: [{ id: 'viewer', passwordHash, access: { '*': 'browse' } }, { id: 'admin', passwordHash, admin: true }] });
+    const state = await StateStore.open (path.join (dir, 'var'));
+    const service = new BackupService (store, state, async () => 0);
+    t.after (async () => { await service.stop (); state.close (); });
+    const job = (id, kind, target) => state.putJob ({ id, kind, target, sourceId: kind === 'cleanup' ? 'web' : undefined, origin: 'manual', state: 'done',
+        queuedAt: '2026-12-01T03:00:0' + id.length + '.000Z', message: 'done' });
+    job ('b', 'backup', 'web');
+    job ('in', 'initialize', 'web');
+    job ('chk', 'check', 'web');
+    job ('comp', 'compact', 'web');
+    job ('clean', 'cleanup', 'web');
+    const access = new AccessControl (store, state);
+    const app = express ();
+    app.use ('/api', access.authenticate);
+    app.use ('/api', statusRoutes ({ access, config: () => ({ max_status_entries: 30, client_config: {} }), service, state, store, trees: { entries: () => [] } }));
+    const url = await listen (t, app);
+    const runs = async user => (await (await fetch (url + '/api/status', { headers: { Authorization: 'Basic ' + Buffer.from (user + ':status-test-password').toString ('base64') } })).json ())
+        .backupRuns.map (run => run.kind);
+    assert.deepEqual (await runs ('viewer'), ['backup']);
+    assert.deepEqual ((await runs ('admin')).sort (), ['backup', 'check', 'cleanup', 'compact', 'initialize']);
+});

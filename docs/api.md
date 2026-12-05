@@ -171,7 +171,8 @@ A request body that is not valid JSON is answered `400` "Invalid JSON".
 `GET /api/status`: browsable trees (`backups`: destination → archive count), the client
 limits (`config`), `downloads` (as in the overview; the restore browser offers **Download
 as .tar** only when enabled), and, for scripts, restore rows (`state`), `scheduled`
-destinations and `backupRuns` (jobs).
+destinations and `backupRuns` (jobs the user may see, as in `/api/jobs`: repository
+jobs only for administrators).
 
 ## Jobs
 

@@ -547,7 +547,11 @@ existed have no saved job and are available only to administrators.
 ### Exclusions
 
 A source's exclusions apply to all its destinations; a destination adds its own
-`extraPatterns`.
+`extraPatterns`. Local sources always exclude this service's configuration directory
+(`etc`, or the directory `BORG_WEBGUI_CONFIG_DIR` names: passphrases, password hashes),
+its state directory `var` (session hashes, the audit log) and the local repositories,
+whether or not the **webgui** template is selected; that template adds the logs,
+restore indexes and restore directories. Back up `etc` separately and securely.
 
 ## Restores
 

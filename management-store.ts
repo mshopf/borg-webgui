@@ -8,9 +8,7 @@ import { migrateDocument } from './management-migrate';
 import type { LegacySettings } from './management-migrate';
 import { recordIndexRepository, treeFile } from './backup-index';
 
-export function configurationDirectory (): string {
-    return path.resolve (process.env.BORG_WEBGUI_CONFIG_DIR ?? './etc');
-}
+export { configurationDirectory } from './config';
 /** A saved object: its new revision, or null when it was removed. */
 export interface ConfigChange { collection: Collection; id: string; revision: number | null }
 /** Passphrases (by credential ID) to write (string) or delete (null) together with a change. */

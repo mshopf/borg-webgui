@@ -63,7 +63,7 @@ Paths are relative to the server's working directory (the checkout). `BORG_WEBGU
 | `data/managed/` | Restore indexes of the destinations |
 | `ssl/server.key`, `ssl/server.crt` | Certificate for HTTPS, see [Certificates](#certificates) |
 
-Configuration and state files are written `0600`; back up `etc` securely. The [backup-management guide](docs/backup-management.md#setup-and-configuration) describes every file.
+Configuration and state files are written `0600`; back up `etc` securely. Backups of local sources never include `etc` (or `BORG_WEBGUI_CONFIG_DIR`) and `var`. The [backup-management guide](docs/backup-management.md#setup-and-configuration) describes every file.
 
 ### Server settings
 

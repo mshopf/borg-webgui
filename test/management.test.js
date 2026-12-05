@@ -203,6 +203,19 @@ test ('service serializes work, rejects overlapping runs and can cancel queued w
     assert.equal (service.runs ().find (run => run.id === second.id).state, 'cancelled');
 });
 
+test ('local backups never include the configuration and state of this service, even without the webgui template', t => {
+    const previous = process.env.BORG_WEBGUI_CONFIG_DIR;
+    t.after (() => { if (previous === undefined) delete process.env.BORG_WEBGUI_CONFIG_DIR; else process.env.BORG_WEBGUI_CONFIG_DIR = previous; });
+    delete process.env.BORG_WEBGUI_CONFIG_DIR;
+    const plan = planOf (definition ({ templates: [] }));
+    assert.deepEqual (effectiveExclusions (plan), ['pp:' + path.resolve ('etc'), 'pp:' + path.resolve ('var'), 'pp:/backup/repo']);
+    process.env.BORG_WEBGUI_CONFIG_DIR = '/srv/borg-webgui-config';
+    assert.ok (effectiveExclusions (plan).includes ('pp:/srv/borg-webgui-config'));
+    // Paths of a pulled host are not this server's.
+    const pulled = planOf (definition ({ mode: 'pull', remote: { host: 'h', user: 'root' }, templates: [] }));
+    assert.deepEqual (effectiveExclusions (pulled), []);
+});
+
 test ('automatic exclusions use literal Borg path prefixes while user patterns stay patterns', () => {
     const plan = planOf (definition ({ repository: '/srv/repo[12]', restoreDirectory: '/srv/restores[12]', exclusions: ['*.cache'] }));
     const patterns = effectiveExclusions (plan, ['/srv/sibling', 'ssh://host/repo']);
