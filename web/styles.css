@@ -207,7 +207,7 @@ pre.patterns { margin: 0; max-height: 220px; overflow: auto; font: 12px/1.6 var(
 .line { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; min-width: 0; }
 .line + .line { margin-top: 6px; }
 .line .input, .line .select { height: 28px; }
-.select.wide { width: 300px; max-width: 100%; }
+.select.wide, .input.wide { width: 300px; max-width: 100%; }
 .num { display: inline-flex; align-items: center; gap: 6px; font-size: 12px; color: var(--ink-2); }
 .chip { display: inline-flex; align-items: center; height: 28px; padding: 0 2px 0 6px; border-radius: 4px; border: 1px solid var(--accent-line); background: var(--sheet); }
 .chip input { font: 12px var(--mono); border: 0; background: none; color: var(--ink); padding: 0; height: 24px; }

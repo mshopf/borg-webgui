@@ -41,9 +41,27 @@ export interface Repository {
     maintenance: { compact: 'never' | 'after-prune'; checkEveryDays?: number; verifyData?: boolean };
     keyExportedAt?: string | null;
 }
-export interface Credential { id: string; name: string; revision?: number; sshIdentityFile?: string; hasPassphrase?: boolean }
+export interface Credential {
+    id: string;
+    name: string;
+    revision?: number;
+    sshIdentityFile?: string;
+    hasPassphrase?: boolean;
+    /** Write only: sets the passphrase. */
+    passphrase?: string;
+    /** Write only: removes the stored passphrase. */
+    clearPassphrase?: boolean;
+}
 export interface Template { id: string; name: string; description: string; patterns: string[] }
-export interface ConfigUser { id: string; revision: number; enabled: boolean; admin: boolean; access: Record<string, 'none' | 'browse' | 'restore' | 'operate'> }
+export interface ConfigUser {
+    id: string;
+    revision?: number;
+    enabled: boolean;
+    admin: boolean;
+    access: Record<string, 'none' | 'browse' | 'restore' | 'operate'>;
+    /** Write only: sets the password. */
+    password?: string;
+}
 /** `GET /api/admin/config`. */
 export interface AdminConfig {
     sources: Source[];

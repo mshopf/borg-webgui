@@ -206,7 +206,8 @@ function SourceEditor ({ config, saved }: { config: AdminConfig; saved?: Source 
                                     </tbody>
                                 </table>
                             </div>
-                        ) : <Empty>{config.repositories.length ? 'No destinations yet. Add one to schedule backups of this source.' : 'Add a repository before adding destinations.'}</Empty>}
+                        ) : <Empty>{config.repositories.length ? 'No destinations yet. Add one to schedule backups of this source.'
+                            : <><a href={formatRoute ({ view: 'repositories' })}>Add a repository</a> before adding destinations.</>}</Empty>}
                     </section>
                 </div>
             </div>

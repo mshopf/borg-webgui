@@ -7,6 +7,7 @@ import { JobsView } from './jobs.js';
 import { OverviewView } from './overview.js';
 import { RestoreView } from './restore.js';
 import { SignIn } from './signin.js';
+import { RepositoriesView } from './repositories.js';
 import { SourcesView, SourceView } from './sources.js';
 import { LiveStore } from './store.js';
 import { formatRoute, navigate, parseRoute } from './route.js';
@@ -100,6 +101,7 @@ function View ({ route }: { route: Route }) {
     case 'jobs': return <JobsView route={route} />;
     case 'sources': return user.admin ? <SourcesView /> : <AdminOnly />;
     case 'source': return user.admin ? <SourceView key={route.id} id={route.id} /> : <AdminOnly />;
+    case 'repositories': return user.admin ? <RepositoriesView /> : <AdminOnly />;
     case 'home': return null;
     }
 }
@@ -117,6 +119,7 @@ function TopBar ({ host, route }: { host: string; route: Route }) {
     if (may.browse) items.push ({ label: 'Overview', href: formatRoute ({ view: 'overview' }), current: route.view === 'overview' });
     if (may.browse) items.push ({ label: 'Restore', href: formatRoute ({ view: 'restore', path: '', mode: 'all' }), current: route.view === 'restore' });
     if (user.admin) items.push ({ label: 'Sources', href: formatRoute ({ view: 'sources' }), current: route.view === 'sources' || route.view === 'source' });
+    if (user.admin) items.push ({ label: 'Repositories', href: formatRoute ({ view: 'repositories' }), current: route.view === 'repositories' });
     items.push ({ label: 'Jobs', href: formatRoute ({ view: 'jobs' }), current: route.view === 'jobs' });
     return (
         <header class="bar">

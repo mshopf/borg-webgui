@@ -195,7 +195,7 @@ function Repositories ({ overview }: { overview: Overview }) {
     const repositories = overview.repositories ?? [];
     return (
         <section class="panel">
-            <h2 class="ph">Repositories</h2>
+            <h2 class="ph">Repositories<span class="acts"><a href={formatRoute ({ view: 'repositories' })}>Manage</a></span></h2>
             {repositories.length ? (
                 <div class="scroll-x">
                     <table class="t">

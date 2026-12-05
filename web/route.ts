@@ -1,5 +1,5 @@
 // Hash routes: #/overview, #/restore/DESTINATION?path=&archive=&mode=one, #/sources, #/sources/ID (or new),
-// #/jobs?filter=, #/jobs/ID.
+// #/repositories, #/jobs?filter=, #/jobs/ID.
 import type { JobFilter } from './jobs-model.js';
 
 export type RestoreMode = 'all' | 'one';
@@ -9,6 +9,7 @@ export type Route =
     | { view: 'jobs'; id?: string; filter?: JobFilter }
     | { view: 'sources' }
     | { view: 'source'; id: string }
+    | { view: 'repositories' }
     | { view: 'home' };
 
 /** Directory paths in routes end with "/"; the tree root is "". */
@@ -25,6 +26,7 @@ export function parseRoute (hash: string): Route {
     switch (parts[0]) {
     case 'overview': return { view: 'overview' };
     case 'sources': return parts[1] === undefined ? { view: 'sources' } : { view: 'source', id: parts[1] };
+    case 'repositories': return { view: 'repositories' };
     case 'restore': return { view: 'restore', destination: parts[1], path: directory (query.get ('path') ?? ''),
         archive: query.get ('archive') ?? undefined, mode: query.get ('mode') === 'one' ? 'one' : 'all' };
     case 'jobs': {
@@ -39,6 +41,7 @@ export function formatRoute (route: Route): string {
     case 'overview': return '#/overview';
     case 'sources': return '#/sources';
     case 'source': return '#/sources/' + encodeURIComponent (route.id);
+    case 'repositories': return '#/repositories';
     case 'jobs': return '#/jobs' + (route.id ? '/' + encodeURIComponent (route.id) : '') + (route.filter ? '?filter=' + route.filter : '');
     case 'home': return '#/';
     case 'restore': {
