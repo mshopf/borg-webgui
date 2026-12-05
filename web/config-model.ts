@@ -117,23 +117,26 @@ export function withOrigin (source: Source, origin: Origin): Source {
 export function lines (text: string): string[] {
     return text.split ('\n').map (line => line.trim ()).filter (line => line !== '');
 }
-/** Paths of a value, to count changed fields; arrays of objects with IDs are compared item by item. */
-function leaves (value: unknown, prefix: string, into: Map<string, string>): void {
-    if (Array.isArray (value) && value.every (item => typeof item === 'object' && item !== null && 'id' in item)) {
-        into.set (prefix + '#', JSON.stringify (value.map ((item: { id: unknown }) => item.id)));
-        for (const item of value as { id: unknown }[]) leaves (item, prefix + '[' + String (item.id) + '].', into);
-    } else if (typeof value === 'object' && value !== null && !Array.isArray (value)) {
-        for (const [key, inner] of Object.entries (value)) if (key !== 'revision') leaves (inner, prefix + key + '.', into);
-    } else into.set (prefix, JSON.stringify (value));
-}
-/** How many fields differ between two versions of an object. */
+const isRecord = (value: unknown): value is Record<string, unknown> => typeof value === 'object' && value !== null && !Array.isArray (value);
+const withIds = (value: unknown): value is { id: unknown }[] => Array.isArray (value) && value.every (item => isRecord (item) && 'id' in item);
+/**
+ * How many fields differ between two versions of an object. Lists of objects with IDs are compared item
+ * by item (an added or removed item counts once); other values count once when they differ.
+ */
 export function changedFields (a: unknown, b: unknown): number {
-    const left = new Map<string, string> (), right = new Map<string, string> ();
-    leaves (a, '', left);
-    leaves (b, '', right);
-    let changed = 0;
-    for (const key of new Set ([...left.keys (), ...right.keys ()])) if (left.get (key) !== right.get (key)) changed++;
-    return changed;
+    if (withIds (a) && withIds (b)) {
+        const left = new Map (a.map (item => [item.id, item])), right = new Map (b.map (item => [item.id, item]));
+        let changed = 0;
+        for (const [id, item] of left) changed += right.has (id) ? changedFields (item, right.get (id)) : 1;
+        for (const id of right.keys ()) if (!left.has (id)) changed++;
+        return changed;
+    }
+    if (isRecord (a) && isRecord (b)) {
+        let changed = 0;
+        for (const key of new Set ([...Object.keys (a), ...Object.keys (b)])) if (key !== 'revision') changed += changedFields (a[key], b[key]);
+        return changed;
+    }
+    return JSON.stringify (a) === JSON.stringify (b) ? 0 : 1;
 }
 
 const WEEKDAYS = ['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun'];

@@ -203,3 +203,25 @@ test ('sources: deleting asks first and leaves for the list', async t => {
     assert.deepEqual (deleted, { revision: 3 });
     assert.equal (window.location.hash, '#/sources');
 });
+
+test ('sources: typing survives live updates of the page', async t => {
+    const page = await open (t, '#/sources/fileserver');
+    const { document, input, field, EventSource } = page;
+    const update = async () => {
+        EventSource.instances[0].emit ('job', { kind: 'backup', job: { id: 'j' + String (Math.random ()), kind: 'backup', destinationId: 'fileserver-local', sourceId: 'fileserver',
+            origin: 'scheduled', state: 'running', queuedAt: '2026-12-05T03:00:00Z', message: 'Running' } });
+        await settle ();
+    };
+    button (document, 'Edit').click (); await settle ();
+    const daily = () => document.querySelector ('input[aria-label="Daily"]');
+    await input (daily (), '');
+    await update ();
+    assert.equal (daily ().value, '');
+    await input (daily (), '21');
+    await update ();
+    assert.equal (daily ().value, '21');
+    await input (field ('Extract options'), '--numeric-ids ');
+    await update ();
+    assert.equal (field ('Extract options').value, '--numeric-ids ');
+    assert.equal (document.querySelector ('.head .hint').textContent, 'Unsaved changes in 2 fields');
+});

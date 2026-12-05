@@ -115,15 +115,27 @@ export function LinesInput ({ value, onChange, label, rows = 3, placeholder }: {
     );
 }
 
-/** A whole number; empty or invalid input keeps the last valid value. */
+/** A whole number; while the text is empty or invalid, the last valid value stays and the text as typed. */
 export function NumberInput ({ value, onChange, min, max, label, width = 56 }: { value: number; onChange: (value: number) => void; min: number; max: number; label: string; width?: number }) {
+    const [text, setText] = useState (String (value));
+    const valid = (input: string) => input.trim () !== '' && Number.isInteger (Number (input)) && Number (input) >= min && Number (input) <= max;
+    useEffect (() => { if (!valid (text) || Number (text) !== value) setText (String (value)); }, [value]);
     return (
-        <input class="input int" type="number" inputMode="numeric" min={min} max={max} step={1} aria-label={label} style={{ width: String (width) + 'px' }} value={String (value)}
+        <input class="input int" type="number" inputMode="numeric" min={min} max={max} step={1} aria-label={label} style={{ width: String (width) + 'px' }} value={text}
             onInput={event => {
-                const number = Number (event.currentTarget.value);
-                if (event.currentTarget.value !== '' && Number.isInteger (number) && number >= min && number <= max) onChange (number);
+                const input = event.currentTarget.value;
+                setText (input);
+                if (valid (input)) onChange (Number (input));
             }} />
     );
+}
+
+/** Words separated by spaces (command-line arguments); the text stays as typed while it means the same words. */
+export function WordsInput ({ value, onChange, label }: { value: readonly string[]; onChange: (words: string[]) => void; label?: string }) {
+    const [text, setText] = useState (value.join (' '));
+    const parsed = (input: string) => input.split (/\s+/).filter (Boolean);
+    useEffect (() => { if (parsed (text).join (' ') !== value.join (' ')) setText (value.join (' ')); }, [value]);
+    return <input class="input mono" aria-label={label} spellcheck={false} value={text} onInput={event => { const input = event.currentTarget.value; setText (input); onChange (parsed (input)); }} />;
 }
 
 /** Several controls under one label. */

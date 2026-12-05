@@ -5,7 +5,7 @@ import { ApiError, errorText, json } from './api.js';
 import { day, time } from './format.js';
 import { stateLabel, tone } from './jobs-model.js';
 import { changedFields, COMPRESSIONS, destinationId, keepsText, newDestination, newSource, retentionPreview, scheduleText, slug, span, weekdayLabel, withOrigin } from './config-model.js';
-import { Check, Empty, Field, Group, LinesInput, Notice, NumberInput, Seg, StatusLabel, Toggle, useConfig, useNow, useStore } from './components.js';
+import { Check, Empty, Field, Group, LinesInput, Notice, NumberInput, Seg, StatusLabel, Toggle, useConfig, useNow, useStore, WordsInput } from './components.js';
 import { formatRoute, navigate } from './route.js';
 import type { AdminConfig, Compression, Destination, KeepRule, Origin, Retention, Source } from './config-model.js';
 import type { Schedule } from './types.js';
@@ -174,8 +174,7 @@ function SourceEditor ({ config, saved }: { config: AdminConfig; saved?: Source 
                             <Field label="Restore into"><input class="input mono" value={draft.restore.directory} spellcheck={false}
                                 onInput={event => { const directory = event.currentTarget.value; update (source => ({ ...source, restore: { ...source.restore, directory } })); }} /></Field>
                             <Field label="Extract options" hint="--sparse, --numeric-ids, --strip-components N">
-                                <input class="input mono" value={draft.restore.extractArgs.join (' ')} spellcheck={false}
-                                    onChange={event => { const extractArgs = event.currentTarget.value.split (/\s+/).filter (Boolean); update (source => ({ ...source, restore: { ...source.restore, extractArgs } })); }} />
+                                <WordsInput value={draft.restore.extractArgs} onChange={extractArgs => { update (source => ({ ...source, restore: { ...source.restore, extractArgs } })); }} />
                             </Field>
                             {!external && (
                                 <div class="checks">

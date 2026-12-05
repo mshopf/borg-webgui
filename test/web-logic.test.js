@@ -211,6 +211,10 @@ test ('configuration drafts: IDs, changed fields, schedules, retention and its p
     assert.equal (model.changedFields ({ a: 1, b: [1, 2], c: { d: 1 } }, { a: 1, b: [1, 2], c: { d: 1 } }), 0);
     assert.equal (model.changedFields ({ a: 1, list: [{ id: 'x', n: 1, m: 1 }] }, { a: 2, list: [{ id: 'x', n: 2, m: 2 }] }), 3);
     assert.equal (model.changedFields ({ revision: 1, a: 1 }, { revision: 2, a: 1 }), 0);
+    assert.equal (model.changedFields ({ args: [] }, { args: ['--sparse'] }), 1);
+    assert.equal (model.changedFields ({ list: [] }, { list: [{ id: 'x', n: 1 }] }), 1);
+    assert.equal (model.changedFields ({ list: [{ id: 'x', n: 1 }, { id: 'y' }] }, { list: [{ id: 'x', n: 2 }] }), 2);
+    assert.equal (model.changedFields ({ a: 1 }, { a: 1, b: undefined }), 0);
     const schedule = { frequency: 'weekly', timezone: 'UTC', times: ['15:00', '03:00'], weekdays: [7], monthdays: [1], catchUpHours: 0 };
     assert.equal (model.scheduleText (schedule), 'Sundays at 03:00, 15:00');
     assert.equal (model.scheduleText ({ ...schedule, weekdays: [1, 2, 3, 4, 5] }), 'Weekdays at 03:00, 15:00');
