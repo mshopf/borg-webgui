@@ -1,0 +1,50 @@
+# borg-webgui as a systemd service. Install:
+#   cp etc/borg-webgui.service /etc/systemd/system/   # then adjust WorkingDirectory
+#   systemctl daemon-reload && systemctl enable --now borg-webgui
+# Log: journalctl -u borg-webgui. Build (npm ci && npm run build) before starting.
+
+[Unit]
+Description=borg-webgui backup and restore server
+After=network-online.target
+Wants=network-online.target
+# A broken configuration stops after five attempts instead of restarting forever.
+StartLimitIntervalSec=300
+StartLimitBurst=5
+
+[Service]
+Type=simple
+# Root reads every backup source and restores owners, modes and special files.
+User=root
+# The checkout: etc/, var/, log/, data/ and relative paths are resolved against it.
+# It must not be below /usr or /boot, which are read-only here.
+WorkingDirectory=/opt/borg-webgui
+ExecStart=node --enable-source-maps dist/server.js
+Restart=on-failure
+RestartSec=10s
+# Only the server gets SIGTERM: it gives running Borg processes 60 s to release
+# their repository locks, then exits. Whatever is left is killed after 90 s.
+KillMode=mixed
+TimeoutStopSec=90s
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=borg-webgui
+# No UMask: restore folders must stay traversable for the users who fetch their
+# files. Secrets are written 0600 regardless.
+
+# Hardening that still lets backups read every path, hooks take snapshots, and
+# restores write anywhere outside /usr and /boot. Left out on purpose:
+# ProtectHome (hides sources), RestrictSUIDSGID (restores keep setuid bits),
+# PrivateDevices and ProtectClock (both restrict devices that snapshot hooks
+# use), ProtectSystem=full (LVM writes /etc/lvm), NoNewPrivileges (can block
+# SELinux transitions, e.g. of sendmail), MemoryDenyWriteExecute (Node's JIT).
+ProtectSystem=yes
+PrivateTmp=yes
+ProtectHostname=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+LockPersonality=yes
+RestrictRealtime=yes
+SystemCallArchitectures=native
+
+[Install]
+WantedBy=multi-user.target

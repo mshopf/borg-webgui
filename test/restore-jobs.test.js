@@ -10,7 +10,7 @@ const { AccessControl, protectMutation } = require ('../dist/access-control');
 const { BackupService } = require ('../dist/backup-runtime');
 const { StateStore } = require ('../dist/state-store');
 const { RepositoryLocks } = require ('../dist/repository-lock');
-const { RestoreQueue } = require ('../dist/restore');
+const { RestoreQueue, extract } = require ('../dist/restore');
 const { restoreRoutes } = require ('../dist/http/restore');
 const { statusRoutes } = require ('../dist/http/status');
 const { logRoutes } = require ('../dist/http/logs');
@@ -144,4 +144,35 @@ setInterval(() => {}, 1000);
     assert.match ((await log ('alice')).headers.get ('content-type'), /^text\/plain/);
     assert.equal ((await restarted.call ('bob', '/log/0123abcd.log')).status, 403);
     assert.equal ((await restarted.call ('admin', '/log/0123abcd.log')).status, 404);
+});
+
+test ('a restore logs and counts every line of Borg output, whatever its line ending', async t => {
+    const dir = await fs.mkdtemp (path.join (os.tmpdir (), 'borg-restore-lines-'));
+    const cwd = process.cwd (), previousPath = process.env.PATH;
+    process.chdir (dir);
+    t.after (async () => { process.chdir (cwd); process.env.PATH = previousPath; await fs.rm (dir, { recursive: true, force: true }); });
+    await fs.mkdir ('bin');
+    process.env.PATH = path.join (dir, 'bin') + path.delimiter + previousPath;
+    // CRLF split across writes, a lone CR, an empty line, a multibyte character split across writes, no final newline.
+    await fs.writeFile ('bin/borg', `#!/usr/bin/env node
+const { setTimeout: delay } = require('node:timers/promises');
+(async () => {
+    process.stdout.write('srv/a\\r');
+    await delay(20);
+    process.stdout.write('\\nsrv/b\\rsrv/c\\n\\nsrv/');
+    process.stdout.write(Buffer.from([0xc3]));
+    await delay(20);
+    process.stdout.write(Buffer.from([0xa4]));
+    process.stdout.write('\\nsrv/last');
+    process.stderr.write('warning: one\\r\\n');
+})();
+`, { mode: 0o755 });
+    const job = { id: 'j', kind: 'restore', target: 'b', origin: 'manual', state: 'running', queuedAt: new Date ().toISOString (), message: '',
+        handle: 'lines001', requestedBy: 'alice', params: { archive: '2026-12-01-030000', list: ['srv/'], short: 'srv/', directory: path.join (dir, 'restore') } };
+    const result = await extract (job, { repository: '/repo/b', args: [], env: process.env }, 1);
+    assert.deepEqual (result, { lines: 6, target: path.join (dir, 'restore') });
+    const log = await fs.readFile ('log/lines001.log', 'utf8');
+    for (const line of ['srv/a', 'srv/b', 'srv/c', 'srv/ä', 'srv/last', 'warning: one']) assert.ok (log.includes ('\n' + line + '\n'), line);
+    assert.ok (!log.includes ('\r'));
+    assert.match (log, /Exit code 0, signal null, lines 6\n/);
 });

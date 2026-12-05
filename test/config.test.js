@@ -5,6 +5,7 @@ const os = require ('node:os');
 const path = require ('node:path');
 const { spawnSync } = require ('node:child_process');
 const { parseConfigValue, convertLegacyConfig, initializeJsonSettings, requireJsonSettings } = require ('../dist/config');
+const { BORG_TERMINATION_GRACE_MS } = require ('../dist/backup-process');
 
 async function inTemporaryDirectory (t) {
     const dir = await fs.mkdtemp (path.join (os.tmpdir (), 'borg-config-'));
@@ -50,7 +51,7 @@ test ('config.js is never evaluated by the server: startup names the migration c
     assert.throws (() => requireJsonSettings (), /config\.js is no longer read by the server\. Convert it once with: npm run setup -- migrate/);
     await assert.rejects (initializeJsonSettings (path.join (dir, 'etc')), /config\.js must be converted first: npm run setup -- migrate/);
     // The real server refuses to start, without touching config.js.
-    const server = spawnSync (process.execPath, [path.resolve (__dirname, '../server.js')], { cwd: dir, encoding: 'utf8', timeout: 20000 });
+    const server = spawnSync (process.execPath, [path.resolve (__dirname, '../dist/server.js')], { cwd: dir, encoding: 'utf8', timeout: 20000 });
     assert.equal (server.status, 1);
     assert.match (server.stderr, /config\.js is no longer read by the server\. Convert it once with: npm run setup -- migrate/);
     await assert.rejects (fs.access (path.join (dir, 'etc/server.json')));
@@ -105,4 +106,26 @@ test ('setup -- migrate converts config.js once: users, server.json and legacy t
     const again = setup ();
     assert.equal (again.status, 0, again.stderr);
     assert.deepEqual (JSON.parse (await fs.readFile ('etc/management.json', 'utf8')), management);
+});
+
+test ('the systemd unit starts the built server and lets Borg release its locks on stop', async () => {
+    const unit = await fs.readFile (path.resolve (__dirname, '../etc/borg-webgui.service'), 'utf8');
+    const settings = {};
+    for (const line of unit.split ('\n')) {
+        const match = /^(\w+)=(.*)$/.exec (line);
+        if (match) settings[match[1]] = match[2];
+    }
+    const [node, ...args] = settings.ExecStart.split (' ');
+    assert.equal (node, 'node');
+    assert.deepEqual (args, ['--enable-source-maps', 'dist/server.js']);
+    await fs.access (path.resolve (__dirname, '..', args[1]));
+    assert.equal (settings.Restart, 'on-failure');
+    assert.equal (settings.StandardOutput, 'journal');
+    assert.ok (settings.WorkingDirectory.startsWith ('/'));
+    // The server, not systemd, stops Borg: with its grace period, inside the stop timeout.
+    assert.equal (settings.KillMode, 'mixed');
+    assert.ok (Number.parseInt (settings.TimeoutStopSec) * 1000 > BORG_TERMINATION_GRACE_MS);
+    // Sources are read everywhere, restored modes and folders stay as they are.
+    for (const key of ['ProtectHome', 'RestrictSUIDSGID', 'UMask', 'PrivateDevices', 'ProtectClock']) assert.equal (settings[key], undefined, key);
+    assert.equal (settings.ProtectSystem, 'yes');
 });

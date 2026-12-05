@@ -17,21 +17,21 @@ export interface StatusDependencies {
     store: ManagementStore;
     trees: RestoreTrees;
 }
-/** Backup runs on the main page; it lists the newest 30. */
-const MAIN_PAGE_RUNS = 30;
+/** Backup runs listed in `/api/status`. */
+const STATUS_RUNS = 30;
 
 const statusStates: Record<Job['state'], StatusEntry['state']> = {
     queued: 'wait', waiting: 'wait', running: 'run', done: 'done', warning: 'done', error: 'err', interrupted: 'err', skipped: 'err', cancelled: 'cancelled'
 };
 function time (value: string | undefined): number | null { return value === undefined ? null : Date.parse (value); }
-/** A restore job as the main page lists it; `mayCancel`: the user may cancel it while it is active. */
+/** A restore job as a row of `/api/status`; `mayCancel`: the user may cancel it while it is active. */
 export function statusEntry (job: Job, mayCancel: boolean): StatusEntry {
     return { id: job.id, handle: job.handle ?? null, state: statusStates[job.state], info: job.message, archive: job.params?.archive ?? '', short: job.params?.short ?? '',
         tschedule: time (job.queuedAt), texecute: time (job.startedAt), tfinish: time (job.finishedAt), twait: time (job.waitingSince), tretry: time (job.retryAt),
         cancellable: activeJob (job) && mayCancel };
 }
 
-/** The main page: browsable trees, restores, schedules and backup runs the user may see. */
+/** `/api/status`: browsable trees, client limits and, for scripts, the restores, schedules and backup runs the user may see. */
 export function statusRoutes ({ access, config, service, state, store, trees }: StatusDependencies): express.Router {
     const router = express.Router ();
     router.get ('/status', (req, res) => {
@@ -51,7 +51,7 @@ export function statusRoutes ({ access, config, service, state, store, trees }: 
             downloads: { enabled: limit !== 0, maxBytes: limit ?? null },
             scheduled: destinationPlans (store.snapshot ()).filter (plan => permits (user, plan.sourceId, 'browse'))
                 .map (plan => ({ id: plan.id, name: plan.name, sourceName: plan.sourceName, enabled: plan.enabled, nextRun: nextRuns[plan.id] ?? null, canRun: permits (user, plan.sourceId, 'operate') })),
-            backupRuns: service.runs ({ limit: MAIN_PAGE_RUNS, targets: access.destinationsFor (user, 'browse') }) });
+            backupRuns: service.runs ({ limit: STATUS_RUNS, targets: access.destinationsFor (user, 'browse') }) });
     });
     return router;
 }

@@ -89,7 +89,7 @@ export function eventRoutes ({ access, events, service, state, store, heartbeatM
             if (!access.mayView (user, job)) return undefined;
             let view = presented.get (job);
             if (!view) { view = service.present (job); presented.set (job, view); }
-            // The main page keeps its restore rows in the status format.
+            // Restore events also carry their `/api/status` row, for scripts.
             return ['job', job.kind === 'restore' ? { kind: 'restore', job: view, restore: statusEntry (job, access.mayOperate (user, job)) } : { kind: job.kind, job: view }];
         }
         case 'progress': return permits (user, access.sourceOf (event.target), 'browse') ? ['progress', { id: event.id, destinationId: event.target, progress: event.progress }] : undefined;

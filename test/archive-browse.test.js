@@ -14,7 +14,6 @@ function file (name, size = 1) {
 async function fixture (t) {
     const dir = await fs.mkdtemp (path.join (os.tmpdir (), 'borg-tree-'));
     t.after (() => fs.rm (dir, { recursive: true, force: true }));
-    await fs.writeFile (path.join (dir, 'config.js'), '({data: []})');
     const generations = [
         [{ type: 'd', path: 'empty' }, file ('old'), file ('same'), file ('dir/first')],
         [file ('same'), file ('dir/second')],
@@ -32,6 +31,18 @@ async function fixture (t) {
     };
     return { dir, names, run };
 }
+test ('archives are read from BORG_WEBGUI_INDEX_REPO only, never from a server.json of before the migration', async t => {
+    const { dir } = await fixture (t);
+    await fs.mkdir (path.join (dir, 'etc'));
+    await fs.writeFile (path.join (dir, 'etc/server.json'), JSON.stringify ({ borg_repo: '/legacy', data: [{ file: 'web-data-tree.bin' }] }));
+    const env = { ...process.env };
+    delete env.BORG_WEBGUI_INDEX_REPO;
+    for (const archive of ['/^web-', '+web-2024-01-01-120000']) {
+        const result = spawnSync (process.execPath, [cli, '-c', '-m', 'web-data-tree.bin', archive], { cwd: dir, env, encoding: 'utf8' });
+        assert.notEqual (result.status, 0);
+        assert.match (result.stderr, /Set BORG_WEBGUI_INDEX_REPO to the Borg repository/);
+    }
+});
 async function open (t, filename) {
     const db = new DBuffer (await fs.open (filename, 'r'));
     t.after (() => db.close ());

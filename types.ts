@@ -10,7 +10,7 @@ export interface Config {
     httpPort?: number;
     httpsPort?: number;
     max_cache_entries: number;
-    /** Finished restores shown on the main page. */
+    /** Finished restores listed in `/api/status`. */
     max_status_entries: number;
     /** Seconds Borg waits for a repository lock held by a program outside this server. */
     lock_wait_seconds: number;
@@ -60,7 +60,7 @@ export interface ArchivePage {
     c: Record<string, PublicNode>;
     next: number | null;
 }
-/** A restore job as the main page lists it. */
+/** A restore job as a row of `/api/status` and of restore job events. */
 export interface StatusEntry {
     id: string;
     handle: string | null;
