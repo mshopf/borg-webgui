@@ -58,6 +58,7 @@ Paths are relative to the server's working directory (the checkout). `BORG_WEBGU
 | `etc/management.json` | Configuration version 2: sources with their destinations, repositories, credentials (without secrets), users with their access levels, notification and metrics settings; edited in the web UI or through `/api/admin` |
 | `etc/secrets/` | Passphrases and tokens, one file each (directory `0700`, files `0600`) |
 | `var/state.db` | SQLite: jobs, schedule records, repository sizes and checks, sessions and the audit log; keep `state.db-wal` and `state.db-shm` with it |
+| `var/server.pid` | The running server's process ID: one server per directory |
 | `log/` | Logs of backups, maintenance jobs and restores |
 | `data/managed/` | Restore indexes of the destinations |
 | `ssl/server.key`, `ssl/server.crt` | Certificate for HTTPS, see [Certificates](#certificates) |

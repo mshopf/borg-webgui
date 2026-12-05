@@ -30,6 +30,7 @@ The primary files, relative to the server's working directory, are:
 | `etc/secrets/webhook-token`, `etc/secrets/metrics-token` | Bearer tokens of the notification webhook and of `/metrics` |
 | `etc/management.v1.json`, `etc/server.v1.json` | The originals of a migrated configuration |
 | `var/state.db` | SQLite database: jobs (backups, index refreshes, repository initializations, checks and compactions, restores), scheduled-slot records, repository sizes and check results, what notifications reported, the audit log and web sessions |
+| `var/server.pid` | Process ID of the running server; a second server in the same directory refuses to start (the file of a server that died is taken over) |
 | `log/backups/JOB_ID.log` | Readable Borg/SSH output (one progress summary a minute) and JSON statistics, with the passphrase redacted |
 | `log/HANDLE.log` | Output of a restore request (`borg extract --list`) |
 | `data/managed/ID-data-tree.bin` | Restore index of a destination (`TREE.repository.json` binds it to its repository) |
@@ -397,8 +398,9 @@ source editor), a daily **cleanup** job at the
 maintenance time removes the folders of that source's restores that finished more than
 `keepDays` ago. It only removes folders that restore jobs created (as recorded in
 `var/state.db`): `…/ARCHIVE/USER-HANDLE` of each restore, and the archive folder when
-nothing else is left in it; anything else in the restore directory stays, and symlinks
-are not followed. What was removed is listed in the job and the audit log
+nothing else is left in it; anything else in the restore directory stays. A folder is
+only removed when it lies below the source's current restore directory and every folder
+on the way is a real directory, not a symbolic link. What was removed is listed in the job and the audit log
 (`restore.cleanup`). Restores older than `job_history_days` are no longer known, so their
 folders are not removed; keep `keepDays` below it. The example script in the README
 (`find … -delete`) is not needed for sources with `keepDays`.
