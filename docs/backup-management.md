@@ -264,7 +264,10 @@ is tried again within that minute, and none runs twice.
 - **Size**: every backup records the repository's deduplicated size (`unique_csize` of
   `borg create --json`).
 - **Free space**: the free space of the file system holding a local repository is read
-  every 10 minutes (remote repositories have none).
+  every 10 minutes (remote repositories have none), each location on its own and for at
+  most 10 seconds, so a hung mount delays nothing else. When a reading fails, the last one
+  stays (marked outdated in the overview): low disk space stays reported until a reading
+  shows enough space again.
 - **Key export**: **Export key** (`POST /api/admin/repositories/ID/key-export`) downloads
   the output of `borg key export` as `ID.key` and records `keyExportedAt` (audited as
   `repository.key-export`). For `repokey` repositories the key is still protected by the

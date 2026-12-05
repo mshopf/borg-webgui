@@ -13,8 +13,8 @@ import type { RepositoryStatus, StateStore } from './state-store';
 import { FINISHED } from './health';
 import type { Config } from './types';
 
-/** Free space of the file system that holds a local repository. */
-export interface SpaceInfo { freeBytes: number; totalBytes: number; at: string }
+/** Free space of the file system that holds a local repository; `outdated`: the last reading failed, this is the one before. */
+export interface SpaceInfo { freeBytes: number; totalBytes: number; at: string; outdated?: true }
 export type StatFs = (location: string) => Promise<{ bavail: number; blocks: number; bsize: number }>;
 export interface MaintenanceOptions {
     config: () => Config;
@@ -23,6 +23,8 @@ export interface MaintenanceOptions {
     timezone?: string;
     /** File system statistics; tests inject them. */
     statfs?: StatFs;
+    /** A location whose statistics take longer is given up for this round (default 10 s). */
+    statfsTimeoutMs?: number;
 }
 /** What needs an administrator's attention about a repository. */
 export interface RepositoryHealth {
@@ -39,6 +41,7 @@ const DAY_MS = 24 * 3600000;
 /** Free space is read at most this often. */
 export const SPACE_INTERVAL_MS = 10 * 60000;
 const KEY_EXPORT_TIMEOUT_MS = 60000;
+const STATFS_TIMEOUT_MS = 10000;
 
 function localDate (iso: string, timezone: string): Temporal.PlainDate {
     return Temporal.Instant.from (iso).toZonedDateTimeISO (timezone).toPlainDate ();
@@ -80,6 +83,8 @@ export function repositoryHealth (repository: Repository, input: { status: Repos
 export class Maintenance {
     private timer?: ReturnType<typeof setInterval>;
     private spaces = new Map<string, SpaceInfo> ();
+    /** Locations whose statistics were asked for and did not answer yet (a hung mount): not asked again meanwhile. */
+    private probing = new Set<string> ();
     private spaceAt?: number;
     private refreshing?: Promise<void>;
     constructor (private store: ManagementStore, private state: StateStore, private service: BackupService, private options: MaintenanceOptions) {}
@@ -141,20 +146,40 @@ export class Maintenance {
         catch (error) { console.error ('Cannot queue the ' + action + ' of ' + id, error instanceof Error ? error.message : error); }
     }
 
-    /** Reads the free space of every local repository (the file system holding its directory). */
+    /** Reads the free space of every local repository (the file system holding its directory), each on its own. */
     refreshSpace (): Promise<void> {
         this.refreshing ??= (async () => {
-            const statfs: StatFs = this.options.statfs ?? (location => fs.statfs (location));
             const locations = new Set (this.store.snapshot ().repositories.map (repository => repository.location).filter (location => path.isAbsolute (location)));
-            for (const location of locations) {
-                try {
-                    const stats = await statfs (location);
-                    this.spaces.set (location, { freeBytes: stats.bavail * stats.bsize, totalBytes: stats.blocks * stats.bsize, at: this.now ().toISOString () });
-                } catch { this.spaces.delete (location); /* Not created yet, or not mounted. */ }
-            }
+            await Promise.all ([...locations].map (location => this.probe (location)));
             for (const location of this.spaces.keys ()) if (!locations.has (location)) this.spaces.delete (location);
         }) ().finally (() => { this.refreshing = undefined; });
         return this.refreshing;
+    }
+    /**
+     * Reads one location, giving up after 10 seconds. Without an answer (not mounted, a hung mount) the last
+     * reading stays, marked outdated, so low disk space is not reported as solved by an unknown value.
+     */
+    private async probe (location: string): Promise<void> {
+        const keep = () => {
+            const last = this.spaces.get (location);
+            if (last) this.spaces.set (location, { ...last, outdated: true });
+        };
+        if (this.probing.has (location)) { keep (); return; }
+        const statfs: StatFs = this.options.statfs ?? (target => fs.statfs (target));
+        this.probing.add (location);
+        const call = statfs (location).finally (() => { this.probing.delete (location); });
+        let timer: ReturnType<typeof setTimeout> | undefined;
+        const timeout = new Promise<never> ((_resolve, reject) => {
+            timer = setTimeout (() => { reject (Error ('statfs timed out')); }, this.options.statfsTimeoutMs ?? STATFS_TIMEOUT_MS);
+            timer.unref ();
+        });
+        try {
+            const stats = await Promise.race ([call, timeout]);
+            this.spaces.set (location, { freeBytes: stats.bavail * stats.bsize, totalBytes: stats.blocks * stats.bsize, at: this.now ().toISOString () });
+        } catch {
+            keep ();
+            void call.catch (() => {});
+        } finally { clearTimeout (timer); }
     }
     space (location: string): SpaceInfo | undefined { return this.spaces.get (location); }
     health (repository: Repository, now = this.now ()): RepositoryHealth {
@@ -172,10 +197,11 @@ export class Maintenance {
         };
         this.timer = setInterval (tick, 10000); this.timer.unref (); tick ();
     }
-    async stop (): Promise<void> {
+    /** Readings of free space only change memory: a hung one is not waited for. */
+    stop (): Promise<void> {
         if (this.timer) clearInterval (this.timer);
         this.timer = undefined;
-        await this.refreshing;
+        return Promise.resolve ();
     }
 }
 

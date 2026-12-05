@@ -253,3 +253,41 @@ test ('a queued or waiting check keeps an overdue check overdue; its cadence cou
     assert.equal (checkDue (repository (), status, new Date ('2026-12-16T05:00:00Z'), 'UTC'), false);
     assert.equal (checkDue (repository (), status, new Date ('2026-12-17T05:00:00Z'), 'UTC'), true);
 });
+
+test ('a failed free-space reading keeps the last one, so low disk space is not solved by an unknown value', async t => {
+    const { store, state } = await sandbox (t);
+    let answer = async () => ({ bavail: 5, blocks: 100, bsize: 4096 });
+    const maintenance = maintenanceOf (store, state, new BackupService (store, state, async () => 0), { statfs: location => answer (location) });
+    const repository = () => store.snapshot ().repositories[0];
+    await maintenance.refreshSpace ();
+    assert.equal (maintenance.health (repository ()).lowDisk, true);
+    answer = async () => { throw Object.assign (Error ('not mounted'), { code: 'ENOENT' }); };
+    await maintenance.refreshSpace ();
+    const space = maintenance.space ('/backup/repo');
+    assert.deepEqual ([space.freeBytes, space.outdated, maintenance.health (repository ()).lowDisk], [5 * 4096, true, true]);
+    answer = async () => ({ bavail: 50, blocks: 100, bsize: 4096 });
+    await maintenance.refreshSpace ();
+    assert.deepEqual ([maintenance.space ('/backup/repo').outdated, maintenance.health (repository ()).lowDisk], [undefined, false]);
+});
+
+test ('a stalled free-space reading neither delays the other locations nor stop (), and is not asked again while it hangs', async t => {
+    const { store, state } = await sandbox (t);
+    const calls = [];
+    const statfs = location => {
+        calls.push (location);
+        // The first repository's mount hangs.
+        return location === '/backup/repo' ? new Promise (() => {}) : Promise.resolve ({ bavail: 50, blocks: 100, bsize: 4096 });
+    };
+    const maintenance = maintenanceOf (store, state, new BackupService (store, state, async () => 0), { statfs, statfsTimeoutMs: 50 });
+    const started = Date.now ();
+    await maintenance.refreshSpace ();
+    assert.ok (Date.now () - started < 1000);
+    assert.equal (maintenance.space ('/backup/other').freeBytes, 50 * 4096);
+    assert.equal (maintenance.space ('/backup/repo'), undefined);
+    await maintenance.refreshSpace ();
+    assert.deepEqual (calls.sort (), ['/backup/other', '/backup/other', '/backup/repo']);
+    void maintenance.refreshSpace ();
+    const stopping = Date.now ();
+    await maintenance.stop ();
+    assert.ok (Date.now () - stopping < 40);
+});

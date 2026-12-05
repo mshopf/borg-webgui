@@ -100,6 +100,7 @@ and `*` to levels, e.g. `{ "*": "browse", "fileserver": "restore" }`.
     "lastCheckJob": "…",                      // the job of the last check, or null
     "sizeBytes": 812345678901, "sizeAt": "…", // deduplicated size of all archives, from the last backup's `borg create --json`; null before
     "freeBytes": 1234567890, "totalBytes": 4000000000000, "spaceAt": "…",   // local repositories: their file system, read every 10 minutes; else null
+    "spaceOutdated": false,                   // the last reading failed (not mounted, no answer within 10 s): the values are from spaceAt
     "destinations": [{ "id": "fileserver-local", "sourceId": "fileserver" }],
     "lock": { "holders": ["backup File server to Local array (create archive)"], "waiting": [] }
   }]

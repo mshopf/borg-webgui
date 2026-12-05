@@ -188,8 +188,8 @@ test ('repository checks and disk space are reported; delivery failures are audi
     const { store, state, maintenance, notifier, received, receiver, mails, hookUrl, dir, spaces, setNow } = await sandbox (t);
     await configure (store, { email: ['ops@example.org'], webhook: hookUrl });
     // Checks were enabled at 10:00 on December 4th and never ran.
-    maintenance.tick ();
     spaces['/repo/mail'] = { bavail: 3, blocks: 100, bsize: 1000 };
+    maintenance.tick ();
     await maintenance.refreshSpace ();
     notifier.evaluate ();
     await notifier.idle ();

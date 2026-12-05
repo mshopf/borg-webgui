@@ -179,7 +179,7 @@ function repositories (document: ManagementDocument, locks: RepositoryLocks, sto
             maintenance: repository.maintenance, keyExportedAt: repository.keyExportedAt,
             lastCheckAt: status.lastCheckAt ?? null, lastCheckResult: status.lastCheckResult ?? null, lastCheckJob: status.lastCheckJob ?? null,
             sizeBytes: status.sizeBytes ?? null, sizeAt: status.sizeAt ?? null,
-            freeBytes: space?.freeBytes ?? null, totalBytes: space?.totalBytes ?? null, spaceAt: space?.at ?? null,
+            freeBytes: space?.freeBytes ?? null, totalBytes: space?.totalBytes ?? null, spaceAt: space?.at ?? null, spaceOutdated: space?.outdated === true,
             destinations: document.sources.flatMap (source => source.destinations.filter (item => item.repository === repository.id).map (item => ({ id: item.id, sourceId: source.id }))),
             lock: { holders: lock.holders.map (party => party.owner), waiting: lock.waiting.map (party => party.owner) } };
     });
