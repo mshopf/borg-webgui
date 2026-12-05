@@ -401,14 +401,15 @@ tab; the overview shows the percentage.
 ### Restores: downloads and cleanup
 
 Besides a restore into the restore directory, a selection can be **downloaded as a
-`.tar` file** (`POST /api/restore/DESTINATION/tar`): `borg export-tar` streams it to the
-browser with the same selection rules, while a shared lock keeps backups from changing
+`.tar` file** (`POST /api/restore/DESTINATION/tar` answers a one-time link that the
+browser opens and saves itself): `borg export-tar` streams it with the same selection
+rules, while a shared lock keeps backups from changing
 the repository meanwhile. When the repository stays busy for 30 seconds (a backup or
 check, or a program outside this server holding Borg's lock), the download is refused
 with the reason, and a restore is the alternative: it waits for the repository. Each
 download is a job (the requester, the selection, the bytes sent) and audited.
 `download_max_bytes` in `server.json` limits downloads by the size the browser
-estimates for the selection; `0` turns downloads off. Downloads hold their lock and Borg
+estimates for the selection and by the bytes actually sent; `0` turns downloads off. Downloads hold their lock and Borg
 process while the browser receives the file; closing the browser or cancelling the job
 ends them.
 

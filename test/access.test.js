@@ -122,8 +122,13 @@ test ('every route checks the access level of the source', { timeout: 60000 }, a
     assert.deepEqual (await statuses (call, '/api/restore/web-local', 'POST', restore), [403, 403, 200, 200, 200]);
     await restores.idle ();
     assert.deepEqual (await statuses (call, '/api/restore/mail-local', 'POST', restore), [403, 403, 403, 403, 404]);
-    // Downloads need restore, too; the repository does not exist, so Borg fails before sending anything.
-    assert.deepEqual (await statuses (call, '/api/restore/web-local/tar', 'POST', restore), [403, 403, 500, 500, 500]);
+    // Downloads need restore, too: only then is a download link issued.
+    assert.deepEqual (await statuses (call, '/api/restore/web-local/tar', 'POST', restore), [403, 403, 200, 200, 200]);
+    for (const level of LEVELS.slice (2)) {
+        const { url } = await (await call (level, '/api/restore/web-local/tar', 'POST', restore)).json ();
+        // The repository does not exist, so Borg fails before sending anything.
+        assert.equal ((await call (level, url)).status, 500);
+    }
     // Running and cancelling backups needs operate.
     assert.deepEqual (await statuses (call, '/api/destinations/web-local/run', 'POST', {}), [403, 403, 403, 202, 409]);
     const running = state.activeJobs (['backup'])[0];

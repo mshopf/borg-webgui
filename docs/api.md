@@ -133,7 +133,8 @@ repository's credential has a passphrase and its key was never exported.
 | `GET /api/data/:destination/PATH` | browse | union view of all archives: `{ a, s, t, l, C, S, c: { NAME: node } }` |
 | `GET /api/data/:destination/PATH?archive=N&cursor=C` | browse | one archive, 200 entries per page: `{ c: { NAME: node }, next }` (`next` is the next cursor or null) |
 | `POST /api/restore/:destination` | restore | body `{ archive, list }` → the restore handle (a JSON string) |
-| `POST /api/restore/:destination/tar` | restore | body `{ archive, list, estimatedBytes? }` → the selection as `DESTINATION-ARCHIVE.tar` (`application/x-tar`, streamed) |
+| `POST /api/restore/:destination/tar` | restore | body `{ archive, list, estimatedBytes? }` → `{ url }`: a one-time download link, valid for 60 seconds |
+| `GET /api/restore/tar/:ticket` | restore | the selection as `DESTINATION-ARCHIVE.tar` (`application/x-tar`, streamed, `Content-Disposition: attachment`) |
 
 A destination without a restore index answers `404`. Directory names in `c` start with
 `/`; nodes have `s` size, `t` time, `l` link target, `C`/`S` file count and size of a
@@ -151,17 +152,31 @@ later changes do not affect it. It extracts into
 
 A **download** sends the same selection (the same Borg patterns) as a tar file from
 `borg export-tar`, with `--strip-components` of the extract arguments (the others do not
-apply). It takes a shared repository lock: when the repository is busy for 30 seconds
+apply). It takes two steps, so that the browser saves the file itself instead of holding
+it in memory: `POST …/tar` checks access, the selection, the limit and the repository and
+answers `{ url }`; `GET` on that URL (once, within 60 seconds, by the same user and, for
+the web UI, the same session; otherwise `404`) checks access and the limit again and
+streams the file. Scripts do the same with their Basic credentials:
+
+```Shell
+url=$(curl -su user:password -H 'Content-Type: application/json' \
+  -d '{"archive":"2026-11-30-030000","list":["etc/hosts"]}' https://host/api/restore/fileserver-local/tar | jq -r .url)
+curl -su user:password -OJ "https://host$url"
+```
+
+A download takes a shared repository lock: when the repository is busy for 30 seconds
 (a backup, a check, or a program outside this server), it is refused with `409` and the
-reason ("The repository is in use by …; request a restore instead"). `download_max_bytes`
-in `server.json` limits downloads by the client's `estimatedBytes` (then required; `413`
-when larger, `400` when missing) and by the bytes actually sent: a larger tar stops Borg,
-ends the connection and leaves the job as an error ("Over the download limit; request a
-restore"). `0` disables downloads (`403`); the overview's and `/api/status`'s `downloads`
-say so. Errors before the first byte are answered as usual (`500` "Borg could not export
-the selection; see log", with Borg's output in the job log; `409` when cancelled first);
-a failure while streaming ends the connection, so the file is incomplete rather than
-wrong. Each download is a `download` job of the requester (running while it streams;
+reason ("The repository is in use by …; request a restore instead"), by the `POST`
+before a link is issued and, should it be busy again then, by the `GET`.
+`download_max_bytes` in `server.json` limits downloads by the client's `estimatedBytes`
+(`413` at the `POST` when larger; it may be left out when sizes are unknown) and by the
+bytes actually sent: a larger tar stops Borg, ends the connection and leaves the job as an
+error ("Over the download limit; request a restore"). `0` disables downloads (`403`); the
+overview's and `/api/status`'s `downloads` say so. The `GET` answers errors before the
+first byte with a short `text/plain` message (`409` busy or cancelled first, `413` over
+the limit, `500` "The download failed; see the job log", with Borg's output in the job
+log); a failure while streaming ends the connection, so the file is incomplete rather
+than wrong. Each download is a `download` job of the requester (running while it streams;
 `details` has the selection and the bytes sent), audited as `restore.download`.
 Cancelling it, or closing the connection, stops Borg. Restore and download logs hide the
 repository passphrase like backup logs.

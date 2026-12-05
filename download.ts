@@ -1,5 +1,5 @@
 import { spawn } from 'node:child_process';
-import { randomUUID } from 'node:crypto';
+import { randomBytes, randomUUID } from 'node:crypto';
 import { promises as fs } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -38,6 +38,34 @@ export function exportArguments (extractArgs: readonly string[]): string[] {
     return result;
 }
 
+/** A download the browser may start once: what to send and to whom (and which session). */
+export interface DownloadTicket { user: string; session?: string; destination: string; archive: string; list: string[]; estimatedBytes?: number }
+const TICKET_MS = 60000;
+const MAX_TICKETS = 1000;
+/**
+ * One-time tickets for downloads: the UI asks for one with its checks done (`POST`), then lets the
+ * browser fetch and save the file itself (`GET`), instead of holding the whole tar in memory.
+ */
+export class DownloadTickets {
+    private tickets = new Map<string, { ticket: DownloadTicket; expires: number }> ();
+    constructor (private now: () => number = Date.now) {}
+
+    issue (ticket: DownloadTicket): string {
+        const now = this.now ();
+        for (const [token, item] of this.tickets) if (item.expires <= now || this.tickets.size >= MAX_TICKETS) this.tickets.delete (token);
+        const token = randomBytes (32).toString ('base64url');
+        this.tickets.set (token, { ticket, expires: now + TICKET_MS });
+        return token;
+    }
+    /** The ticket, once, if it is still valid for this user and session. */
+    redeem (token: string, user: string, session: string | undefined): DownloadTicket | undefined {
+        const entry = this.tickets.get (token);
+        this.tickets.delete (token);
+        if (!entry || entry.expires <= this.now () || entry.ticket.user !== user || entry.ticket.session !== session) return undefined;
+        return entry.ticket;
+    }
+}
+
 /**
  * Downloads of a selection as a tar file, streamed from `borg export-tar` while the request lasts. Each is
  * a `download` job with the bytes sent; it holds a shared lock on its repository, and is refused (`409`)
@@ -59,21 +87,34 @@ export class Downloads {
         await Promise.all (this.running);
     }
 
+    /** Waits for a shared lock on the repository, at most 30 seconds (then `409` with the holders). */
+    private async lock (location: string, owner: string, client: AbortSignal): Promise<() => void> {
+        let holders: LockParty[] = [];
+        try {
+            return await this.locks.acquire (location, 'shared', owner,
+                { signal: AbortSignal.any ([client, AbortSignal.timeout (this.options.busyMs ?? BUSY_MS)]), onWait: current => { holders = current; } });
+        } catch (error) {
+            if (!client.aborted && error instanceof Error && error.name === 'TimeoutError') throw refused ('The repository is in use by ' + describeHolders (holders) + '; request a restore instead');
+            throw error;
+        }
+    }
+    /** Refuses (`409`) when the repository stays busy, as a download would; the lock is not kept. */
+    async available (request: Pick<DownloadRequest, 'plan' | 'archive' | 'user'>): Promise<void> {
+        const release = await this.lock (request.plan.repository.location, 'download for ' + request.user + ' (' + request.archive + ')', new AbortController ().signal);
+        release ();
+    }
+
     async serve (res: express.Response, request: DownloadRequest): Promise<void> {
         const { plan, archive, list, user } = request;
-        const busyMs = this.options.busyMs ?? BUSY_MS;
         const client = new AbortController ();
         const closed = () => { if (!res.writableFinished) client.abort (); };
         res.on ('close', closed);
-        let holders: LockParty[] = [];
         let release: () => void;
         try {
-            release = await this.locks.acquire (plan.repository.location, 'shared', 'download for ' + user + ' (' + archive + ')',
-                { signal: AbortSignal.any ([client.signal, AbortSignal.timeout (busyMs)]), onWait: current => { holders = current; } });
+            release = await this.lock (plan.repository.location, 'download for ' + user + ' (' + archive + ')', client.signal);
         } catch (error) {
             res.off ('close', closed);
             if (client.signal.aborted) return;
-            if (error instanceof Error && error.name === 'TimeoutError') throw refused ('The repository is in use by ' + describeHolders (holders) + '; request a restore instead');
             throw error;
         }
         const now = new Date ().toISOString ();

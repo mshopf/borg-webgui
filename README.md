@@ -339,7 +339,7 @@ variables: [hooks](docs/backup-management.md#hooks).
 
 ## Downloads and cleanup of restore folders
 
-**Download as .tar** streams the selection with `borg export-tar` while holding a shared
+**Download as .tar** asks the server for a one-time link, which the browser opens and saves; the server streams the selection with `borg export-tar` while holding a shared
 repository lock. It is refused when the repository stays busy for 30 seconds; a restore,
 which waits, is the alternative. `download_max_bytes` limits or disables downloads.
 Each download is a job and audited.

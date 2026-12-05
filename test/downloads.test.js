@@ -96,9 +96,15 @@ if (mode === 'big') setTimeout(() => process.stdout.write('y'.repeat(2000)), 200
     const call = (user, route, method = 'GET', body, signal) => fetch (url + route, { method, signal, headers: {
         Authorization: 'Basic ' + Buffer.from (user + ':' + password).toString ('base64'), 'Content-Type': 'application/json', 'X-Requested-With': 'borg-webgui'
     }, body: body === undefined ? undefined : JSON.stringify (body) });
-    const download = (user, body = { archive: ARCHIVE, list: ['etc/hosts', 'srv/www/'] }, signal) => call (user, '/api/restore/web-local/tar', 'POST', body, signal);
+    const ticket = (user, body = { archive: ARCHIVE, list: ['etc/hosts', 'srv/www/'] }, signal) => call (user, '/api/restore/web-local/tar', 'POST', body, signal);
+    // A download takes two steps: the checks and a one-time link (POST), then the file (GET).
+    const download = async (user, body, signal) => {
+        const answer = await ticket (user, body, signal);
+        if (answer.status !== 200) return answer;
+        return call (user, (await answer.json ()).url, 'GET', undefined, signal);
+    };
     const mode = value => fs.writeFile (path.join (dir, 'mode'), value);
-    return { dir, call, download, mode, locks, state, store, service, restores };
+    return { dir, call, download, ticket, mode, locks, state, store, service, restores };
 }
 const downloads = state => state.jobs ({ kinds: ['download'], limit: 100 });
 async function until (check, what) {
@@ -152,12 +158,15 @@ test ('a busy repository or a Borg failure is refused before any byte; a failure
     release ();
     assert.equal (downloads (state).length, 0);
     await mode ('locked');
+    // The browser opens the link itself: errors there are short texts.
     const locked = await download ('restore');
     assert.equal (locked.status, 409);
-    assert.equal ((await locked.json ()).error, 'The repository is locked by a program outside this server; request a restore instead');
+    assert.match (locked.headers.get ('content-type'), /^text\/plain/);
+    assert.equal (await locked.text (), 'The repository is locked by a program outside this server; request a restore instead\n');
     // Borg's words go to the job log, redacted; clients see a fixed text.
     await mode ('missing');
-    assert.equal ((await download ('restore')).status, 500);
+    const missing = await download ('restore');
+    assert.deepEqual ([missing.status, await missing.text ()], [500, 'The download failed; see the job log\n']);
     const failed = downloads (state).at (-1);
     assert.deepEqual ([failed.state, failed.message], ['error', 'Borg could not export the selection; see log']);
     const failure = await fs.readFile ('log/backups/' + failed.id + '.log', 'utf8');
@@ -174,7 +183,10 @@ test ('a busy repository or a Borg failure is refused before any byte; a failure
 
 test ('downloads can be cancelled or interrupted, and are limited by download_max_bytes', { timeout: 30000 }, async t => {
     const { call, download, mode, state } = await fixture (t, { download_max_bytes: 1000 });
-    assert.equal ((await download ('restore')).status, 400);
+    // Without an estimate (unknown sizes) the limit applies to the bytes sent; a larger estimate is refused at once.
+    const unestimated = await download ('restore');
+    assert.equal (unestimated.status, 200);
+    await unestimated.text ();
     assert.equal ((await download ('restore', { archive: ARCHIVE, list: ['etc/hosts'], estimatedBytes: 1001 })).status, 413);
     await mode ('slow');
     const selection = { archive: ARCHIVE, list: ['etc/hosts'], estimatedBytes: 1000 };
@@ -182,7 +194,7 @@ test ('downloads can be cancelled or interrupted, and are limited by download_ma
     assert.equal (running.status, 200);
     const reader = running.body.getReader ();
     await reader.read ();
-    const [job] = downloads (state);
+    const job = downloads (state).at (-1);
     assert.equal (job.state, 'running');
     // Browse may not cancel it; another restore user may.
     assert.equal ((await call ('browse', '/api/jobs/' + job.id + '/cancel', 'POST', {})).status, 404);
@@ -216,7 +228,7 @@ test ('download_max_bytes limits the bytes sent, not only the estimate; a cancel
     await mode ('huge');
     const huge = await download ('restore', selection);
     assert.equal (huge.status, 413);
-    assert.equal ((await huge.json ()).error, 'Over the download limit; request a restore');
+    assert.equal (await huge.text (), 'Over the download limit; request a restore\n');
     assert.equal (downloads (state).at (-1).state, 'error');
     // Cancelled while Borg has not sent anything yet: the request is answered, not left open.
     await mode ('wait');
@@ -225,8 +237,52 @@ test ('download_max_bytes limits the bytes sent, not only the estimate; a cancel
     assert.equal ((await call ('other', '/api/jobs/' + downloads (state).at (-1).id + '/cancel', 'POST', {})).status, 200);
     const cancelled = await pending;
     assert.equal (cancelled.status, 409);
-    assert.equal ((await cancelled.json ()).error, 'Cancelled');
+    assert.equal (await cancelled.text (), 'Cancelled\n');
     assert.equal (downloads (state).at (-1).state, 'cancelled');
+});
+
+test ('a download link works once, for the user (and session) that asked for it, for 60 seconds', { timeout: 30000 }, async t => {
+    const { DownloadTickets } = require ('../dist/download');
+    const { call, ticket, locks, state, store } = await fixture (t);
+    const answer = await ticket ('restore');
+    assert.equal (answer.status, 200);
+    const { url } = await answer.json ();
+    assert.match (url, /^\/api\/restore\/tar\/[A-Za-z0-9_-]{43}$/);
+    // No job until the browser opens the link.
+    assert.equal (downloads (state).length, 0);
+    const other = await call ('other', url);
+    assert.deepEqual ([other.status, await other.text ()], [404, 'This download link is unknown or has expired; start the download again\n']);
+    // The other user's attempt used the link up.
+    assert.equal ((await call ('restore', url)).status, 404);
+    const second = await (await ticket ('restore')).json ();
+    const response = await call ('restore', second.url);
+    assert.equal (response.status, 200);
+    assert.equal (response.headers.get ('content-disposition'), 'attachment; filename="web-local-' + ARCHIVE + '.tar"');
+    await response.text ();
+    assert.equal ((await call ('restore', second.url)).status, 404);
+    // A repository that is busy when the link is opened: a short text.
+    const third = await (await ticket ('restore')).json ();
+    const release = await locks.acquire ('/repo/web', 'exclusive', 'backup Web to Local (create archive)');
+    const busy = await call ('restore', third.url);
+    release ();
+    assert.deepEqual ([busy.status, await busy.text ()], [409, 'The repository is in use by backup Web to Local (create archive); request a restore instead\n']);
+    // Access is checked again when the link is opened.
+    const fourth = await (await ticket ('other')).json ();
+    await store.update (draft => { draft.users.find (user => user.id === 'other').access = { web: 'browse' }; });
+    const denied = await call ('other', fourth.url);
+    assert.deepEqual ([denied.status, await denied.text ()], [403, 'Access denied\n']);
+    // Expiry and session binding.
+    let now = 0;
+    const tickets = new DownloadTickets (() => now);
+    const issued = () => tickets.issue ({ user: 'alice', session: 'hash', destination: 'web-local', archive: ARCHIVE, list: ['etc/hosts'] });
+    let token = issued ();
+    assert.equal (tickets.redeem (token, 'alice', undefined), undefined);
+    token = issued ();
+    now += 60000;
+    assert.equal (tickets.redeem (token, 'alice', 'hash'), undefined);
+    token = issued ();
+    now += 59999;
+    assert.equal (tickets.redeem (token, 'alice', 'hash').destination, 'web-local');
 });
 
 test ('downloads can be disabled; the overview says whether they are allowed', { timeout: 30000 }, async t => {

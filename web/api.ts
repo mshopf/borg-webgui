@@ -83,6 +83,16 @@ export async function saveFile (response: Response, fallback: string): Promise<n
     window.setTimeout (() => { URL.revokeObjectURL (url); }, 60000);
     return blob.size;
 }
+/** Lets the browser fetch and save `url` itself (a same-origin link answered as an attachment), without holding it in memory. */
+export function openDownload (url: string): void {
+    const link = document.createElement ('a');
+    link.href = url;
+    link.download = '';
+    link.hidden = true;
+    document.body.append (link);
+    link.click ();
+    link.remove ();
+}
 /** `POST /api/admin/repositories/ID/key-export`: the key as a file. */
 export async function exportKey (repository: string): Promise<void> {
     await saveFile (await request ('/api/admin/repositories/' + encodeURIComponent (repository) + '/key-export', { method: 'POST', body: {} }), repository + '.key');
