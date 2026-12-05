@@ -343,3 +343,88 @@ test ('stepping through backups: the pin moves at once, Restore and Download wai
     await settle ();
     assert.deepEqual (requests.find (request => request.url === '/api/restore/test').body, { archive: '2024-01-01-120000', list: ['file'] });
 });
+
+/** A destination whose folder "big" has more pages than the browser searches through. */
+async function large (t, hash) {
+    const page = await webDom (t, 'http://localhost/' + hash, url => {
+        if (url === '/api/session') return admin;
+        if (url === '/api/status') return status ();
+        if (url === '/api/overview') return overview;
+        if (url.startsWith ('/api/jobs?')) return [];
+        if (url === '/api/archives/test') return archives;
+        if (url === '/api/restore/test') return 'handle05';
+        const { pathname, searchParams } = new URL (url, 'http://localhost');
+        const archive = searchParams.get ('archive'), cursor = Number (searchParams.get ('cursor'));
+        if (pathname === '/api/data/test/') return archive ? { c: { '/big': { c: null, C: 30, S: 30 } }, next: null } : { c: { '/big': { a: [-1, -2], c: null } } };
+        if (pathname === '/api/data/test/big/' && archive) return { c: { ['f' + String (cursor).padStart (2, '0')]: { s: 1 } }, next: cursor < 21 ? cursor + 1 : null };
+        if (pathname === '/api/data/test/big/') return { a: [-1, -2], c: { zz: { a: [-2], s: 5 }, '/old': { a: [-1], c: null }, f00: { a: [-1, 2], s: 1 } } };
+        // The index finds "old" in every backup; only its history says that backup 2 does not hold it.
+        if (pathname === '/api/data/test/big/old/' && archive) return { c: {}, next: null };
+        if (pathname === '/api/data/test/big/old/') return { a: [-1], c: { inside: { a: [-1], s: 1 } } };
+        throw Error ('Unexpected ' + url);
+    });
+    const { App } = await import ('../public/app/app.js');
+    await page.mount (App, { host: 'backup01' });
+    page.EventSource.instances[0].open ();
+    await settle ();
+    const row = name => [...page.document.querySelectorAll ('.tbody .row')].find (element => element.querySelector ('.label')?.textContent === name);
+    return { ...page, row };
+}
+
+test ('a selected file beyond the searched pages stays selected, unchecked, until the last page', async t => {
+    const page = await large (t, '#/restore/test?path=big%2F');
+    const { document, row, requests } = page;
+    row ('zz').querySelector ('input[type=checkbox]').click ();
+    await settle ();
+    button (document, 'One backup').click ();
+    await settle ();
+    assert.equal (row ('zz').querySelector ('.tag').textContent, 'Not checked');
+    assert.equal (row ('zz').querySelector ('input[type=checkbox]').checked, true);
+    assert.match (document.querySelector ('.tray').textContent, /Restore zz/);
+    assert.match (document.querySelector ('.tray').textContent, /1 selected item is not checked in this backup yet/);
+    assert.doesNotMatch (document.querySelector ('.tray').textContent, /not in this backup/);
+    button (document, 'Restore').click (); await settle ();
+    // Unchecked entries make the size unknown: the restore needs a confirmation.
+    button (document, 'Restore anyway')?.click (); await settle ();
+    assert.deepEqual (requests.find (request => request.url === '/api/restore/test').body, { archive: '2024-01-02-120000', list: ['big/zz'] });
+});
+
+test ('the last page of a large folder settles unchecked entries', async t => {
+    const page = await large (t, '#/restore/test?path=big%2F');
+    const { document, row } = page;
+    row ('zz').querySelector ('input[type=checkbox]').click ();
+    await settle ();
+    button (document, 'One backup').click ();
+    await settle ();
+    button (document, 'Load more entries').click ();
+    await settle ();
+    assert.match (document.querySelector ('.tray').textContent, /1 selected item is not in this backup/);
+    assert.equal (row ('zz').querySelector ('input[type=checkbox]').disabled, true);
+    assert.equal (row ('zz').querySelector ('.tag').textContent, 'Not in this backup');
+});
+
+test ('a folder of another backup in a large folder is not in this backup, not empty', async t => {
+    const page = await large (t, '#/restore/test?mode=one&path=big%2Fold%2F');
+    assert.match (page.document.querySelector ('.tree').textContent, /This folder is not in this backup/);
+    assert.equal (page.document.querySelector ('.tbody .row.note'), null);
+});
+
+test ('a file chosen in all versions stays a file across a switch to one backup and back', async t => {
+    const page = await open (t, '#/restore/test?path=docs%2F', url => {
+        if (url.startsWith ('/api/restore/')) return 'handle06';
+        if (url === '/api/data/test/?archive=2&cursor=0') return { c: { '/docs': { c: null, C: 1, S: 1 } }, next: null };
+        if (url === '/api/data/test/docs/?archive=2&cursor=0') return { c: { a: { s: 1 } }, next: null };
+        if (url === '/api/data/test/') return { c: { '/docs': { a: [-1, -2], c: null } } };
+        if (url === '/api/data/test/docs/') return { a: [-1, -2], c: { a: { a: [-1, 2], s: 1 }, b: { a: [-1], s: 2 } } };
+        throw Error ('Unexpected ' + url);
+    });
+    const { document } = page;
+    page.check ('a').click (); await settle ();
+    button (document, 'One backup').click (); await settle ();
+    // Backup 2 holds only a: the folder counts as selected there.
+    assert.equal (page.check ('a').checked, true);
+    button (document, 'All versions').click (); await settle ();
+    assert.equal (page.check ('a').checked, true);
+    assert.equal (page.check ('b').checked, false);
+    assert.match (document.querySelector ('.tray').textContent, /Restore a/);
+});

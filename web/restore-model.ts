@@ -1,7 +1,8 @@
 // The restore browser's state without the DOM: which tree is shown (all versions, or one backup), the
 // pinned backup, the shown folder, loading, and carrying the selection over when the tree changes.
 import { parseArchives } from './archives.js';
-import { addChildren, createRoot, ensureChild, entryPath, fromOptions, openPaths, select, selectedPaths, summarize, toggle, clear } from './selection.js';
+import { addChildren, createRoot, dropUnresolved, ensureChild, entryPath, fromOptions, openPaths, select, selectedPaths, summarize, toggle, clear, unresolvedCount } from './selection.js';
+import { present } from './versions.js';
 import type { Entry, FromOption, SelectionSummary } from './selection.js';
 import type { Archive } from './archives.js';
 import type { RestoreMode } from './route.js';
@@ -101,7 +102,8 @@ export class RestoreModel {
         entry.ghosts = [];
         for (const [key, child] of Object.entries (node.c)) {
             const present = entry.children?.get (key);
-            if (present) present.node = { ...present.node, a: child.a, t: child.t };
+            // An unresolved entry that the complete listing lacks is one of another backup.
+            if (present && !present.unresolved) present.node = { ...present.node, a: child.a, t: child.t };
             else entry.ghosts.push ({ key, name: key.replace (/^\//, ''), directory: key.startsWith ('/'), parent: entry, node: child, next: null, selected: undefined, open: false });
         }
     }
@@ -135,8 +137,10 @@ export class RestoreModel {
         const root = this.root;
         this.loading.add (entry);
         this.changed ();
-        try { await this.more (entry, root); }
-        catch (error) { this.error = this.failure (error); }
+        try {
+            await this.more (entry, root);
+            if (root === this.root) this.dropped += dropUnresolved (root);
+        } catch (error) { this.error = this.failure (error); }
         finally {
             this.loading.delete (entry);
             this.changed ();
@@ -149,8 +153,11 @@ export class RestoreModel {
         addChildren (entry, page.c, page.next);
         if (page.next === null) await this.decorate (entry, root);
     }
-    /** The entry at `path`, loading what is needed on the way; undefined when it does not exist. */
-    private async locate (root: Entry, path: string): Promise<Entry | undefined> {
+    /**
+     * The entry at `path`, loading what is needed on the way; undefined when it does not exist.
+     * `unresolved`: a file in a directory too large to search becomes an unresolved entry instead.
+     */
+    private async locate (root: Entry, path: string, unresolved = false): Promise<Entry | undefined> {
         const parts = path.split ('/');
         const file = path.endsWith ('/') || path === '' ? [] : [parts.pop () ?? ''];
         const keys = [...parts.filter (part => part !== '').map (part => '/' + part), ...file];
@@ -166,9 +173,16 @@ export class RestoreModel {
                 // A directory in a parent too large to search: loading it tells whether it exists.
                 if (!child && entry.next !== null && key.startsWith ('/')) {
                     const guess = ensureChild (entry, key);
-                    try { await this.load (guess, root); } catch (error) { entry.children?.delete (key); throw error; }
+                    try {
+                        await this.load (guess, root);
+                        // The index finds directories of every backup: an empty page may mean it is not in this one.
+                        if (!guess.children?.size && guess.next === null && !await this.inBackup (guess)) throw new Missing ();
+                    } catch (error) { entry.children?.delete (key); throw error; }
+                    guess.unresolved = undefined;
                     child = guess;
                 }
+                // A file there stays until a page lists it, or the last page does not.
+                if (!child && entry.next !== null && unresolved && !key.startsWith ('/')) child = ensureChild (entry, key);
                 if (!child) return undefined;
                 entry = child;
             } catch (error) {
@@ -177,6 +191,11 @@ export class RestoreModel {
             }
         }
         return entry;
+    }
+    /** Whether the pinned backup holds a directory, from its history. */
+    private async inBackup (entry: Entry): Promise<boolean> {
+        const node = await this.loader.union (entryPath (entry), this.revision);
+        return node !== null && present (node.a, this.pin);
     }
 
     /** Shows another folder of the same tree. */
@@ -188,6 +207,7 @@ export class RestoreModel {
             if (root !== this.root || this.path !== path) return;
             if (base?.directory && !base.children) await this.load (base, root);
             if (root !== this.root || this.path !== path) return;
+            this.dropped += dropUnresolved (root);
             this.base = base?.directory ? base : undefined;
             this.missing = !this.base;
         } catch (error) {
@@ -237,7 +257,8 @@ export class RestoreModel {
     async rebuild (mode: RestoreMode, pin: number, path: string = this.path): Promise<void> {
         const generation = ++this.generation;
         const previous = this.root;
-        const selected = selectedPaths (previous), open = openPaths (previous);
+        // As chosen: a directory selected only because all its children are in this tree is not carried over whole.
+        const selected = selectedPaths (previous, true), open = openPaths (previous);
         this.mode = mode; this.pin = pin; this.path = path;
         this.busy = true; this.error = undefined; this.from = undefined; this.notice = undefined;
         this.changed ();
@@ -255,10 +276,12 @@ export class RestoreModel {
             let dropped = 0;
             for (const item of selected) {
                 if (!current ()) return;
-                const entry = await this.locate (root, item);
+                const entry = await this.locate (root, item, true);
                 if (entry) select (entry, true); else dropped++;
             }
             if (!current ()) return;
+            // Later searches may have loaded the last page of a directory without an unresolved entry.
+            dropped += dropUnresolved (root);
             this.root = root;
             this.base = base?.directory ? base : undefined;
             this.missing = !this.base;
@@ -314,4 +337,6 @@ export class RestoreModel {
     /** The archive a restore would use now. */
     restoreArchive (): number | undefined { return this.mode === 'one' ? this.pin : this.from; }
     selectedPaths (): string[] { return selectedPaths (this.root); }
+    /** Selected entries not checked in this backup yet (beyond the pages searched in a large directory). */
+    unresolved (): number { return unresolvedCount (this.root); }
 }

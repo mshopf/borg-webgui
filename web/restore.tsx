@@ -237,7 +237,8 @@ function Tree ({ model, route, hideMissing, pin, onPin, ready, destination, conf
         const inPin = model.mode === 'one' ? !ghost : present (history, model.pin);
         const lastIndex = lastArchive (history);
         const deletedAt = inPin && lastIndex !== undefined && lastIndex < latest ? model.archive (lastIndex) : undefined;
-        const tag = !inPin ? <span class="tag">Not in this backup</span>
+        const tag = entry.unresolved ? <span class="tag" title="Not among the loaded entries of this folder; load more entries to check">Not checked</span>
+            : !inPin ? <span class="tag">Not in this backup</span>
             : deletedAt ? <span class="tag gone">Deleted after {deletedAt.time === undefined ? deletedAt.day : workingDay (deletedAt.time)}</span> : null;
         const fileVersions = entry.directory ? 0 : versions (history);
         // Size and time describe the newest version; in one backup they only apply when it holds that version.
@@ -317,6 +318,7 @@ function Tray ({ model, ready, destination, config, onPin }: { model: RestoreMod
     const paths = model.selectedPaths ();
     const options = model.mode === 'all' ? model.options (summary) : [];
     const archive = model.archive (model.restoreArchive ());
+    const unresolved = model.unresolved ();
     const job = handle ? store.restoreByHandle (handle) : undefined;
     const large = summary.count > config.max_restore_entries_trivial || summary.size > config.max_restore_size_trivial;
     const downloads = store.status?.downloads;
@@ -396,6 +398,7 @@ function Tray ({ model, ready, destination, config, onPin }: { model: RestoreMod
                     ) : <span class="tag gone">No backup holds all selected entries</span>}
             </div>
             {model.dropped > 0 && <span class="muted">{model.dropped === 1 ? '1 selected item is' : String (model.dropped) + ' selected items are'} not in this backup.</span>}
+            {unresolved > 0 && <span class="muted">{unresolved === 1 ? '1 selected item is' : String (unresolved) + ' selected items are'} not checked in this backup yet.</span>}
             {confirming && <span class="tag gone">Large restore: {amount}</span>}
             <div class="acts">
                 <button type="button" class="btn" onClick={() => { if (confirming) setConfirming (false); else model.clearSelection (); }}>{confirming ? 'Cancel' : 'Clear'}</button>

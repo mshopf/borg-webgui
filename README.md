@@ -202,7 +202,10 @@ Tick the files and folders to restore. A ticked folder restores all of it, inclu
 entries that are not loaded. A partly ticked folder (a dash) has some ticked entries
 below it. In one-backup mode, ticking every loaded entry of a large folder ticks the
 folder only once its last page is loaded. Switching between the two modes, or to
-another backup, keeps the ticked entries that exist there and says how many do not.
+another backup, keeps the ticked entries that exist there and says how many do not. A
+folder that is ticked only because all its entries are carries over as those entries.
+In a large folder, ticked entries beyond the pages searched stay ticked, tagged "Not
+checked", until a page lists them or the last page shows that the backup lacks them.
 When the backups change while the page is open (a prune, a new backup), the browser loads
 them again and keeps the pinned backup and the ticked entries where they still exist.
 

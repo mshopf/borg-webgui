@@ -110,6 +110,33 @@ test ('selection: tri-state, directories, paging and the backups to restore from
     assert.deepEqual (s.summarize (paged, false), { archives: null, count: 1, size: 0 });
     assert.equal (s.find (paged, 'big/p3'), big.children.get ('p3'));
     assert.equal (s.entryPath (big.children.get ('p3')), 'big/p3');
+    // Selected because all its children are: restored whole here, carried over as the entries chosen.
+    assert.deepEqual (s.selectedPaths (paged, true), ['big/p1', 'big/p2', 'big/p3']);
+    s.toggle (big);
+    s.toggle (big);
+    assert.deepEqual ([s.selectedPaths (paged), s.selectedPaths (paged, true)], [['big/'], ['big/']]);
+});
+
+test ('selection: entries not listed yet stay selected until the last page of their directory', async () => {
+    const s = await load ('selection');
+    const root = s.createRoot ();
+    s.addChildren (root, { '/big': { c: null } });
+    const big = root.children.get ('/big');
+    s.addChildren (big, { a: { s: 1 } }, 1);
+    const later = s.ensureChild (big, 'later');
+    const gone = s.ensureChild (big, 'gone');
+    s.select (later, true);
+    s.select (gone, true);
+    assert.equal (s.unresolvedCount (root), 2);
+    assert.equal (s.dropUnresolved (root), 0);
+    // The last page lists one of them: the other is not in this backup.
+    s.addChildren (big, { later: { s: 2 } }, null);
+    assert.equal (later.unresolved, undefined);
+    assert.equal (s.dropUnresolved (root), 1);
+    assert.deepEqual ([...big.children.keys ()].sort (), ['a', 'later']);
+    assert.deepEqual (s.selectedPaths (root), ['big/later']);
+    assert.equal (big.selected, false);
+    assert.equal (s.unresolvedCount (root), 0);
 });
 
 test ('routes', async () => {
