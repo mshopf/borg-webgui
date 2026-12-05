@@ -335,7 +335,8 @@ export class StateStore {
      * Opens `DIRECTORY/state.db` (mode 0600; SQLite gives its WAL files the same mode), imports a
      * `backup-state.json` journal once, and marks jobs that were active when the server stopped as interrupted.
      */
-    static async open (directory: string, now = new Date ()): Promise<StateStore> {
+    /** `recover: false` (tools like setup): a running server's active jobs stay as they are. */
+    static async open (directory: string, now = new Date (), { recover = true }: { recover?: boolean } = {}): Promise<StateStore> {
         await fs.mkdir (directory, { recursive: true, mode: 0o700 });
         const filename = path.join (directory, 'state.db');
         await (await fs.open (filename, 'a', 0o600)).close ();
@@ -343,7 +344,7 @@ export class StateStore {
         const store = new StateStore (new DatabaseSync (filename));
         try {
             await store.importJournal (path.join (directory, 'backup-state.json'));
-            store.statements.interrupt.run ({ now: now.toISOString () });
+            if (recover) store.statements.interrupt.run ({ now: now.toISOString () });
         } catch (error) { store.close (); throw error; }
         return store;
     }

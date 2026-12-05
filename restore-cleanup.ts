@@ -5,7 +5,8 @@ import type { Job } from './state-store';
 
 /** A folder a restore job extracted into: `…/ARCHIVE/USER-HANDLE`. */
 export interface CleanupFolder { job: string; directory: string; archive: string; user: string; handle: string }
-export interface CleanupPlan { kind: 'cleanup'; source: { id: string; name: string }; keepDays: number; folders: CleanupFolder[] }
+/** `root` is the source's restore directory now: folders elsewhere (an old setting) are left alone. */
+export interface CleanupPlan { kind: 'cleanup'; source: { id: string; name: string }; root: string; keepDays: number; folders: CleanupFolder[] }
 /** How a folder was handled: removed, already gone, or left alone (not a restore folder, or removal failed). */
 export type CleanupOutcome = 'removed' | 'missing' | 'skipped';
 
@@ -14,10 +15,25 @@ export function cleanupFolder (job: Job): CleanupFolder | undefined {
     return { job: job.id, directory: job.params.directory, archive: job.params.archive, user: job.requestedBy, handle: job.handle };
 }
 function missing (error: unknown): boolean { return error instanceof Error && 'code' in error && error.code === 'ENOENT'; }
+/**
+ * True when `directory` lies below `root` and every folder from there down is a real directory: a
+ * symbolic link put in place of the archive folder (or of the folder itself) must not redirect the removal.
+ */
+async function plainBelow (root: string, directory: string): Promise<boolean> {
+    const relative = path.relative (root, directory);
+    if (!relative || relative.startsWith ('..') || path.isAbsolute (relative)) return false;
+    let current = root;
+    for (const part of relative.split (path.sep)) {
+        current = path.join (current, part);
+        if (!(await fs.lstat (current)).isDirectory ()) return false;
+    }
+    return true;
+}
 
 /**
  * Removes the folders of finished restores, and nothing else: each must be an absolute directory named
- * `USER-HANDLE` of its job inside a folder named after its archive (which is removed, too, when empty).
+ * `USER-HANDLE` of its job inside a folder named after its archive (which is removed, too, when empty),
+ * below the source's restore directory and reached without symbolic links.
  * Returns 2 when a folder could not be removed; it is tried again by the next cleanup.
  */
 export async function removeRestoreFolders (plan: CleanupPlan, logFile: string, signal: AbortSignal, handled: (folder: CleanupFolder, outcome: CleanupOutcome) => void): Promise<number> {
@@ -35,8 +51,11 @@ export async function removeRestoreFolders (plan: CleanupPlan, logFile: string, 
                 continue;
             }
             try {
-                const stats = await fs.lstat (directory);
-                if (!stats.isDirectory ()) { log.write ('Skipped, not a directory: ' + directory + '\n'); handled (folder, 'skipped'); continue; }
+                if (!(await plainBelow (plan.root, directory))) {
+                    log.write ('Skipped, not a plain directory below ' + plan.root + ': ' + directory + '\n');
+                    handled (folder, 'skipped');
+                    continue;
+                }
                 await fs.rm (directory, { recursive: true });
                 log.write ('Removed ' + directory + '\n');
                 handled (folder, 'removed');

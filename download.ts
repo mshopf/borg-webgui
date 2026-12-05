@@ -48,7 +48,12 @@ export class Downloads {
         controller?.abort ();
         return controller !== undefined;
     }
-    stop (): void { for (const controller of this.active.values ()) controller.abort (); }
+    private running = new Set<Promise<void>> ();
+    /** Cancels running downloads and waits until their Borg processes ended and their jobs are recorded. */
+    async stop (): Promise<void> {
+        for (const controller of this.active.values ()) controller.abort ();
+        await Promise.all (this.running);
+    }
 
     async serve (res: express.Response, request: DownloadRequest): Promise<void> {
         const { plan, archive, list, user } = request;
@@ -72,26 +77,33 @@ export class Downloads {
             origin: 'manual', requestedBy: user, state: 'running', queuedAt: now, startedAt: now, message: 'Sending',
             details: { archive, paths: list.length, firstPath: list[0] ?? '', bytes: 0 } };
         const controller = new AbortController ();
-        this.active.set (job.id, controller);
-        this.state.putJob (job);
-        this.state.audit (user, 'restore.download', plan.id, { job: job.id, archive, paths: list.length, firstPath: list[0] });
         const finish = (state: JobState, message: string, bytes: number) => {
             this.state.updateJob (job.id, current => {
                 Object.assign (current, { state, message, finishedAt: new Date ().toISOString () });
                 current.details = { ...current.details, bytes };
             });
         };
+        let done = () => {};
+        const running = new Promise<void> (resolve => { done = () => { this.running.delete (running); resolve (); }; });
+        this.running.add (running);
+        // Everything after the lock is taken releases it again, also when the job cannot be recorded.
         try {
-            const { state, message, bytes } = await this.send (res, job, request, controller.signal, client.signal);
-            finish (state, message, bytes);
-        } catch (error) {
-            finish ('error', error instanceof Error ? error.message : 'Download failed', 0);
-            if (!res.headersSent) throw error;
-            res.destroy ();
+            this.active.set (job.id, controller);
+            this.state.putJob (job);
+            this.state.audit (user, 'restore.download', plan.id, { job: job.id, archive, paths: list.length, firstPath: list[0] });
+            try {
+                const { state, message, bytes } = await this.send (res, job, request, controller.signal, client.signal);
+                finish (state, message, bytes);
+            } catch (error) {
+                finish ('error', error instanceof Error ? error.message : 'Download failed', 0);
+                if (!res.headersSent) throw error;
+                res.destroy ();
+            }
         } finally {
             release ();
             this.active.delete (job.id);
             res.off ('close', closed);
+            done ();
         }
     }
 

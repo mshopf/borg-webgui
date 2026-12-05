@@ -33,8 +33,11 @@ export interface DestinationHealth {
 export function destinationHealth (plan: DestinationPlan, state: StateStore, now: Date, hours: number): DestinationHealth {
     const latest = state.latestJob (plan.id, DESTINATION_KINDS);
     const finished = state.latestJob (plan.id, DESTINATION_KINDS, FINISHED);
-    // A run a user cancelled says nothing about the destination: the run before it decides.
-    const decisive = finished?.state === 'cancelled' && !timedOut (finished) ? state.latestJob (plan.id, DESTINATION_KINDS, ['done', 'warning', 'error', 'interrupted']) : finished;
+    // A run a user cancelled says nothing about the destination: the run before it decides (a timeout counts).
+    const userCancelled = (job: Job) => job.state === 'cancelled' && !timedOut (job);
+    const decisive = finished && userCancelled (finished)
+        ? state.jobs ({ kinds: DESTINATION_KINDS, targets: [plan.id], limit: 50 }).reverse ().find (job => FINISHED.includes (job.state) && !userCancelled (job))
+        : finished;
     const success = state.latestJob (plan.id, DESTINATION_KINDS, ['done', 'warning']);
     const reference = success?.finishedAt ?? state.seenSince (plan.id);
     const health: DestinationHealth = { stale: plan.enabled && reference !== undefined && now.getTime () - Date.parse (reference) > hours * 3600000 };

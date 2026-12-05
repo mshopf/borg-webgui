@@ -13,7 +13,8 @@ async function exists (filename: string): Promise<boolean> {
 }
 /** Opens the configuration, which migrates it if necessary; the migration is audited. */
 async function openStore (legacyUsers?: Record<string, { pwd: string }>): Promise<ManagementStore> {
-    const state = await StateStore.open (path.resolve ('var'));
+    // The server may be running: its active jobs must not be marked as interrupted.
+    const state = await StateStore.open (path.resolve ('var'), new Date (), { recover: false });
     try {
         return await ManagementStore.open (configurationDirectory (), { legacyUsers, audit: (action, target, detail) => {
             state.audit ('system', action, target, detail);

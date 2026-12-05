@@ -120,13 +120,13 @@ export class RestoreQueue {
     /** Ends every restore; they are recorded as interrupted. */
     async stop (): Promise<void> {
         this.stopping = true;
-        this.downloads.stop ();
+        const downloads = this.downloads.stop ();
         for (const ids of this.pending.values ()) for (const id of ids.splice (0)) {
             this.active.delete (id);
             this.finish (id, 'interrupted', 'Server stopped before this restore finished');
         }
         for (const { controller } of this.active.values ()) controller.abort ();
-        await this.idle ();
+        await Promise.all ([this.idle (), downloads]);
     }
 
     private finish (id: string, state: JobState, message: string): void {

@@ -1,3 +1,4 @@
+import path from 'node:path';
 import { randomUUID } from 'node:crypto';
 import type { ManagementStore } from './management-store';
 import { destinationPlan, destinationPlans, repositoryPlan, withSecrets } from './destinations';
@@ -180,7 +181,7 @@ export class BackupService {
             source = { id: found.id, name: found.name };
             const folders = this.state.restoresToClean (id, new Date (now.getTime () - keepDays * DAY_MS).toISOString ())
                 .map (cleanupFolder).filter (folder => folder !== undefined);
-            plan = { kind: 'cleanup', source, keepDays, folders };
+            plan = { kind: 'cleanup', source, root: path.resolve (found.restore.directory), keepDays, folders };
         } else if (action === 'backup') {
             const found = destinationPlan (document, id);
             if (!found) throw Object.assign (Error ('Unknown destination'), { status: 404 });
@@ -344,7 +345,8 @@ export class BackupService {
             this.options.events?.emit ({ type: 'progress', id: job.id, target: job.target, progress: live.progress });
         };
         const wait = live.sentAt + (this.options.progressIntervalMs ?? 1000) - now;
-        if (wait <= 0) send ();
+        // Sending now supersedes a pending send, which would otherwise repeat this value later (maybe after the run ended).
+        if (wait <= 0) { clearTimeout (live.timer); send (); }
         else live.timer ??= setTimeout (send, wait);
     }
     private recordStage (id: string, report: StageReport): void {

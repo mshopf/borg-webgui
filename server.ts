@@ -20,6 +20,7 @@ import { RepositoryLocks } from './repository-lock';
 import { RestoreQueue } from './restore';
 import { RestoreTrees } from './trees';
 import { StateStore } from './state-store';
+import { lockInstance } from './instance-lock';
 import { statusRoutes } from './http/status';
 import { browseRoutes } from './http/browse';
 import { restoreRoutes } from './http/restore';
@@ -75,6 +76,8 @@ function listen (app: express.Express, config: Config, started: (server: http.Se
 
 async function main (): Promise<void> {
     requireJsonSettings ();
+    const unlock = lockInstance (path.resolve ('var/server.pid'));
+    process.once ('exit', unlock);
     // Jobs that were active when the server stopped become interrupted here.
     const state = await StateStore.open (path.resolve ('var'));
     // Migrates a version 1 configuration and the legacy trees of server.json once, before server.json is read.

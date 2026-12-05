@@ -239,7 +239,7 @@ test ('old restore folders of a source are removed at the maintenance time, and 
     const [audit] = state.auditEntries (undefined, 10).filter (entry => entry.action === 'restore.cleanup');
     assert.deepEqual ([audit.user, audit.target, audit.detail], ['system', 'web', { job: cleanup.id, removed: 2, folders: [old.params.directory, failed.params.directory], missing: 1 }]);
     const log = await fs.readFile ('log/backups/' + cleanup.id + '.log', 'utf8');
-    assert.match (log, /Skipped, not a directory: .*restore-aaaa0007\n/);
+    assert.match (log, /Skipped, not a plain directory below .*: .*restore-aaaa0007\n/);
     // Restore users of the source see the cleanup; browse users do not.
     const seen = [];
     for (const user of ['browse', 'restore', 'admin']) seen.push ((await call (user, '/api/jobs/' + cleanup.id)).status);

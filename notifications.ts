@@ -185,8 +185,17 @@ export class Notifier {
             if (quiet) continue;
             const deliver = row.active ? channels && (row.data.kind !== 'warning' || settings.warnings) : true;
             this.state.putNotificationState ({ ...row, notified: row.active, reported: row.active && deliver, notifiedAt: now.toISOString () });
-            if (deliver) this.send (this.message (row, now));
+            if (deliver) this.send (this.message (row, now), row);
         }
+    }
+    /**
+     * A message that reached no channel is due again (after the hourly limit, as `notifiedAt` stays): a
+     * begin is not reported, so no end follows it until it is; an end is retried.
+     */
+    private undelivered (sent: NotificationState): void {
+        const row = this.state.notificationStates ().find (item => item.key === sent.key);
+        if (!row || row.notified !== sent.active || row.active !== sent.active) return;
+        this.state.putNotificationState ({ ...row, notified: !sent.active, reported: sent.active ? false : row.reported });
     }
     private message (row: NotificationState, now: Date): Message {
         const { data } = row;
@@ -197,13 +206,15 @@ export class Notifier {
         return message;
     }
     /** Delivers in the background, one message after another; failures are logged and audited, never thrown. */
-    private send (message: Message): void {
+    private send (message: Message, row: NotificationState): void {
         this.delivering = this.delivering.then (async () => {
-            for (const result of await this.deliver (message)) {
+            const results = await this.deliver (message);
+            for (const result of results) {
                 if (result.ok) continue;
                 console.error ('Notification by ' + result.channel + ' failed: ' + String (result.error));
                 this.state.audit ('system', 'notification.failed', result.channel, { title: message.title, error: result.error });
             }
+            if (results.length > 0 && !results.some (result => result.ok)) this.undelivered (row);
         }).catch ((error: unknown) => { console.error ('Notification failed', error); });
     }
     /** Sends a message to every configured channel. */
