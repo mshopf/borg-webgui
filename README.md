@@ -260,8 +260,10 @@ parts:
   (SSH pull)** with host, user, port and SSH key, or **External writer** for archives
   another program writes, of which the server only keeps the restore index), paths,
   exclusion templates with their number of patterns, other patterns, **Show effective
-  patterns** (what `borg create` will exclude), the restore folder, extract options and
-  the Borg options.
+  patterns** (what `borg create` will exclude), commands to run **Before backup** and
+  **After backup** with their time limits (for example to take and remove a snapshot;
+  not for external writers), the restore folder, after how many days old restore
+  folders are removed (`0` keeps them), extract options and the Borg options.
 - **Where and when**: one row per destination with an **On** switch for its schedule.
   **Edit** opens the destination: repository, archive prefix (it names the archives and
   cannot change once saved; add a new destination instead), runs (every day, on

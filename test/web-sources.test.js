@@ -8,7 +8,7 @@ const { admin, emptyStatus, emptyOverview } = require ('./web-fixtures');
 const schedule = { frequency: 'daily', timezone: 'Europe/Berlin', times: ['03:00'], weekdays: [1, 2, 3, 4, 5, 6, 7], monthdays: [1], catchUpHours: 0 };
 const fileserver = () => ({ id: 'fileserver', name: 'File server', revision: 3, origin: { type: 'local' }, paths: ['/srv/projects', '/home'],
     exclude: { templates: ['linux', 'webgui'], patterns: ['*/.snapshots'] }, options: { oneFileSystem: true, excludeCaches: true }, hooks: { before: null },
-    restore: { directory: './restore', keepDays: 0, extractArgs: [] },
+    restore: { directory: './restore', keepDays: 0, extractArgs: [] }, note: 'unknown to the editor',
     destinations: [{ id: 'fileserver-local', name: 'Local array', repository: 'local', enabled: true, schedule, retention: { enabled: true, daily: 14, weekly: 8, monthly: 24, yearly: 10 },
         compression: 'lz4', timeoutMinutes: 720, index: true, extraPatterns: [] }] });
 const configuration = () => ({
@@ -184,8 +184,8 @@ test ('sources: edits count changed fields, conflicts keep the draft, external s
     assert.deepEqual (external.source.paths, []);
     assert.equal ('retention' in external.source.destinations[0], false);
     assert.equal ('compression' in external.source.destinations[0], false);
-    // Fields the editor does not show are sent back as read.
-    assert.deepEqual ([external.source.hooks, external.source.restore.keepDays], [{ before: null }, 0]);
+    // Fields the editor does not show or did not touch are sent back as read.
+    assert.deepEqual ([external.source.hooks, external.source.restore.keepDays, external.source.note], [{ before: null }, 0, 'unknown to the editor']);
     assert.equal (document.querySelector ('.head .hint').textContent, 'Saved');
 });
 
@@ -224,4 +224,46 @@ test ('sources: typing survives live updates of the page', async t => {
     await update ();
     assert.equal (field ('Extract options').value, '--numeric-ids ');
     assert.equal (document.querySelector ('.head .hint').textContent, 'Unsaved changes in 2 fields');
+});
+
+test ('sources: hooks with time limits, removal of old restores, and no hooks for external sources', async t => {
+    const puts = [];
+    const page = await open (t, '#/sources/fileserver', (url, options, body, state) => {
+        if (url === '/api/admin/sources/fileserver' && options.method === 'PUT') {
+            puts.push (body);
+            const source = { ...body.source, revision: body.revision + 1 };
+            state.config.sources = [source];
+            return { revision: source.revision, source, changes: [] };
+        }
+        return undefined;
+    });
+    const { document, input, field } = page;
+    const control = label => document.querySelector ('[aria-label="' + label + '"]');
+    const group = label => document.querySelector ('[role=group][aria-label="' + label + '"]');
+    assert.equal (control ('Before backup command').value, '');
+    assert.equal (control ('Before backup time limit in minutes'), null);
+    assert.match (group ('Before backup').textContent, /Runs on this server before borg create; a failure stops the run\./);
+    await input (control ('Before backup command'), 'lvcreate -s -n snap -L 5G vg/home && mount /dev/vg/snap /mnt/snap');
+    assert.equal (control ('Before backup time limit in minutes').value, '10');
+    await input (control ('Before backup time limit in minutes'), '15');
+    await input (control ('After backup command'), 'umount /mnt/snap; lvremove -f vg/snap');
+    await input (control ('Remove restores after so many days'), '14');
+    assert.equal (document.querySelector ('.head .hint').textContent, 'Unsaved changes in 3 fields');
+    button (document, 'Save source').click (); await settle ();
+    assert.deepEqual (puts[0].source.hooks, { before: { command: 'lvcreate -s -n snap -L 5G vg/home && mount /dev/vg/snap /mnt/snap', timeoutMinutes: 15 },
+        after: { command: 'umount /mnt/snap; lvremove -f vg/snap', timeoutMinutes: 10 } });
+    assert.equal (puts[0].source.restore.keepDays, 14);
+    assert.equal (puts[0].source.note, 'unknown to the editor');
+    // An empty command removes the hook; on another host the hook runs there.
+    await input (control ('Before backup command'), ' ');
+    assert.equal (control ('Before backup time limit in minutes'), null);
+    button (document, 'Another host (SSH pull)').click (); await settle ();
+    await input (field ('Host'), 'files.example.org');
+    assert.match (group ('Before backup').textContent, /Runs on files\.example\.org before borg create/);
+    // External sources have no hooks.
+    button (document, 'External writer').click (); await settle ();
+    assert.equal (control ('After backup command'), null);
+    button (document, 'Save source').click (); await settle ();
+    assert.deepEqual (puts[1].source.hooks, { before: null, after: null });
+    assert.equal (puts[1].source.restore.keepDays, 14);
 });

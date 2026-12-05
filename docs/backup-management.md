@@ -169,8 +169,9 @@ Repository initialization is never automatic during a backup.
 A source can run a command before and after `borg create` (`hooks.before`,
 `hooks.after`, each `{ command, timeoutMinutes }`), e.g. to create and mount a snapshot
 and to remove it again. Hooks are shell commands (`sh -c`) run as the service account,
-usually root, so only administrators edit them; the audit log records that they changed,
-not the commands.
+usually root, so only administrators edit them (**Before backup** and **After backup** in
+the source editor, each with its time limit; an empty command means no hook); the audit
+log records that they changed, not the commands.
 
 - **before** runs once the run holds its repository, right before `borg create`. A
   non-zero exit, or its time limit, ends the run as failed ("The before hook failed
@@ -392,7 +393,8 @@ estimates for the selection; `0` turns downloads off. Downloads hold their lock 
 process while the browser receives the file; closing the browser or cancelling the job
 ends them.
 
-With `restore.keepDays` of a source (0 = keep forever), a daily **cleanup** job at the
+With `restore.keepDays` of a source (0 = keep forever; **Remove restores after** in the
+source editor), a daily **cleanup** job at the
 maintenance time removes the folders of that source's restores that finished more than
 `keepDays` ago. It only removes folders that restore jobs created (as recorded in
 `var/state.db`): `…/ARCHIVE/USER-HANDLE` of each restore, and the archive folder when

@@ -18,6 +18,8 @@ export interface Destination {
     extraPatterns: string[];
     indexFile?: string;
 }
+/** A shell command around `borg create`, run as root on the host that is backed up. */
+export interface Hook { command: string; timeoutMinutes: number }
 export interface Source {
     id: string;
     name: string;
@@ -26,8 +28,8 @@ export interface Source {
     paths: string[];
     exclude: { templates: string[]; patterns: string[] };
     options: { oneFileSystem: boolean; excludeCaches: boolean };
-    /** Kept as read; edited by a later phase. */
-    hooks?: unknown;
+    hooks?: { before: Hook | null; after?: Hook | null };
+    /** `keepDays`: restore folders are removed that many days after the restore; 0 keeps them. */
     restore: { directory: string; keepDays?: number; extractArgs: string[] };
     destinations: Destination[];
 }
@@ -103,7 +105,7 @@ export const ID_PATTERN = /^[a-zA-Z0-9][a-zA-Z0-9._%-]{0,63}$/;
 
 export function newSource (): Source {
     return { id: '', name: '', origin: { type: 'local' }, paths: [], exclude: { templates: [...DEFAULT_TEMPLATES], patterns: [] },
-        options: { oneFileSystem: true, excludeCaches: true }, restore: { directory: './restore', extractArgs: [] }, destinations: [] };
+        options: { oneFileSystem: true, excludeCaches: true }, hooks: { before: null, after: null }, restore: { directory: './restore', keepDays: 0, extractArgs: [] }, destinations: [] };
 }
 /** A destination on the first repository the source does not use yet; scheduling starts disabled. */
 export function newDestination (source: Source, repositories: readonly Repository[], timezone: string): Destination {
@@ -117,10 +119,11 @@ export function newDestination (source: Source, repositories: readonly Repositor
 export function destinationId (sourceId: string, repositoryId: string): string {
     return ((sourceId || 'source') + '-' + repositoryId).slice (0, 64);
 }
-/** External destinations have no retention and compression; managed ones always have them. */
+/** External sources have no hooks, and their destinations no retention and compression; managed ones always have them. */
 export function withOrigin (source: Source, origin: Origin): Source {
     const external = origin.type === 'external';
-    return { ...source, origin, paths: external ? [] : source.paths, destinations: source.destinations.map (destination => {
+    const hooks = external && (source.hooks?.before || source.hooks?.after) ? { ...source.hooks, before: null, after: null } : source.hooks;
+    return { ...source, origin, paths: external ? [] : source.paths, ...hooks ? { hooks } : {}, destinations: source.destinations.map (destination => {
         if (external) {
             const rest = { ...destination };
             delete rest.retention;

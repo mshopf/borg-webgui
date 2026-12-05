@@ -1,5 +1,5 @@
-// Sources: the list, and the editor with "What to back up" (origin, paths, exclusions, restore folder,
-// options) and "Where and when" (destinations with repository, schedule, retention and storage).
+// Sources: the list, and the editor with "What to back up" (origin, paths, exclusions, hooks, restore
+// folder, options) and "Where and when" (destinations with repository, schedule, retention and storage).
 import { useEffect, useMemo, useState } from 'preact/hooks';
 import { ApiError, errorText, json } from './api.js';
 import { day, time } from './format.js';
@@ -7,7 +7,7 @@ import { stateLabel, tone } from './jobs-model.js';
 import { changedFields, COMPRESSIONS, destinationId, keepsText, newDestination, newSource, retentionPreview, scheduleText, slug, span, weekdayLabel, withOrigin } from './config-model.js';
 import { Check, Empty, Field, Group, LinesInput, Notice, NumberInput, Seg, StatusLabel, Toggle, useConfig, useNow, useStore, WordsInput } from './components.js';
 import { formatRoute, navigate } from './route.js';
-import type { AdminConfig, Compression, Destination, KeepRule, Origin, Retention, Source } from './config-model.js';
+import type { AdminConfig, Compression, Destination, Hook, KeepRule, Origin, Retention, Source } from './config-model.js';
 import type { Schedule } from './types.js';
 
 const ORIGINS = [{ value: 'local', label: 'This server' }, { value: 'ssh-pull', label: 'Another host (SSH pull)' }, { value: 'external', label: 'External writer' }] as const;
@@ -171,8 +171,18 @@ function SourceEditor ({ config, saved }: { config: AdminConfig; saved?: Source 
                             {draft.origin.type === 'ssh-pull' && <SshFields origin={draft.origin} config={config} onChange={origin => { update (source => ({ ...source, origin })); }} />}
                             {!external && <Field label="Paths, one per line"><LinesInput value={draft.paths} onChange={paths => { update (source => ({ ...source, paths })); }} /></Field>}
                             {!external && <Exclusions source={draft} config={config} onChange={exclude => { update (source => ({ ...source, exclude })); }} />}
+                            {!external && <>
+                                <HookField label="Before backup" hook={draft.hooks?.before ?? null} onChange={before => { update (source => ({ ...source, hooks: { ...source.hooks, before } })); }}
+                                    hint={(draft.origin.type === 'ssh-pull' ? 'Runs on ' + (draft.origin.host || 'the source host') : 'Runs on this server') + ' before borg create; a failure stops the run.'} />
+                                <HookField label="After backup" hook={draft.hooks?.after ?? null} onChange={after => { update (source => ({ ...source, hooks: { before: null, ...source.hooks, after } })); }}
+                                    hint="Runs after borg create, also when it failed; a failure turns a success into warnings." />
+                            </>}
                             <Field label="Restore into"><input class="input mono" value={draft.restore.directory} spellcheck={false}
                                 onInput={event => { const directory = event.currentTarget.value; update (source => ({ ...source, restore: { ...source.restore, directory } })); }} /></Field>
+                            <Group label="Remove restores" hint="Restore folders older than this are removed every day; 0 keeps them.">
+                                <span class="num">After <NumberInput label="Remove restores after so many days" value={draft.restore.keepDays ?? 0} min={0} max={3650} width={64}
+                                    onChange={keepDays => { update (source => ({ ...source, restore: { ...source.restore, keepDays } })); }} /> days</span>
+                            </Group>
                             <Field label="Extract options" hint="--sparse, --numeric-ids, --strip-components N">
                                 <WordsInput value={draft.restore.extractArgs} onChange={extractArgs => { update (source => ({ ...source, restore: { ...source.restore, extractArgs } })); }} />
                             </Field>
@@ -212,6 +222,20 @@ function SourceEditor ({ config, saved }: { config: AdminConfig; saved?: Source 
             </div>
             {store.error && <Notice>{store.error}</Notice>}
         </div>
+    );
+}
+
+/** A hook's command and time limit; an empty command means no hook. */
+function HookField ({ label, hook, hint, onChange }: { label: string; hook: Hook | null; hint: string; onChange: (hook: Hook | null) => void }) {
+    return (
+        <Group label={label} hint={hint}>
+            <div class="line">
+                <input class="input mono grow" aria-label={label + ' command'} placeholder="Shell command, run as root" spellcheck={false} value={hook?.command ?? ''}
+                    onInput={event => { const command = event.currentTarget.value; onChange (command.trim () ? { command, timeoutMinutes: hook?.timeoutMinutes ?? 10 } : null); }} />
+                {hook && <span class="num">Limit <NumberInput label={label + ' time limit in minutes'} value={hook.timeoutMinutes} min={1} max={1440} width={64}
+                    onChange={timeoutMinutes => { onChange ({ ...hook, timeoutMinutes }); }} /> min</span>}
+            </div>
+        </Group>
     );
 }
 
