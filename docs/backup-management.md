@@ -16,21 +16,22 @@ npm start
 
 `setup` reads a new administrator password from an interactive terminal without
 echoing it, writes only an Argon2 hash, and creates `etc/server.json` if necessary.
-It refuses to replace an existing user. With an existing `config.js`, its server
-and restore settings are preserved when writing JSON. Existing JavaScript hooks
-cannot be serialized into JSON; keep the legacy entry configuration if you need
-those hooks, or migrate their behavior into a server extension.
+It refuses to replace an existing user. A deployment that still has `config.js` is
+converted first with `npm run setup -- migrate` (see
+[migration](#migration-to-configuration-version-2)).
 
 The primary files, relative to the server's working directory, are:
 
 | File | Purpose |
 | --- | --- |
-| `etc/server.json` | Ports, legacy restore trees, cache limits, history retention and client confirmation thresholds |
-| `etc/management.json` | Backup definitions, schedules, users, grants and repository/SSH credentials |
-| `var/state.db` | SQLite database: backup, initialization and restore jobs, scheduled-slot records, the audit log and web sessions |
-| `log/backups/RUN_ID.log` | Readable Borg/SSH output (one progress summary a minute) and JSON statistics, with configured passphrases redacted |
+| `etc/server.json` | Ports, cache limits, history retention, session and lockout settings, `stale_hours`, client confirmation thresholds |
+| `etc/management.json` | Version 2: sources with their destinations, repositories, credentials (without passphrases) and users with their access levels |
+| `etc/secrets/credential-ID` | The passphrase of a credential, exactly as entered (directory `0700`, files `0600`) |
+| `etc/management.v1.json`, `etc/server.v1.json` | The originals of a migrated configuration |
+| `var/state.db` | SQLite database: backup, index, initialization and restore jobs, scheduled-slot records, the audit log and web sessions |
+| `log/backups/JOB_ID.log` | Readable Borg/SSH output (one progress summary a minute) and JSON statistics, with the passphrase redacted |
 | `log/HANDLE.log` | Output of a restore request (`borg extract --list`) |
-| `data/managed/ID-data-tree.bin` | Automatically generated restore index |
+| `data/managed/ID-data-tree.bin` | Restore index of a destination (`TREE.repository.json` binds it to its repository) |
 
 `var/state.db` is written in WAL mode; `state.db-wal` and `state.db-shm` belong to
 it and must be kept (or backed up) together with it. Stop the server before
@@ -42,27 +43,21 @@ slot records and audit entries older than `job_history_days` in `server.json`
 
 Configuration and state files are written as mode `0600`; newly created private
 directories use `0700`. Management saves are serialized, validated, and replaced
-atomically. Stale edits receive a conflict response instead of silently losing
-another administrator's change. Keep these files with your server's persistent
-data. Credentials are plaintext secrets in this private JSON file; they are never
-returned by the administration API. Back up the configuration securely.
+atomically. Every source, repository, credential and user has its own revision: a
+save names the revision it read, so a stale edit gets a conflict instead of silently
+losing another administrator's change, while edits of different objects never
+conflict. Passphrases are plaintext secrets in `etc/secrets`; they are never returned
+by the API, written to logs or recorded in the audit log. Back up `etc` securely.
 
-Set `BORG_WEBGUI_CONFIG_DIR` to use another directory for `server.json` and
-`management.json`. The working directory still determines `var`, `log`, `data` and
-relative restore paths. Run **one server instance per working directory**.
+Set `BORG_WEBGUI_CONFIG_DIR` to use another directory for `server.json`,
+`management.json` and `secrets`. The working directory still determines `var`, `log`,
+`data` and relative paths. Run **one server instance per working directory**.
 
-`etc/server.example.json` is a minimal server configuration. The server prefers
-`etc/server.json`; `config.js` remains a compatibility fallback. On first start,
-legacy user hashes are imported into `management.json`. The account named `admin`
-is made an administrator; if it does not exist, the first legacy account is made
-an administrator. Other legacy accounts retain browsing/restoring access to all
-backups and gain no backup-run permissions. After import, user changes belong in
-the access page, not the legacy authentication object. Invalid JSON or an invalid
-management document stops startup instead of resetting permissions.
+`etc/server.example.json` is a minimal server configuration. Invalid JSON or an
+invalid management document stops startup instead of resetting permissions.
 
 Use HTTPS for deployments that are accessed over a network. The status endpoint,
 backup listings, and logs require authentication and are filtered by permissions.
-Legacy extensions that accessed status anonymously must send credentials.
 
 ### Sign-in and sessions
 
@@ -92,7 +87,7 @@ no failure happened for the lockout period.
 
 | API | Purpose |
 | --- | --- |
-| `POST /api/session` `{ "user", "password" }` | Sign in; returns the user (ID, administrator flag, grants) |
+| `POST /api/session` `{ "user", "password" }` | Sign in; returns the user (ID, administrator flag, access levels) |
 | `GET /api/session` | The signed-in user, or 401 |
 | `DELETE /api/session` `{}` | Sign out |
 
@@ -101,26 +96,37 @@ origin. Writes authenticated by the session cookie, and all `/api/admin` writes,
 also need the header `X-Requested-With: borg-webgui`, which other sites cannot send;
 the older `X-Borg-Admin: 1` is still accepted.
 
-## Backup administration
+## Configuration model
 
-Open **Manage backups** from the main page (`/admin-backups.html`). Add a source
-with one or more absolute paths and choose local filesystem or SSH pull. Use
-**Add destination** to attach another repository to that source. Each
-destination has its own archive prefix, credentials, schedule, exclusions,
-retention, compression and restore-index settings. **Save source** saves
-the shared settings and all destinations together.
+- A **source** is what is backed up: absolute paths on this server (`local`), paths on
+  another host pulled over SSH (`ssh-pull`), or archives another program writes
+  (`external`; the server only keeps their restore index). Its exclusions, Borg
+  options (one file system, cache tags), restore directory and extract arguments
+  apply to all its destinations.
+- A **destination** puts a source into one repository on its own schedule, with its
+  own retention, compression, timeout and additional exclusions (`extraPatterns`). Its
+  ID is the archive prefix (`ID-YYYY-MM-DD-hhmmss`) and the name of its restore index;
+  to change it, add a new destination. Destination IDs are unique, and none may be
+  another's prefix followed by `-`, so that a prune never matches another
+  destination's archives. Two destinations of one source use different repositories.
+- A **repository** is a Borg repository (`location`: a path, relative to the server's
+  working directory, or a Borg SSH address) with an optional credential and
+  maintenance settings (`compact` after pruning). Several sources may share one.
+- A **credential** holds a passphrase and/or an SSH identity file. A repository's
+  credential provides the Borg passphrase (and the SSH key for remote repositories); an
+  SSH pull source's credential provides the key for the source host.
+- A **user** has an access level per source (see [access levels](#users-and-access-levels)).
 
-The archive prefix identifies the destination's restore tree and access grants.
-Create a new destination to change the prefix. Use distinct prefixes for other
-writers sharing a repository. Existing definitions appear as sources with one
-destination and retain their archive prefixes on save.
+New destinations start with scheduling disabled. **Run now**
+(`POST /api/destinations/ID/run`) queues the destination with its saved
+configuration. Repository initialization is a separate action on the repository
+(`POST /api/admin/repositories/ID/initialize`) and requires a stored passphrase; new
+repositories use `repokey-blake2` encryption. Existing repositories, including ones
+with another encryption mode, are used without reinitialization. Repository keys must
+be exported and kept separately according to your Borg recovery procedures.
 
-New destinations start with scheduling disabled. **Run now** queues the selected
-destination using its saved configuration. Repository initialization is a separate action and requires
-a stored passphrase; new repositories use `repokey-blake2` encryption. Existing
-repositories, including ones with another encryption mode, are used without
-reinitialization. Repository keys must be exported and kept separately according
-to your Borg recovery procedures.
+The administration pages of earlier versions are replaced by the new web UI; every
+setting is also available through the API described in [api.md](api.md).
 
 The local/active workflow replaces `borg.sh`:
 
@@ -128,32 +134,56 @@ The local/active workflow replaces `borg.sh`:
 2. Use lz4 by default, no atime/BSD-flag recording, numeric ownership, one filesystem
    per source, and cache-tag exclusions. Compression and filesystem/cache options
    are editable. Source paths are passed as arguments, not interpolated shell code.
-3. For exit codes 0 or 1, prune only archives named
+3. Check that the repository is the one the definition was created for (see
+   [repository identity](#repository-identity)).
+4. For exit codes 0 or 1, prune only archives named
    `ID-YYYY-MM-DD-hhmmss`. The defaults keep 14 daily, 8 weekly, 24 monthly and
    10 yearly archives. A failed create skips pruning and indexing.
-4. Optionally compact on the server to reclaim repository space. Compaction starts
-   disabled, as it was absent from the supplied scripts.
-5. Refresh the binary restore tree through `tree.js -c -a`; newly indexed backups
+5. Optionally compact the repository to reclaim space (repository setting
+   `maintenance.compact: "after-prune"`, off by default).
+6. Refresh the binary restore tree through `tree.js -c -a`; newly indexed backups
    appear in both restore views. Index failure makes the run fail even if the
    archive itself was created successfully. Logs distinguish these stages.
 
 Local mode reads the filesystem on the server, or a filesystem already mounted
-there. A local mode repository may be an absolute/relative path or a Borg SSH
-repository address. A repository's SSH host key must already be trusted by the
-service account. Repository initialization is never automatic during a backup.
+there. A repository's SSH host key must already be trusted by the service account.
+Repository initialization is never automatic during a backup.
 
-In **Run history**, filter by destination or open a run to watch its output.
-The viewer shows the last 64 KiB and then follows the log as it is written
-(`GET /api/runs/RUN_ID/log/stream`, same permission as the log itself).
-Use **Download log** to read the complete file. History includes run status,
-timing, archive size, compressed and deduplicated bytes, and file count when
-Borg reports them. Summary statistics cover the loaded runs matching the current
-filter. The page loads the newest 100 runs; **Older** fetches the next 100 once
-the loaded ones are exhausted. `GET /api/admin/runs?before=ISO-TIME&limit=N`
-(at most 500) pages the same way for scripts.
+### External sources
+
+An external source has no paths: another program (a cron job, another host) writes
+its archives, named `DESTINATION-YYYY-MM-DD-hhmmss`. The server keeps their restore
+index and serves restores. A run of its destination (scheduled, or **Run now**) is an
+**index** job: `tree.js -c -a` reads the archive list with a shared repository lock,
+like the index stage of a backup; there is no create, prune or compact, and the
+destination has no retention or compression. A destination with `index: false` keeps
+no index and never runs. `indexFile` keeps a migrated legacy tree where it is; it must
+be named `DESTINATION-data-tree.bin`.
+
+### Repository identity
+
+The first successful backup records the ID Borg reports for the repository
+(`borgId`). When a later backup finds a different repository at that location — a
+replaced disk, a changed mount — the run fails after `borg create` and before pruning
+and indexing, with "The repository at … is not the one this definition was created
+for". The new archive remains in that repository. If the replacement is intended,
+clear the repository's Borg ID (`borgId: null`); changing the location clears it too.
+Index jobs of external sources do not check it. Restore indexes are bound to the
+repository location separately, as before.
+
+### Run history
+
+Every job has a log; `GET /api/jobs/JOB_ID/log/stream` sends the last 64 KiB and
+then follows it as it is written, `GET /api/jobs/JOB_ID/log` returns the complete
+file. History includes job status, timing, archive size, compressed and deduplicated
+bytes, and file count when Borg reports them. `GET /api/jobs?before=ISO-TIME&limit=N`
+(at most 500) pages through it. `GET /api/overview` summarizes each destination: next
+run, last job, last success, a 30-day grid and what needs attention (a failed last
+run, a missed slot, or no success for `stale_hours`, default 36).
 
 Exit code 1 appears as a warning. A failed run leaves other queued destinations
-eligible to run. The server executes one destination at a time.
+eligible to run. The server executes one backup, index refresh or initialization at
+a time.
 
 ### Repository locks and waiting jobs
 
@@ -192,13 +222,12 @@ Server-Sent-Events stream, `GET /api/events` (cookie or Basic authentication):
 
 | Event | Data | Sent to |
 | --- | --- | --- |
-| `job` | `{ kind, run }` for backups and initializations, `{ kind: "restore", restore }` for restores, after every change of state or message | Users who may run the destination, or see the restore |
-| `progress` | `{ id, progress }` of a running backup, at most once per second | Users who may run the destination |
-| `schedule` | `{ nextRuns }` when next run times change | Their destinations a user may browse or run |
-| `config` | `{ revision }` after every configuration change | Everyone |
-| `legacy` | `{ entry }`, a new line of `borg_backup_log` | Administrators |
+| `job` | `{ kind, job }` after every change of state or message | Users who may see the job (browse for backups and index refreshes; restore or the requester for restores; administrators for initializations) |
+| `progress` | `{ id, destinationId, progress }` of a running backup, at most once per second | Browse on the source |
+| `schedule` | `{ nextRuns }` when next run times change | The destinations of sources a user may browse |
+| `config` | `{ changes }` after every configuration change | Everyone (administrators see every change, others the sources they can browse and their own user) |
 
-Permissions are checked for every event, with the user's current grants. A
+Permissions are checked for every event, with the user's current access levels. A
 comment line every 25 seconds keeps proxies from closing the stream; the stream
 ends when its session ends. After a reconnect the page reloads its data, and it
 refreshes it every five minutes in case anything was missed. A reverse proxy must
@@ -226,10 +255,9 @@ and saved to the job every 30 seconds. Lock timeouts are recognized by Borg's
 
 Each run records its `stages` (`{ name, startedAt, finishedAt, exitCode }`):
 `connect` (pull mode, until the source host's Borg reaches the repository),
-`create`, `prune`, `compact`, `index`, or `initialize`. The run output panel shows a
-progress bar, the numbers and the current path while the backup runs, and the
-stages with their durations once it has finished; the main page shows the
-percentage.
+`create`, `prune`, `compact`, `index`, or `initialize`; an index refresh of an
+external source has only `index`. The main page shows the percentage while a backup
+runs.
 
 ## Remote/pull mode
 
@@ -253,7 +281,8 @@ passphrase is absent from SSH process arguments and API responses. SSH is
 noninteractive (`BatchMode`, strict existing host-key behavior) and fails if
 forwarding cannot be established. Known-host entries and private-key files are
 managed by the service account; an SSH agent can unlock encrypted identity files.
-The credential's identity-file path selects the key for this SSH connection.
+The identity file of the source's credential selects the key for this SSH
+connection; the repository's credential provides the passphrase.
 
 After the remote create finishes, the socket server and its child processes are
 closed and local socket files are removed. Prune and optional compact then run
@@ -312,86 +341,73 @@ filesystem repositories are anchored to the server working directory, including
 during extraction.
 
 Removing a source or destination retains repository archives, restored data,
-existing indexes and run logs. It removes the affected managed restore listings
-and their specific user grants. Removing a credential in use is rejected. The final enabled
-administrator cannot be removed or disabled.
+existing indexes and run logs. It removes the affected restore listings; removing a
+source also removes every user's access entry for it. Removing a repository or
+credential in use is rejected. The final enabled administrator cannot be removed or
+disabled.
 
-## Users, credentials and exclusion helpers
+## Users and access levels
 
-Open `/admin-access.html` to add/edit/remove users and repository credentials.
-New web passwords require at least twelve characters. A blank password or
-passphrase field retains an existing secret; a separate checkbox explicitly
-removes a stored repository passphrase. The browser clears secret fields after a
-successful save. All management writes require JSON, a same-origin check and the
-`X-Requested-With: borg-webgui` header. Revision numbers protect concurrent
-configuration edits.
+New web passwords require at least twelve characters. A credential keeps its stored
+passphrase unless a new one is sent or `clearPassphrase` removes it. All management
+writes require JSON, a same-origin check and the `X-Requested-With: borg-webgui`
+header.
 
 Administrators can configure sources, repositories, credentials and arbitrary
 absolute paths available to the service account. This is a trusted operator role.
-Other accounts receive independent per-backup grants:
+Other accounts have an access level per source; the entry `*` applies to every
+source, including future ones, and the higher of a source's own entry and `*` counts:
 
-| Permission | Allows |
+| Level | Allows |
 | --- | --- |
-| Browse | Read backup names, directory listings and the restore tree |
-| Restore | Request extraction; see, cancel and read the logs of that backup's restores |
-| Run | Start/cancel backup runs and read their run records/logs |
-| Administrator | All backup permissions plus configuration and user administration |
+| none | Nothing; the source and its jobs are invisible |
+| browse | The source in the overview, its archives, directory listings, schedule and backup jobs |
+| restore | + request restores; see, cancel and read the logs of the source's restores |
+| operate | + start and cancel backups and index refreshes, read their logs |
+| administrator | Everything, plus configuration, users and repository initialization |
 
-A grant for `*` includes future backups. Web permissions do not change filesystem
-permissions on restored data. Restores are saved as jobs, so these rules hold
-across restarts; the user who requested a restore can always see, cancel and read
-it. Restore logs written before `var/state.db` existed have no saved job and are
-available only to administrators.
+Web permissions do not change filesystem permissions on restored data. Restores are
+saved as jobs, so these rules hold across restarts; the user who requested a restore
+can always see, cancel and read it. Restore logs written before `var/state.db`
+existed have no saved job and are available only to administrators.
 
-## Restores
+### Exclusions
 
-A restore request becomes a job. Restores run one at a time per repository and in
-parallel across repositories; each extracts into its own folder,
-`RESTORE_DIRECTORY/ARCHIVE/USER-HANDLE`. **Cancel** on the main page (or
-`POST /api/restores/JOB_ID/cancel`) is available to the requester, administrators
-and users with the Restore permission for that backup. A queued restore, or one
-waiting for its repository, is cancelled at once and leaves the queue. A running
-`borg extract` receives SIGTERM and is killed after 60 seconds if it has not
-exited; files extracted so far stay in the restore folder.
+A source's exclusions apply to all its destinations; a destination adds its own
+`extraPatterns`. ## Migration to configuration version 2
 
-## Audit log
+The server migrates once at startup, before it reads `server.json`:
 
-The access page shows the newest 100 audit entries (**Load more** for older ones);
-`GET /api/admin/audit?before=ISO-TIME&limit=N` returns them to administrators.
-Entries record the time, the acting user, the action and its target:
+- `etc/management.json` version 1 (flat `backups[]`) becomes version 2. Backups are
+  grouped into sources by `sourceId` (or their own ID). Exclusion patterns and
+  templates shared by all destinations of a source belong to the source; the rest
+  becomes each destination's `extraPatterns`. Options and the restore directory are
+  taken from the first destination; differences are recorded in the audit entry.
+  Repositories are de-duplicated by location and credential and named after their
+  first destination; `compact` becomes `maintenance.compact: "after-prune"`.
+  Grants become levels per source (`run` → operate, `restore` → restore, `browse` →
+  browse; the highest wins; `*` stays `*`). Note that levels are cumulative: a user
+  who could only run a backup may now also browse and restore it. Passphrases move
+  to `etc/secrets`. Existing indexes and their repository bindings stay valid.
+- The legacy restore trees in `server.json` (`data`, `borg_repo`) become external
+  sources, one per tree, named after it, disabled (enable their schedule to let the
+  server refresh the index instead of a cron job) and bound to their repository.
+  `borg_args` become extract arguments; any argument outside the allowed ones stops
+  the migration with a message naming it, and nothing is changed. `borg_backup_log`
+  is dropped: the legacy log reader and its status lines are gone. A tree that was
+  not enabled keeps its configuration but no index (`index: false`).
 
-| Action | Recorded details |
-| --- | --- |
-| `source.save`, `source.delete` | Destination IDs, added and removed destinations |
-| `destination.save`, `destination.delete` | Whether the destination was created |
-| `user.save`, `user.delete` | Created, administrator and enabled flags, added/removed grants, whether the password changed |
-| `credential.save`, `credential.delete` | Created, whether the passphrase changed or is set, SSH key file path |
-| `backup.run`, `backup.cancel`, `initialize.run`, `initialize.cancel` | Job ID |
-| `restore.request`, `restore.cancel` | Job ID and handle; for requests the archive, number of paths and first path |
-| `session.login`, `session.logout` | Client address (sign-in only) |
-| `session.failed` | Client address and method (`password` or `basic`); user and target are the name that was tried |
-| `session.lockout` | Client address and the end of the lockout |
-
-Passwords, password hashes and passphrases are never recorded. Scheduled and
-catch-up runs are not user actions and appear only in the run history.
-
-Exclusion templates cover Linux virtual filesystems/temp directories, rebuildable
-application caches, trash/recycle bins, optional development dependencies, and the
-service's own backup/restore outputs. The original supplied base and replacement
-exclude lists are also available as optional templates, including their
-site-specific paths. **Preview combined exclusions** shows the final patterns.
-Automatic output and repository exclusions use literal Borg path prefixes. User
-patterns retain their normal matching semantics. Local source runs automatically
-exclude configured local repository paths, including sibling destinations under
-the source directory. Databases,
-virtual machines and application state may need their own quiescing/snapshot
-workflow. Development dependencies are not excluded by default.
+The originals stay as `etc/management.v1.json` and `etc/server.v1.json`, and the
+audit log has a `config.migrate` entry. `config.js` is no longer evaluated; starting
+with only `config.js` fails with a message naming `npm run setup -- migrate`, which
+converts it (and refuses JavaScript hooks unless `--drop-hooks` is given).
 
 ## Validation
 
 `npm run check` runs native TypeScript 7 checking, typed ESLint, and regression
 tests. Tests use temporary directories, simulated Borg and SSH commands, a local
-socket relay, HTTP permission checks and DOM admin forms. With Borg 1 installed,
+socket relay, the migration of version 1 configurations, and every route under each
+access level. With Borg 1 installed,
 the suite also creates temporary repositories and verifies that manual and
 scheduled destinations produce separate archives, apply exclusions, and retain
 statistics across a restart. CI installs Borg for this test.

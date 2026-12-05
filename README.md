@@ -41,9 +41,8 @@ The compiler commands never use that older version.
 
 `npm run lint` checks the TypeScript server for unsafe values, unhandled promises,
 misused async callbacks, explicit `any`, and non-null assertions, and checks common
-JavaScript correctness rules in the CLI, binary reader, client, and tests.
-`config.js`/`config_example.js` remain executable object expressions and are
-validated at load time; the legacy `test_data.js` fixture script is excluded.
+JavaScript correctness rules in the CLI, binary reader, client, and tests. The legacy
+`test_data.js` fixture script is excluded.
 
 ```Shell
 npm run check        # typecheck, lint, build, and regression tests
@@ -62,33 +61,22 @@ lockfile and both TypeScript aliases so building and linting stay reproducible.
 
 ## Scheduled backups and administration
 
-Use `npm run setup -- admin` to create the first administrator, sign in at `/login.html` (every page leads there when no one is signed in), then open **Manage backups** or **Credentials & access** from the main page. Scripts keep using HTTP Basic authentication. New deployments keep runtime settings in `etc/server.json` and backup definitions, credentials, schedules and access grants in `etc/management.json`. Existing `config.js` deployments remain readable and their users are imported once.
+Use `npm run setup -- admin` to create the first administrator and sign in at `/login.html` (every page leads there when no one is signed in). Scripts keep using HTTP Basic authentication. Runtime settings live in `etc/server.json`; sources, repositories, credentials, schedules and users in `etc/management.json`, with passphrases in `etc/secrets/`.
 
-Configure shared source paths and separate destinations with their own schedules, credentials and retention. Pages update live from a server event stream instead of polling. **Run history** shows live output and progress (files, bytes, current path, an estimate from the previous backup), the stages of finished runs, downloadable logs and per-destination statistics, including scheduled slots that were missed while the server was down or skipped while the previous run was still active. Jobs and an audit log of administrative actions and restore requests are kept in `var/state.db`; keep it with the server's persistent data.
+A **source** is what is backed up: local paths, paths on another host pulled over SSH, or archives written elsewhere (an *external* source, of which the server only keeps the restore index). Each source has one or more **destinations**, each with its own **repository**, schedule, retention and compression. Users get an access level per source: browse, restore or operate. Pages update live from a server event stream instead of polling. Jobs, missed or skipped schedule slots and an audit log of administrative actions and restore requests are kept in `var/state.db`; keep it with the server's persistent data.
 
-See the [backup-management guide](docs/backup-management.md) for local/active and SSH pull modes, retention, exact scheduling, exclusion templates, account permissions, migration and operational details.
+See the [backup-management guide](docs/backup-management.md) for local and SSH pull backups, external sources, retention, scheduling, exclusions, access levels, migration and operational details, and the [API reference](docs/api.md) for scripts and the UI.
 
 ## Configuration
 
-Basic configuration is contained in `config.js`. An example configuration `config_example.js` is contained in the repo, copy it to `config.js` and start configuring there.
+`etc/server.json` holds the server's settings (see `etc/server.example.json`); changes apply without a restart, except the ports:
 
 - `httpPort`, `httpsPort`:\
   If both are available, http will be a redirector only. https requires a [proper certificate](#Certificates) in `ssl/server.key` and `ssl/server.crt`
-- `borg_backup_log`:\
-  Log is used for displaying when the last backups have been performed. Lines should contain `ERR` to be detected as errors.
-- `borg_repo`:\
-  Default repository used for all commands.
-- `data`: List (array) of configurations, each:
-  - `file`: path to data tree
-  - `restore`: path to where to extract backups to
-  - `borg_repo`: override repository (optional)
-  - `borg_args`: additional borg arguments; useful are e.g. `--sparse`, `'--strip-components` (optional)
-- `auth`: List (object) of users, each:
-  - `pwd`: argon2id [hashed password](#Password-hashing)
 - `max_cache_entries`:\
   Maximum number of cache entries kept in server before purging
 - `max_status_entries`:\
-  Number of legacy log lines kept, and of finished restores shown on the main page
+  Number of finished restores shown on the main page
 - `lock_wait_seconds`:\
   Seconds Borg waits for a repository lock held by a program outside this server (default 600)
 - `job_history_days`:\
@@ -97,22 +85,38 @@ Basic configuration is contained in `config.js`. An example configuration `confi
   A web sign-in ends after this many minutes without a request (default 480) and at the latest after this many days (default 7)
 - `login_lockout_failures`, `login_lockout_minutes`:\
   Failed sign-ins of one user that lock it (default 10), and for how long (default 15 minutes)
+- `stale_hours`:\
+  An enabled destination without a successful run for this many hours is shown as needing attention (default 36)
 - `client_config`: Information sent to client for UI behavior
   - `max_restore_entries_trivial`: User has to explicitly confirm restoration when more files are to be restored
   - `max_restore_size_trivial`: User has to explicitly confirm restoration when larger data is to be restored
-- `hook_preroutes`, `hook_postroutes`, `hook_poststartup`:\
-  Own routes and functionality can be added to server.
 
+Everything else — sources, repositories, credentials and users — is edited through the administration API (`/api/admin`, see [docs/api.md](docs/api.md)) and stored in `etc/management.json`.
+
+### Upgrading from `config.js`
+
+The server no longer reads `config.js` and refuses to start with only that file. Convert it once:
+
+```Shell
+npm run setup -- migrate              # refuses when config.js contains hooks
+npm run setup -- migrate --drop-hooks # leaves the hooks out
+```
+
+This writes `etc/server.json`, imports the users of `auth` (the account `admin`, or else the first one, becomes administrator; the others may browse and restore everything) and then migrates `etc/management.json`. JavaScript hooks (`hook_preroutes`, `hook_postroutes`, `hook_poststartup`) are no longer supported. `config.js` stays where it is and can be deleted afterwards.
+
+The legacy restore trees (`data`, with `borg_repo`) become *external sources*: one per tree, named after the tree, with its restore directory and `borg_args` as extract arguments (only `--sparse`, `--numeric-ids` and `--strip-components N` are allowed; anything else stops the migration with a message). Their index files stay where they are. The external backup log (`borg_backup_log`) is no longer shown. The server does this at every start for keys it still finds in `server.json`, keeps the original as `etc/server.v1.json` and removes the keys; see the [migration notes](docs/backup-management.md#migration-to-configuration-version-2).
 
 ## Backup list processing
 
 > [!NOTE]
-> The *typical* command run directly after performing a backup is
+> Backups made by the server refresh their restore index themselves. For archives
+> written by another program, configure an *external source*: its destination's
+> schedule (or **Run now**) refreshes the index. The equivalent manual command is
 > ```Shell
-> node ./tree.js -a server-data-tree.bin /server-
+> BORG_WEBGUI_INDEX_REPO=/path/to/repository node ./tree.js -a server-data-tree.bin /server-
 > ```
 > if the backups are named like `server-2023-12-31-011505`.\
-> The data tree has to exist already for this to work.
+> The data tree has to exist already for this to work (add `-c` to create it).
 
 The [data structure](INTERNALS.txt) required for out-of-core direct access to all backup data is initially created with
 ```
@@ -145,7 +149,7 @@ For larger backup sets, it requires much less RAM when doing this out-of-core, i
 
 Server log is printed to stdout. See [the script section below](#Server-startup) for a typical startup script.
 
-The server only requires a restart, if configuration options `http_port`, `https_port`, `borg_backup_log`, the `data` configurations, the hooks, or the server code change. All other changes in the configuration and the data trees are detected and acted upon by watchers.
+The server only requires a restart if `httpPort`, `httpsPort` or the server code change. Other changes of `server.json`, the management configuration and the data trees are detected and acted upon by watchers.
 
 
 # Client Usage
@@ -188,7 +192,7 @@ If too many entries are selected (e.g. all but one in a large directory), chance
 
 After selecting the wanted items, one should select the backup date that should be used for restoration and start the process. Back on the entry page the restoration process will show up in the event log, where the requester (and administrators or other users allowed to restore from that backup) can cancel it while it is queued or running.
 
-When the process is finished, the restored entries will show up within the configured restore path in `BACKUP-DATE-TIME/USER-REQUEST`, for example `2024-05-02-031500/alice-3fa94c1e/`. Every restore request gets its own folder, so two restores from the same backup never overwrite each other. The entry in the event log shows the full path. It is up to the administrator to [remove leftover restoration directories](#Cleanup-restore-directories).
+When the process is finished, the restored entries will show up within the source's restore directory in `DESTINATION/DATE-TIME/USER-REQUEST`, for example `fileserver-local/2024-05-02-031500/alice-3fa94c1e/` (external sources, such as migrated legacy trees, leave out the `DESTINATION` level, as before). Every restore request gets its own folder, so two restores from the same backup never overwrite each other. The entry in the event log shows the full path. It is up to the administrator to [remove leftover restoration directories](#Cleanup-restore-directories).
 
 
 # Bugs, Testing, Limitations, Contributions
@@ -244,7 +248,7 @@ openssl req -x509 -nodes -newkey rsa:2048 -keyout ssl/server.key -out ssl/server
 
 ## Password hashing
 
-Print the hash your password for use with `config.js`:
+Passwords are set with `npm run setup -- USER` or through the administration API, which store only Argon2 hashes. To print a hash by hand:
 ```Shell
 node -e 'async function m() { rl=require("readline").promises.createInterface({ input: process.stdin, output: process.stdout, terminal: true}); p=await rl.question("Password: "); rl.close(); console.log (await require ("argon2").hash(p));} m()'
 ```
@@ -273,7 +277,7 @@ nohup node --enable-source-maps ./server.js &
 
 ## Cleanup restore directories
 
-Example script for cleaning up restore directory `/local/_RESTORE` after 14 days
+Example script for cleaning up restore directory `/local/_RESTORE` of an external source after 14 days; for backed-up sources the archive folders are one level deeper (`/local/_RESTORE/*/[1-9]*`)
 ```Shell
 #!/bin/sh
 tmp=`mktemp /tmp/borg_XXXXXXXXXXXX`

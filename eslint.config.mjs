@@ -3,7 +3,7 @@ import globals from 'globals';
 import tseslint from 'typescript-eslint';
 
 export default tseslint.config (
-    { ignores: ['dist/**', 'node_modules/**', 'config.js', 'config_example.js', 'private/**', 'data/**', 'log/**', 'test_data.js'] },
+    { ignores: ['dist/**', 'node_modules/**', 'config.js', 'private/**', 'data/**', 'log/**', 'test_data.js'] },
     {
         files: ['**/*.{js,cjs,mjs,ts}'],
         languageOptions: { globals: globals.node },

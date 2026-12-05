@@ -4,8 +4,8 @@ const fs = require ('node:fs/promises');
 const os = require ('node:os');
 const path = require ('node:path');
 const { randomUUID } = require ('node:crypto');
-const { backupSchema } = require ('../dist/management-schema');
 const { createBackupExecutor, createArguments, pruneArguments, pullInvocation } = require ('../dist/backup-engine');
+const { planOf } = require ('./v2');
 const { RedactingStream } = require ('../dist/backup-process');
 const DBuffer = require ('../dbuffer');
 const { browseArchive } = require ('../dist/archive-browse');
@@ -26,7 +26,8 @@ const args = process.argv.slice(2), op = args[0];
 fs.appendFileSync(root + '/commands.jsonl', JSON.stringify({args}) + '\\n');
 if (op === 'serve') { process.stdin.pipe(process.stdout); }
 else if (op === 'list' && args.includes('--json-lines')) console.log(JSON.stringify({type:'-',path:process.env.TEST_LIST_PATH || 'dir/file',size:7,isomtime:'2026-10-30T00:00:00'}));
-else if (op === 'list') console.log(JSON.stringify({archives:[{name:'source-2026-10-30-030000'}]}));
+else if (op === 'list') console.log(JSON.stringify({archives:[{name:(process.env.TEST_LIST_PREFIX || 'source') + '-2026-10-30-030000'}]}));
+else if (op === 'create' && process.env.TEST_REPO_ID) console.log(JSON.stringify({repository:{id:process.env.TEST_REPO_ID},archive:{stats:{nfiles:3,original_size:30,compressed_size:20,deduplicated_size:10}}}));
 else if (op === 'create' && process.env.TEST_CREATE_LOCKED && !fs.existsSync(root + '/locked-once')) {
   // Borg's --log-json error for a lock held elsewhere; only the msgid says so.
   fs.writeFileSync(root + '/locked-once', '');
@@ -54,8 +55,10 @@ process.stdin.on('end',() => {
 `, { mode: 0o755 });
     return dir;
 }
-const backup = extra => backupSchema.parse ({ id: 'source', name: 'Source', mode: 'local', repository: '/backup/repo', sources: ['/source path'], index: false, ...extra });
-const run = (action = 'backup') => ({ id: randomUUID (), backupId: 'source', archive: 'source-2026-10-30-030000', action, origin: 'manual', state: 'running', queuedAt: '2026-10-30T03:00:00Z', message: 'Running' });
+const backup = (extra, credential) => planOf ({ id: 'source', name: 'Source', mode: 'local', repository: '/backup/repo', sources: ['/source path'], index: false, ...extra }, credential);
+const job = (destination, kind = 'backup') => ({ kind, destination });
+const initialize = (location, credential) => ({ kind: 'initialize', repository: { id: 'repo', name: 'Repository', location, compact: false, credential } });
+const run = () => ({ id: randomUUID (), archive: 'source-2026-10-30-030000' });
 const commands = async () => (await fs.readFile ('commands.jsonl', 'utf8')).trim ().split ('\n').map (line => JSON.parse (line).args);
 
 test ('command plans quote shell input and scope pruning without shell execution locally', () => {
@@ -66,8 +69,9 @@ test ('command plans quote shell input and scope pruning without shell execution
     const archiveMatch = new RegExp ('^' + prune[prune.indexOf ('--glob-archives') + 1] + '$');
     assert.match ('source-2026-10-30-030000', archiveMatch);
     assert.doesNotMatch ('source-other-2026-10-30-030000', archiveMatch);
-    const remote = backup ({ mode: 'pull', remote: { host: 'client', user: 'root' }, sources: ["/path with 'quotes' $(touch /bad)"] });
-    const invocation = pullInvocation (remote, { id: 'key', name: 'Key', passphrase: "safe 'secret'" }, run (), '/tmp/socket');
+    const remote = backup ({ mode: 'pull', remote: { host: 'client', user: 'root' }, sources: ["/path with 'quotes' $(touch /bad)"] }, { id: 'key', name: 'Key', passphrase: "safe 'secret'", sshIdentityFile: '/keys/id' });
+    const invocation = pullInvocation (remote, run (), '/tmp/socket');
+    assert.equal (invocation.args[invocation.args.indexOf ('-i') + 1], '/keys/id');
     assert.ok (invocation.input.includes ("'\\''"));
     // Progress and readable messages come from the remote Borg's stderr, statistics from its stdout.
     for (const flag of ['--json', '--log-json', '--progress', '--show-rc']) {
@@ -92,27 +96,26 @@ test ('local create/prune, warning/error exits, encryption initialization and lo
     const execute = createBackupExecutor ();
     const secret = { id: 'key', name: 'Key', passphrase: 'super-secret' };
     const first = run ();
-    assert.equal (await execute (backup ({}), secret, first, new AbortController ().signal), 0);
+    assert.equal (await execute (job (backup ({}, secret)), first, new AbortController ().signal), 0);
     assert.deepEqual ((await commands ()).map (args => args[0]), ['create', 'prune']);
     const log = await fs.readFile ('log/backups/' + first.id + '.log', 'utf8');
     assert.equal (log.includes (secret.passphrase), false); assert.ok (log.includes ('[redacted]'));
-    process.env.TEST_CREATE_EXIT = '1'; assert.equal (await execute (backup ({}), secret, run (), new AbortController ().signal), 1);
+    process.env.TEST_CREATE_EXIT = '1'; assert.equal (await execute (job (backup ({}, secret)), run (), new AbortController ().signal), 1);
     const count = (await commands ()).length;
-    process.env.TEST_CREATE_EXIT = '2'; assert.equal (await execute (backup ({}), secret, run (), new AbortController ().signal), 2);
+    process.env.TEST_CREATE_EXIT = '2'; assert.equal (await execute (job (backup ({}, secret)), run (), new AbortController ().signal), 2);
     assert.equal ((await commands ()).length, count + 1);
     delete process.env.TEST_CREATE_EXIT;
-    const initialization = run ('initialize');
-    assert.equal (await execute (backup ({ repository: path.resolve ('repositories/new') }), secret, initialization, new AbortController ().signal), 0);
+    assert.equal (await execute (initialize (path.resolve ('repositories/new'), secret), { id: randomUUID () }, new AbortController ().signal), 0);
     assert.ok ((await commands ()).at (-1).includes ('repokey-blake2'));
-    await assert.rejects (execute (backup ({ repository: path.resolve ('repositories/missing-passphrase') }), undefined, run ('initialize'), new AbortController ().signal), /passphrase/);
+    await assert.rejects (execute (initialize (path.resolve ('repositories/missing-passphrase')), { id: randomUUID () }, new AbortController ().signal), /passphrase/);
 });
 
 test ('pull starts restricted local Borg serve, passes secrets on SSH stdin, prunes locally and cleans sockets', async t => {
     await sandbox (t);
     const current = run ();
-    const value = backup ({ mode: 'pull', remote: { host: 'client', user: 'root' } });
+    const value = backup ({ mode: 'pull', remote: { host: 'client', user: 'root' } }, { id: 'key', name: 'Key', passphrase: 'pull-secret' });
     const stages = [];
-    assert.equal (await createBackupExecutor () (value, { id: 'key', name: 'Key', passphrase: 'pull-secret' }, current, new AbortController ().signal,
+    assert.equal (await createBackupExecutor () (job (value), current, new AbortController ().signal,
         { stage: report => { stages.push (report); } }), 0);
     // Connecting ends when the remote Borg reaches the forwarded repository socket.
     assert.deepEqual (stages.map (report => [report.name, report.finished ?? false, report.exitCode]),
@@ -133,7 +136,7 @@ test ('pull starts restricted local Borg serve, passes secrets on SSH stdin, pru
 test ('successful backups refresh the binary restore index through the real CLI', async t => {
     await sandbox (t); let indexed = false;
     const value = backup ({ index: true });
-    assert.equal (await createBackupExecutor (async () => { indexed = true; }) (value, undefined, run (), new AbortController ().signal), 0);
+    assert.equal (await createBackupExecutor (async () => { indexed = true; }) (job (value), run (), new AbortController ().signal), 0);
     assert.equal (indexed, true);
     const db = new DBuffer (await fs.open ('data/managed/source-data-tree.bin', 'r'));
     try {
@@ -143,10 +146,10 @@ test ('successful backups refresh the binary restore index through the real CLI'
     } finally { await db.close (); }
     const { indexMatchesRepository } = require ('../dist/backup-index');
     const changed = backup ({ index: true, repository: './different-repo' });
-    assert.equal (changed.repository, path.resolve ('different-repo'));
+    assert.equal (changed.repository.location, path.resolve ('different-repo'));
     assert.equal (await indexMatchesRepository (changed), false);
     process.env.TEST_LIST_PATH = 'newdir/newfile';
-    assert.equal (await createBackupExecutor () (changed, undefined, run (), new AbortController ().signal), 0);
+    assert.equal (await createBackupExecutor () (job (changed), run (), new AbortController ().signal), 0);
     assert.equal (await indexMatchesRepository (changed), true);
     const rebuilt = new DBuffer (await fs.open ('data/managed/source-data-tree.bin', 'r'));
     try {
@@ -197,7 +200,7 @@ test ('create logs readable --log-json lines from Borg 1.2.4, reports progress, 
     const current = run ();
     // The passphrase occurs in Borg's warning; it must not reach the log.
     const secret = { id: 'key', name: 'Key', passphrase: 'missing-path' };
-    assert.equal (await createBackupExecutor () (backup ({ compact: true }), secret, current, new AbortController ().signal, {
+    assert.equal (await createBackupExecutor () (job (backup ({ compact: true }, secret)), current, new AbortController ().signal, {
         progress: value => { progress.push (value); }, stage: report => { stages.push (report); }
     }), 0);
     const log = await fs.readFile ('log/backups/' + current.id + '.log', 'utf8');
@@ -218,11 +221,61 @@ test ('a LockTimeout msgid from Borg is retried outside the lock even without th
     process.env.TEST_CREATE_LOCKED = '1';
     const reports = [], stages = [];
     const current = run ();
-    assert.equal (await createBackupExecutor (undefined, { retryDelaysMs: [10] }) (backup ({}), undefined, current, new AbortController ().signal, {
+    assert.equal (await createBackupExecutor (undefined, { retryDelaysMs: [10] }) (job (backup ({})), current, new AbortController ().signal, {
         report: update => { reports.push (update); }, stage: report => { stages.push (report); }
     }), 0);
     assert.deepEqual ((await commands ()).map (args => args[0]), ['create', 'create', 'prune']);
     assert.match (reports.find (update => update.state === 'waiting').message, /locked by a program outside this server/);
     assert.deepEqual (stages.filter (report => report.finished).map (report => [report.name, report.exitCode]), [['create', 2], ['create', 0], ['prune', 0]]);
     assert.match (await fs.readFile ('log/backups/' + current.id + '.log', 'utf8'), /\n03:21:14 ERROR repository busy\n/);
+});
+
+test ('the first backup records the repository ID; a different repository fails before prune and indexing', async t => {
+    await sandbox (t);
+    const recorded = [];
+    process.env.TEST_REPO_ID = 'a'.repeat (64);
+    const statistics = [];
+    const context = { recordBorgId: id => { recorded.push (id); }, record: value => { statistics.push (value); } };
+    assert.equal (await createBackupExecutor () (job (backup ({})), run (), new AbortController ().signal, context), 0);
+    assert.deepEqual (recorded, ['a'.repeat (64)]);
+    // Known and matching: nothing to record.
+    const known = backup ({});
+    known.repository.borgId = 'a'.repeat (64);
+    assert.equal (await createBackupExecutor () (job (known), run (), new AbortController ().signal, context), 0);
+    assert.equal (recorded.length, 1);
+    // Another repository at that location: the archive exists, but nothing is pruned or indexed.
+    process.env.TEST_REPO_ID = 'b'.repeat (64);
+    const before = (await commands ()).length;
+    const replaced = backup ({ index: true });
+    replaced.repository.borgId = 'a'.repeat (64);
+    const current = run ();
+    await assert.rejects (createBackupExecutor () (job (replaced), current, new AbortController ().signal, context),
+        /The repository at \/backup\/repo is not the one this definition was created for: Borg reports ID bbbbbbbbbbbb…, recorded was aaaaaaaaaaaa…/);
+    assert.deepEqual ((await commands ()).slice (before).map (args => args[0]), ['create']);
+    assert.equal (statistics.length, 2);
+    assert.match (await fs.readFile ('log/backups/' + current.id + '.log', 'utf8'), /Operation failed: The repository at/);
+    await assert.rejects (fs.access ('data/managed/source-data-tree.bin'));
+});
+
+test ('an external destination only refreshes its index, into its configured tree file', async t => {
+    await sandbox (t);
+    const { documentOf } = require ('./v2');
+    const { migrateDocument } = require ('../dist/management-migrate');
+    const { destinationPlan } = require ('../dist/destinations');
+    const document = migrateDocument (documentOf ([]), { data: [{ file: 'legacy/borg-backup-data-tree.bin', restore: '/restore', enable: true }], borg_repo: '/external/repo' }).document;
+    const plan = destinationPlan (document, 'borg-backup');
+    assert.equal (plan.origin.type, 'external');
+    process.env.TEST_LIST_PREFIX = 'borg-backup';
+    let indexed;
+    const stages = [];
+    assert.equal (await createBackupExecutor (async value => { indexed = value.id; }) (job (plan, 'index'), { id: randomUUID () }, new AbortController ().signal,
+        { stage: report => { stages.push (report); } }), 0);
+    assert.equal (indexed, 'borg-backup');
+    assert.deepEqual ((await commands ()).map (args => args[0]), ['list', 'list']);
+    assert.ok ((await commands ()).every (args => args.at (-1).startsWith ('/external/repo')));
+    assert.deepEqual (stages.filter (report => report.finished).map (report => report.name), ['index']);
+    await fs.access ('legacy/borg-backup-data-tree.bin');
+    // Bound to its repository now: the next refresh extends the same file.
+    const { indexMatchesRepository } = require ('../dist/backup-index');
+    assert.equal (await indexMatchesRepository (plan), true);
 });

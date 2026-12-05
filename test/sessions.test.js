@@ -24,8 +24,8 @@ async function fixture (t, { settings = {}, tls } = {}) {
     const hash = await argon2.hash (password);
     const store = await ManagementStore.open (path.join (dir, 'etc'));
     await store.update (draft => {
-        draft.users.push ({ id: 'admin', enabled: true, admin: true, grants: [], passwordHash: hash },
-            { id: 'alice', enabled: true, admin: false, grants: [{ backup: '*', browse: true, restore: true, run: false }], passwordHash: hash });
+        draft.users.push ({ id: 'admin', enabled: true, admin: true, access: {}, passwordHash: hash },
+            { id: 'alice', enabled: true, admin: false, access: { '*': 'restore' }, passwordHash: hash });
     });
     const state = await StateStore.open (path.join (dir, 'var'));
     const clock = { now: Date.parse ('2026-12-04T08:00:00Z') };
@@ -39,7 +39,7 @@ async function fixture (t, { settings = {}, tls } = {}) {
     app.use ('/api', protectMutation);
     app.post ('/api/echo', (req, res) => { res.json ({ user: access.principal (req).id }); });
     app.get ('/api/echo', (req, res) => { res.json ({ user: access.principal (req).id }); });
-    app.use ('/api/admin', managementRouter ({ store, service, access, state, onChanged: async () => {}, legacyIds: () => [] }));
+    app.use ('/api/admin', managementRouter ({ store, service, access, state, onChanged: async () => {} }));
     app.use ((error, _req, res, _next) => { res.status (error.name === 'ZodError' ? 400 : error.status ?? 500).json ({ error: error.message }); });
     const server = tls ? https.createServer (tls, app).listen (0) : app.listen (0);
     await new Promise (resolve => { server.once ('listening', resolve); });
@@ -60,7 +60,7 @@ test ('sign-in sets an HttpOnly SameSite cookie, stores only its hash and signs 
     const { call, dir, signIn, state } = await fixture (t);
     const { response, cookie } = await signIn ();
     assert.equal (response.status, 200);
-    assert.deepEqual (await response.json (), { id: 'alice', enabled: true, admin: false, grants: [{ backup: '*', browse: true, restore: true, run: false }] });
+    assert.deepEqual (await response.json (), { id: 'alice', revision: 1, enabled: true, admin: false, access: { '*': 'restore' } });
     const header = response.headers.get ('set-cookie');
     assert.match (header, /^borg_session=[A-Za-z0-9_-]{43}; Path=\/; HttpOnly; SameSite=Strict$/);
     const token = cookie.slice ('borg_session='.length);
@@ -69,7 +69,7 @@ test ('sign-in sets an HttpOnly SameSite cookie, stores only its hash and signs 
     const stored = state.session (require ('node:crypto').createHash ('sha256').update (token).digest ('hex'));
     assert.equal (stored.user, 'alice');
     assert.equal (stored.expires, '2026-12-06T08:00:00.000Z');
-    assert.deepEqual (await (await call ('/api/session', { cookie })).json (), { id: 'alice', enabled: true, admin: false, grants: [{ backup: '*', browse: true, restore: true, run: false }] });
+    assert.deepEqual (await (await call ('/api/session', { cookie })).json (), { id: 'alice', revision: 1, enabled: true, admin: false, access: { '*': 'restore' } });
     assert.equal ((await (await call ('/api/echo', { cookie })).json ()).user, 'alice');
     // Basic authentication keeps working for scripts.
     const basic = 'Basic ' + Buffer.from ('admin:' + password).toString ('base64');
@@ -146,12 +146,12 @@ test ('disabling or deleting a user ends its sessions; a password change ends it
     const aliceOther = await signIn ('alice');
     const alive = async session => (await call ('/api/session', { cookie: session.cookie, headers: ui })).status === 200;
     const save = (user, session = admin) => call ('/api/admin/users/' + user.id, { method: 'PUT', cookie: session.cookie, headers: ui,
-        body: { revision: store.snapshot ().revision, user } });
-    const aliceUser = { id: 'alice', enabled: true, admin: false, grants: [] };
+        body: { revision: store.user (user.id).revision, user } });
+    const aliceUser = { id: 'alice', enabled: true, admin: false, access: {} };
     assert.equal ((await save ({ ...aliceUser, password: 'another-long-password' })).status, 200);
     assert.deepEqual ([await alive (alice), await alive (aliceOther), await alive (admin), await alive (adminOther)], [false, false, true, true]);
     // An administrator who changes the own password keeps the current session only.
-    assert.equal ((await save ({ id: 'admin', enabled: true, admin: true, grants: [], password: 'new-admin-password' })).status, 200);
+    assert.equal ((await save ({ id: 'admin', enabled: true, admin: true, access: {}, password: 'new-admin-password' })).status, 200);
     assert.deepEqual ([await alive (admin), await alive (adminOther)], [true, false]);
     const aliceAgain = await signIn ('alice', 'another-long-password');
     assert.equal (await alive (aliceAgain), true);
@@ -161,7 +161,7 @@ test ('disabling or deleting a user ends its sessions; a password change ends it
     assert.equal ((await save ({ ...aliceUser, enabled: true })).status, 200);
     const aliceLast = await signIn ('alice', 'another-long-password');
     assert.equal (await alive (aliceLast), true);
-    assert.equal ((await call ('/api/admin/users/alice', { method: 'DELETE', cookie: admin.cookie, headers: ui, body: { revision: store.snapshot ().revision } })).status, 200);
+    assert.equal ((await call ('/api/admin/users/alice', { method: 'DELETE', cookie: admin.cookie, headers: ui, body: { revision: store.user ('alice').revision } })).status, 200);
     assert.equal (await alive (aliceLast), false);
 });
 

@@ -1,28 +1,16 @@
-import type { Express } from 'express';
-import type { Server } from 'node:http';
 import type DBuffer from './dbuffer';
 import type { DiskNode } from './dbuffer';
 
-export interface DataConfig {
-    file: string;
-    restore: string;
-    enable: boolean;
-    borg_repo?: string;
-    borg_args?: string[];
-    credentialId?: string;
-}
 export interface ClientConfig {
     max_restore_entries_trivial: number;
     max_restore_size_trivial: number;
 }
+/** etc/server.json */
 export interface Config {
     httpPort?: number;
     httpsPort?: number;
-    borg_backup_log?: string;
-    borg_repo?: string;
-    data: DataConfig[];
-    auth: Record<string, { pwd: string }>;
     max_cache_entries: number;
+    /** Finished restores shown on the main page. */
     max_status_entries: number;
     /** Seconds Borg waits for a repository lock held by a program outside this server. */
     lock_wait_seconds: number;
@@ -35,12 +23,13 @@ export interface Config {
     /** Failed sign-ins of one user before it is locked for `login_lockout_minutes`. */
     login_lockout_failures: number;
     login_lockout_minutes: number;
+    /** An enabled destination without a successful run for this long needs attention. */
+    stale_hours: number;
     client_config: ClientConfig;
-    hook_preroutes?: (app: Express) => void;
-    hook_postroutes?: (app: Express) => void;
-    hook_poststartup?: (app: Express, server: Server) => void;
 }
-export interface TreeEntry extends DataConfig {
+/** An open restore tree (`ID-data-tree.bin`). */
+export interface TreeEntry {
+    file: string;
     db: DBuffer;
     offset: number;
     archives: (string | null)[];
@@ -63,12 +52,11 @@ export interface ArchivePage {
     c: Record<string, PublicNode>;
     next: number | null;
 }
-/** A main-page activity entry: a restore job or a line of the legacy backup log. */
+/** A restore job as the main page lists it. */
 export interface StatusEntry {
-    /** Restore job ID (null for legacy log lines). */
-    id: string | null;
+    id: string;
     handle: string | null;
-    state: 'backup' | 'wait' | 'run' | 'done' | 'err' | 'cancelled';
+    state: 'wait' | 'run' | 'done' | 'err' | 'cancelled';
     archive: string;
     short: string;
     info: string;

@@ -11,3 +11,6 @@ restore/
 etc/management.json
 etc/server.json
 etc/*.tmp
+etc/secrets/
+etc/management.v1.json
+etc/server.v1.json

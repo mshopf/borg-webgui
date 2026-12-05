@@ -4,18 +4,18 @@ const fs = require ('node:fs/promises');
 const os = require ('node:os');
 const path = require ('node:path');
 const { randomUUID } = require ('node:crypto');
-const { backupSchema } = require ('../dist/management-schema');
+const { seed } = require ('./v2');
 const { ManagementStore } = require ('../dist/management-store');
 const { BackupService } = require ('../dist/backup-runtime');
 const { StateStore } = require ('../dist/state-store');
 
-const definition = extra => backupSchema.parse ({ id: 'web', name: 'Local array', sourceId: 'web-files', sourceName: 'Web', mode: 'local',
+const definition = extra => ({ id: 'web', name: 'Local array', sourceId: 'web-files', sourceName: 'Web', mode: 'local',
     repository: '/backup/web', sources: ['/srv'], index: false, enabled: true, schedule: { timezone: 'UTC', times: ['03:00'] }, ...extra });
 async function sandbox (t, backups = [definition ()]) {
     const dir = await fs.mkdtemp (path.join (os.tmpdir (), 'borg-jobs-'));
     t.after (() => fs.rm (dir, { recursive: true, force: true }));
     const store = await ManagementStore.open (path.join (dir, 'etc'));
-    await store.update (draft => { draft.backups.push (...backups); });
+    await seed (store, { backups });
     const states = [];
     const open = async () => { const state = await StateStore.open (path.join (dir, 'var')); states.push (state); return state; };
     t.after (() => { for (const state of states) state.close (); });
@@ -56,7 +56,7 @@ test ('the run journal is imported once, its slots stay claimed and active runs 
 test ('runs persist across a restart, and active backups and restores become interrupted', async t => {
     const { store, open } = await sandbox (t);
     const state = await open ();
-    const service = new BackupService (store, state, async (_backup, _credential, _run, _signal, { record }) => { record ({ files: 2, deduplicatedBytes: 10 }); return 0; });
+    const service = new BackupService (store, state, async (_plan, _run, _signal, { record }) => { record ({ files: 2, deduplicatedBytes: 10 }); return 0; });
     const finished = service.enqueue ('web');
     await service.idle ();
     state.putJob (job ({ state: 'running', kind: 'initialize', queuedAt: '2026-12-03T01:00:00.000Z' }));
@@ -68,8 +68,8 @@ test ('runs persist across a restart, and active backups and restores become int
     const saved = restarted.runs ().find (run => run.id === finished.id);
     assert.equal (saved.state, 'done');
     assert.deepEqual (saved.statistics, { files: 2, deduplicatedBytes: 10 });
-    assert.equal (saved.backupId, 'web');
-    const initialization = restarted.runs ().find (run => run.action === 'initialize');
+    assert.equal (saved.destinationId, 'web');
+    const initialization = restarted.runs ().find (run => run.kind === 'initialize');
     assert.equal (initialization.state, 'interrupted');
     assert.ok (initialization.finishedAt);
     const restore = reopened.jobByHandle ('abcd1234');
@@ -131,8 +131,9 @@ test ('a missed slot within catchUpHours runs once as a catch-up after a restart
     const { store, open } = await sandbox (t, [definition ({ schedule: { timezone: 'UTC', times: ['03:00'], catchUpHours: 6 } }),
         definition ({ id: 'mail', name: 'Mail', sourceId: 'mail', sourceName: 'Mail', repository: '/backup/mail', schedule: { timezone: 'UTC', times: ['03:00'], catchUpHours: 1 } })]);
     const calls = [];
-    const execute = async (backup, _credential, run) => { calls.push ([backup.id, run.origin]); return 0; };
-    let state = await open ();
+    let state;
+    const execute = async (plan, run) => { calls.push ([plan.destination.id, state.job (run.id).origin]); return 0; };
+    state = await open ();
     new BackupService (store, state, execute).tick (new Date ('2026-12-02T12:00:00Z'));
     state.close ();
     // Restart two hours after the 03:00 slot of December 4th.
@@ -231,4 +232,56 @@ test ('an older state.db is migrated in place and a newer one is refused', async
     migrated.setMeta ('schema_version', String (version + 1));
     migrated.close ();
     await assert.rejects (open (), /schema version \d+; this server supports up to version \d+/);
+});
+
+test ('external destinations refresh their index on schedule, as index jobs without an archive', async t => {
+    const { store, open } = await sandbox (t, []);
+    const { migrateDocument } = require ('../dist/management-migrate');
+    const external = migrateDocument (undefined, { data: [{ file: 'data/legacy-data-tree.bin', restore: '/restore', enable: true }], borg_repo: '/backup/legacy' }).document;
+    await store.update (draft => {
+        draft.repositories = external.repositories;
+        draft.sources = external.sources;
+        draft.sources[0].destinations[0].enabled = true;
+        draft.sources[0].destinations[0].schedule = { timezone: 'UTC', times: ['03:00'] };
+    });
+    const state = await open ();
+    const plans = [];
+    let release;
+    const gate = new Promise (resolve => { release = resolve; });
+    const service = new BackupService (store, state, async (plan) => { plans.push (plan); await gate; return 0; });
+    service.tick (new Date ('2026-12-04T03:00:05Z'));
+    assert.equal (service.busy ('legacy'), true);
+    assert.throws (() => service.enqueue ('legacy'), /already queued or running/);
+    release ();
+    await service.idle ();
+    assert.deepEqual (plans.map (plan => [plan.kind, plan.destination.id, plan.destination.origin.type, plan.destination.indexFile, plan.destination.repository.location]),
+        [['index', 'legacy', 'external', 'data/legacy-data-tree.bin', '/backup/legacy']]);
+    const [refresh] = service.runs ();
+    assert.deepEqual ([refresh.kind, refresh.destinationId, refresh.archive, refresh.state, refresh.message, refresh.origin],
+        ['index', 'legacy', undefined, 'done', 'Restore index refreshed', 'scheduled']);
+    // Missed slots of an external destination are index jobs too.
+    service.tick (new Date ('2026-12-06T10:00:00Z'));
+    const skipped = service.runs ().filter (run => run.state === 'skipped');
+    assert.ok (skipped.length > 0 && skipped.every (run => run.kind === 'index'));
+    // Without an index there is nothing to refresh.
+    await store.update (draft => { draft.sources[0].destinations[0].index = false; });
+    assert.throws (() => service.enqueue ('legacy'), error => error.status === 409 && /keeps no restore index/.test (error.message));
+    const before = service.runs ().length;
+    service.tick (new Date ('2026-12-07T03:00:05Z'));
+    assert.equal (service.runs ().length, before);
+});
+
+test ('the service records the Borg repository ID once and keeps a recorded one', async t => {
+    const { store, open } = await sandbox (t);
+    const state = await open ();
+    const reported = ['a'.repeat (64), 'b'.repeat (64)];
+    const service = new BackupService (store, state, async (_plan, _run, _signal, { recordBorgId }) => { recordBorgId (reported.shift ()); return 0; });
+    service.enqueue ('web');
+    await service.idle ();
+    assert.equal (store.snapshot ().repositories[0].borgId, 'a'.repeat (64));
+    assert.equal (store.snapshot ().repositories[0].revision, 2);
+    // The engine only reports an ID when none was recorded; even if it did, the recorded one stays.
+    service.enqueue ('web');
+    await service.idle ();
+    assert.equal (store.snapshot ().repositories[0].borgId, 'a'.repeat (64));
 });
