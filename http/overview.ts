@@ -95,7 +95,8 @@ export function overviewRoutes ({ access, config, locks, maintenance, service, s
                 attention.push ({ level: 'warning', kind: 'stale', message: label + ': no successful run for ' + String (hours) + ' hours',
                     detail: success?.finishedAt ? 'Last success ' + success.finishedAt : 'No successful run since it was added', target, actions: canRun ? ['run'] : [] });
             }
-            const jobs = recent.get (plan.id) ?? [];
+            // Runs into another repository say nothing about the current one (rows without one recorded count).
+            const jobs = (recent.get (plan.id) ?? []).filter (job => job.details?.repository === undefined || job.details.repository === plan.repository.id);
             const tree = trees.get (plan.id);
             return {
                 id: plan.id, name: plan.name, kind: plan.origin.type === 'external' ? 'index' : 'backup',
@@ -149,7 +150,9 @@ function repositoryAttention (document: ManagementDocument, health: Map<string, 
             items.push ({ level: 'error', kind: 'failed', message: label + ': the last compaction failed', detail: compaction.message, target: { ...target, jobId: compaction.id }, actions: ['log'] });
         }
         if (state.checkFailed) {
-            items.push ({ level: 'error', kind: 'check-failed', message: label + ': the last check failed', detail: 'Checked ' + String (status.lastCheckAt) + '; see the log',
+            const incomplete = status.lastCheckResult === 'incomplete';
+            items.push ({ level: 'error', kind: 'check-failed', message: label + (incomplete ? ': the last check did not complete' : ': the last check failed'),
+                detail: (incomplete ? 'Timed out or interrupted ' : 'Checked ') + String (status.lastCheckAt) + '; see the log',
                 target: status.lastCheckJob ? { ...target, jobId: status.lastCheckJob } : target, actions: ['check', 'log'] });
         }
         if (state.checkOverdue) {
@@ -177,7 +180,7 @@ function repositories (document: ManagementDocument, locks: RepositoryLocks, sto
             maintenance: repository.maintenance, keyExportedAt: repository.keyExportedAt,
             lastCheckAt: status.lastCheckAt ?? null, lastCheckResult: status.lastCheckResult ?? null, lastCheckJob: status.lastCheckJob ?? null,
             sizeBytes: status.sizeBytes ?? null, sizeAt: status.sizeAt ?? null,
-            freeBytes: space?.freeBytes ?? null, totalBytes: space?.totalBytes ?? null, spaceAt: space?.at ?? null,
+            freeBytes: space?.freeBytes ?? null, totalBytes: space?.totalBytes ?? null, spaceAt: space?.at ?? null, spaceOutdated: space?.outdated === true,
             destinations: document.sources.flatMap (source => source.destinations.filter (item => item.repository === repository.id).map (item => ({ id: item.id, sourceId: source.id }))),
             lock: { holders: lock.holders.map (party => party.owner), waiting: lock.waiting.map (party => party.owner) } };
     });

@@ -122,8 +122,13 @@ test ('every route checks the access level of the source', { timeout: 60000 }, a
     assert.deepEqual (await statuses (call, '/api/restore/web-local', 'POST', restore), [403, 403, 200, 200, 200]);
     await restores.idle ();
     assert.deepEqual (await statuses (call, '/api/restore/mail-local', 'POST', restore), [403, 403, 403, 403, 404]);
-    // Downloads need restore, too; the repository does not exist, so Borg fails before sending anything.
-    assert.deepEqual (await statuses (call, '/api/restore/web-local/tar', 'POST', restore), [403, 403, 500, 500, 500]);
+    // Downloads need restore, too: only then is a download link issued.
+    assert.deepEqual (await statuses (call, '/api/restore/web-local/tar', 'POST', restore), [403, 403, 200, 200, 200]);
+    for (const level of LEVELS.slice (2)) {
+        const { url } = await (await call (level, '/api/restore/web-local/tar', 'POST', restore)).json ();
+        // The repository does not exist, so Borg fails before sending anything.
+        assert.equal ((await call (level, url)).status, 500);
+    }
     // Running and cancelling backups needs operate.
     assert.deepEqual (await statuses (call, '/api/destinations/web-local/run', 'POST', {}), [403, 403, 403, 202, 409]);
     const running = state.activeJobs (['backup'])[0];
@@ -192,7 +197,7 @@ test ('every route checks the access level of the source', { timeout: 60000 }, a
 
 test ('the overview shows each destination\'s state, 30 days, what needs attention and the latest restores', { timeout: 60000 }, async t => {
     const { call, state, store } = await fixture (t);
-    state.firstSeen ('web-local', new Date ('2026-11-01T00:00:00Z'));
+    state.observeDestination ('web-local', 'schedule', 'web-repo', new Date ('2026-11-01T00:00:00Z'));
     const success = job ({ queuedAt: '2026-12-02T03:00:00.000Z', finishedAt: '2026-12-02T03:10:00.000Z', statistics: { originalBytes: 1000, files: 3 } });
     const failure = job ({ queuedAt: '2026-12-03T03:00:00.000Z', state: 'error', message: 'Backup operation failed; see log', exitCode: 2 });
     const missed = job ({ queuedAt: '2026-12-04T03:00:00.000Z', state: 'skipped', message: 'Missed: the server was not running at 03:00 (UTC)', startedAt: undefined });

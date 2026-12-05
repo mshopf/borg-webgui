@@ -94,7 +94,7 @@ export function metricsRoutes ({ access, config, maintenance, state, store, cloc
             metrics.family (repository + 'size_bytes', 'Deduplicated size of all archives, as reported by the last backup.');
             metrics.family (repository + 'free_bytes', 'Free space of the file system of a local repository.');
             metrics.family (repository + 'last_check_timestamp_seconds', 'End of the last check.');
-            metrics.family (repository + 'last_check_result', 'Result of the last check: 0 passed, 2 failed or found problems.');
+            metrics.family (repository + 'last_check_result', 'Result of the last check: 0 passed, 2 failed, found problems, timed out or was interrupted.');
             for (const item of document.repositories) {
                 const labels = { repository: item.id };
                 const { status, space } = maintenance.health (item, now);
@@ -104,7 +104,7 @@ export function metricsRoutes ({ access, config, maintenance, state, store, cloc
                 metrics.sample (repository + 'last_check_result', labels, status.lastCheckResult === undefined ? undefined : status.lastCheckResult === 'ok' ? 0 : 2);
             }
         }
-        const active = state.activeJobs ([...SERVICE_KINDS, 'restore']);
+        const active = state.activeJobs ([...SERVICE_KINDS, 'restore', 'download']);
         metrics.family ('borg_webgui_jobs_running', 'Jobs running now.');
         metrics.family ('borg_webgui_jobs_waiting', 'Jobs queued or waiting for their repository.');
         metrics.sample ('borg_webgui_jobs_running', {}, active.filter (job => job.state === 'running').length);

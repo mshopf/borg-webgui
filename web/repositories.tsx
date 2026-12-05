@@ -20,7 +20,7 @@ function activeCheck (jobs: Iterable<Job>, repository: string): Job | undefined 
     return undefined;
 }
 const lower = (text: string) => text.charAt (0).toLowerCase () + text.slice (1);
-/** When the repository was last checked: plain when fine, a warning when overdue, a failure when the check failed. */
+/** When the repository was last checked: plain when fine, a warning when overdue, a failure when the check failed or did not complete. */
 export function LastCheck ({ repository, overdue, now }: { repository?: OverviewRepository; overdue: boolean; now: number }) {
     const store = useStore ();
     if (repository && activeCheck (store.jobs.values (), repository.id)) return <StatusLabel tone="run">Checking</StatusLabel>;
@@ -28,6 +28,7 @@ export function LastCheck ({ repository, overdue, now }: { repository?: Overview
     if (!at) return overdue ? <StatusLabel tone="warn">Never</StatusLabel> : <span class="faint">Never</span>;
     const date = new Date (at), text = ago (date, new Date (now));
     if (repository.lastCheckResult === 'failed') return <StatusLabel tone="fail" title={dateTime (date)}>Failed {lower (text)}</StatusLabel>;
+    if (repository.lastCheckResult === 'incomplete') return <StatusLabel tone="fail" title={dateTime (date)}>Incomplete {lower (text)}</StatusLabel>;
     return overdue ? <StatusLabel tone="warn" title={dateTime (date)}>{text}</StatusLabel> : <span title={dateTime (date)}>{text}</span>;
 }
 /** Free space of a local repository's file system, with a bar of the used part. */
@@ -152,7 +153,7 @@ function RepositoryEditor ({ config, saved, onClose }: { config: AdminConfig; sa
     };
     return (
         <div class="edg">
-            {editing.stale && <><span /><Notice tone="warn" action={<button type="button" class="btn s" onClick={editing.reload}>Reload</button>}>{CONFLICT}</Notice></>}
+            {editing.stale && <><span /><Notice tone="warn" action={<button type="button" class="btn s" disabled={editing.busy} onClick={() => { void editing.reload (); }}>Reload</button>}>{CONFLICT}</Notice></>}
             {(editing.error ?? error) && <><span /><Notice>{editing.error ?? error}</Notice></>}
             <span>Name</span>
             <div class="line"><input class="input" aria-label="Repository name" value={draft.name} maxLength={120} onInput={event => {
@@ -213,14 +214,14 @@ function RepositoryEditor ({ config, saved, onClose }: { config: AdminConfig; sa
             </>}
             <span />
             <div class="line">
-                <button type="button" class="btn s primary" disabled={editing.busy || (base !== undefined && editing.changed === 0)} onClick={() => { void editing.save (); }}>Save repository</button>
+                <button type="button" class="btn s primary" disabled={editing.busy || editing.stale || (base !== undefined && editing.changed === 0)} onClick={() => { void editing.save (); }}>Save repository</button>
                 <button type="button" class="btn s" onClick={onClose}>{base && editing.changed === 0 ? 'Close' : 'Cancel'}</button>
                 {base && <>
                     <button type="button" class="btn s" disabled={!credential?.hasPassphrase || editing.changed > 0} onClick={() => { void initialize (); }}
                         title={credential?.hasPassphrase ? 'borg init --encryption repokey-blake2' : 'Needs a credential with a passphrase'}>Initialize</button>
                     {job && <a href={formatRoute ({ view: 'jobs', id: job.id })}>Initialization queued</a>}
                     {deleting
-                        ? <><span class="hint">Delete {base.name}? The repository itself stays.</span><button type="button" class="btn s danger" onClick={() => { void editing.remove ().then (done => { if (done) onClose (); }); }}>Delete repository</button></>
+                        ? <><span class="hint">Delete {base.name}? The repository itself stays.</span><button type="button" class="btn s danger" disabled={editing.busy || editing.stale} onClick={() => { void editing.remove ().then (done => { if (done) onClose (); }); }}>Delete repository</button></>
                         : <button type="button" class="btn s ghost danger" disabled={used.length > 0} title={used.length ? 'Used by ' + used.join (', ') : undefined} onClick={() => { setDeleting (true); }}>Delete repository</button>}
                 </>}
             </div>
@@ -279,7 +280,7 @@ function CredentialEditor ({ config, saved, onClose }: { config: AdminConfig; sa
     const used = base ? credentialUsers (config, base.id) : [];
     return (
         <div class="edg">
-            {editing.stale && <><span /><Notice tone="warn" action={<button type="button" class="btn s" onClick={editing.reload}>Reload</button>}>{CONFLICT}</Notice></>}
+            {editing.stale && <><span /><Notice tone="warn" action={<button type="button" class="btn s" disabled={editing.busy} onClick={() => { void editing.reload (); }}>Reload</button>}>{CONFLICT}</Notice></>}
             {editing.error && <><span /><Notice>{editing.error}</Notice></>}
             <span>Name</span>
             <div class="line"><input class="input" aria-label="Credential name" value={draft.name} maxLength={120} onInput={event => {
@@ -307,10 +308,10 @@ function CredentialEditor ({ config, saved, onClose }: { config: AdminConfig; sa
                 }} /></div>
             <span />
             <div class="line">
-                <button type="button" class="btn s primary" disabled={editing.busy || (base !== undefined && editing.changed === 0)} onClick={() => { void editing.save (); }}>Save credential</button>
+                <button type="button" class="btn s primary" disabled={editing.busy || editing.stale || (base !== undefined && editing.changed === 0)} onClick={() => { void editing.save (); }}>Save credential</button>
                 <button type="button" class="btn s" onClick={onClose}>{base && editing.changed === 0 ? 'Close' : 'Cancel'}</button>
                 {base && (deleting
-                    ? <><span class="hint">Delete {base.name} and its stored passphrase?</span><button type="button" class="btn s danger" onClick={() => { void editing.remove ().then (done => { if (done) onClose (); }); }}>Delete credential</button></>
+                    ? <><span class="hint">Delete {base.name} and its stored passphrase?</span><button type="button" class="btn s danger" disabled={editing.busy || editing.stale} onClick={() => { void editing.remove ().then (done => { if (done) onClose (); }); }}>Delete credential</button></>
                     : <button type="button" class="btn s ghost danger" disabled={used.length > 0} title={used.length ? 'Used by ' + used.join (', ') : undefined} onClick={() => { setDeleting (true); }}>Delete credential</button>)}
             </div>
         </div>

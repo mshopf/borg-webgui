@@ -20,11 +20,11 @@ export interface Editing<T> {
     busy: boolean;
     error?: string;
     update: (change: (draft: T) => T) => void;
-    /** Saves the draft (`payload` turns it into what the API takes); returns the stored object. */
+    /** Saves the draft (`payload` turns it into what the API takes); returns the stored object. Not while stale. */
     save: () => Promise<T | undefined>;
     remove: () => Promise<boolean>;
-    /** Drops the draft for the stored object as it is now. */
-    reload: () => void;
+    /** Drops the draft for the object as the server stores it now; keeps it when that cannot be read. */
+    reload: () => Promise<void>;
 }
 
 export function useEditing<K extends Collection> (collection: K, config: AdminConfig, saved: AdminConfig[K][number] | undefined, fresh: () => AdminConfig[K][number],
@@ -53,6 +53,8 @@ export function useEditing<K extends Collection> (collection: K, config: AdminCo
         base, draft, changed, stale, busy, error,
         update: change => { setDraft (current => change (current)); },
         save: async () => {
+            // The revision read is outdated: saving would only be refused.
+            if (stale) return undefined;
             setBusy (true);
             setError (undefined);
             try {
@@ -70,7 +72,7 @@ export function useEditing<K extends Collection> (collection: K, config: AdminCo
             } finally { setBusy (false); }
         },
         remove: async () => {
-            if (!base) return false;
+            if (!base || stale) return false;
             setBusy (true);
             setError (undefined);
             try {
@@ -82,11 +84,18 @@ export function useEditing<K extends Collection> (collection: K, config: AdminCo
                 return false;
             } finally { setBusy (false); }
         },
-        reload: () => {
-            const current = base && find (base.id);
-            if (current) { setBase (current); setDraft (structuredClone (current)); }
-            setStale (false);
-            setError (undefined);
+        reload: async () => {
+            setBusy (true);
+            try {
+                await store.refreshConfig (stored => {
+                    const current = base && (stored[collection] as T[]).find (item => item.id === base.id);
+                    if (current) { setBase (current); setDraft (structuredClone (current)); }
+                    setStale (false);
+                    setError (undefined);
+                });
+            } catch (reason) {
+                setError ('Not reloaded: ' + errorText (reason));
+            } finally { setBusy (false); }
         }
     };
 }

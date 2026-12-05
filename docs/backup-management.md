@@ -30,6 +30,7 @@ The primary files, relative to the server's working directory, are:
 | `etc/secrets/webhook-token`, `etc/secrets/metrics-token` | Bearer tokens of the notification webhook and of `/metrics` |
 | `etc/management.v1.json`, `etc/server.v1.json` | The originals of a migrated configuration |
 | `var/state.db` | SQLite database: jobs (backups, index refreshes, repository initializations, checks and compactions, restores), scheduled-slot records, repository sizes and check results, what notifications reported, the audit log and web sessions |
+| `var/server.pid` | Process ID of the running server; a second server in the same directory refuses to start (the file of a server that died is taken over) |
 | `log/backups/JOB_ID.log` | Readable Borg/SSH output (one progress summary a minute) and JSON statistics, with the passphrase redacted |
 | `log/HANDLE.log` | Output of a restore request (`borg extract --list`) |
 | `data/managed/ID-data-tree.bin` | Restore index of a destination (`TREE.repository.json` binds it to its repository) |
@@ -38,17 +39,29 @@ The primary files, relative to the server's working directory, are:
 it and must be kept (or backed up) together with it. Stop the server before
 copying the files, or use `sqlite3 var/state.db ".backup copy.db"`. Earlier versions
 kept runs in `var/backup-state.json`; it is imported on the first start and renamed
-to `var/backup-state.json.migrated`, which can be deleted afterwards. Jobs,
-slot records and audit entries older than `job_history_days` in `server.json`
-(default 400) are removed; log files stay on disk.
+to `var/backup-state.json.migrated`, which can be deleted afterwards. Jobs that
+finished more than `job_history_days` (`server.json`, default 400) ago and older audit
+entries are removed, together with the logs of removed restores (so that a later
+restore with the same handle starts with an empty log); other log files stay on disk.
+What health is computed from stays: per destination (and repository), repository and
+source the newest job, the newest finished one, the newest success and the newest
+outcome that is not a user's cancellation. Restores of a source with `keepDays` stay
+until the cleanup handled their folder. Records of scheduled slots, which keep a slot
+from running twice, are kept for 60 days or `job_history_days`, whichever is longer.
 
 Configuration and state files are written as mode `0600`; newly created private
 directories use `0700`. Management saves are serialized, validated, and replaced
 atomically. Every source, repository, credential and user has its own revision: a
 save names the revision it read, so a stale edit gets a conflict instead of silently
 losing another administrator's change, while edits of different objects never
-conflict. Passphrases are plaintext secrets in `etc/secrets`; they are never returned
-by the API, written to logs or recorded in the audit log. Back up `etc` securely.
+conflict. A deleted object's revisions are not reused: `revisionFloor` in
+`management.json` keeps the highest revision of any removed object, and a new object
+starts above it. Passphrases are plaintext secrets in `etc/secrets`; they are never returned
+by the API, written to logs or recorded in the audit log. A save writes new secret files
+before the document and removes deleted ones after it; when the document cannot be
+written, the secrets are put back. Secret files of a save interrupted by a crash
+(`credential-ID` without a credential, temporary files) are removed at the next start.
+Back up `etc` securely.
 
 Set `BORG_WEBGUI_CONFIG_DIR` to use another directory for `server.json`,
 `management.json` and `secrets`. The working directory still determines `var`, `log`,
@@ -63,15 +76,19 @@ backup listings, and logs require authentication and are filtered by permissions
 ### Sign-in and sessions
 
 The web UI (`/`) shows its sign-in view whenever the server has no session for the
-browser and continues where it was afterwards; `/?next=PATH` returns to `PATH` after
-signing in. **Sign out** is in the user menu at the top right.
+browser and continues where it was afterwards; `/?next=PATH` returns to `PATH` (a path on
+this server) after signing in. **Sign out** is in the user menu at the top right.
 A sign-in creates a session: the browser receives the cookie `borg_session`
 (`HttpOnly`, `SameSite=Strict`, `Path=/`, and `Secure` when served over HTTPS), and
 `var/state.db` stores only a SHA-256 hash of it with the user, times, client address
 and user agent. A session ends after `session_idle_minutes` without a request
 (default 480) and at the latest `session_max_days` after sign-in (default 7); the
 cookie itself lasts until the browser is closed. Disabling or deleting a user ends
-all of their sessions; a new password ends the user's other sessions.
+all of their sessions; a new password ends the user's other sessions. Each session is
+bound to a fingerprint of the password hash it was started with, so a changed password
+ends old sessions even if the server stopped before deleting them; sessions from
+before this binding existed end once, after the upgrade. Open event and log streams
+check the session, the account and the access level again before they send anything.
 
 Scripts keep using HTTP Basic authentication on every request
 (`curl -u user:password https://host/api/status`). A successful Basic verification is
@@ -82,10 +99,14 @@ never shows its own Basic-auth dialog.
 Failed sign-ins, by form or Basic authentication, are counted per user name and per
 client address in memory. From the fifth failure on, the next attempt must wait
 1, 2, 4, … seconds (at most a minute); earlier attempts get `429` with
-`Retry-After` without checking the password. `login_lockout_failures` failures
-(default 10) lock the user for `login_lockout_minutes` (default 15), also for the
-correct password and for scripts. Counters are forgotten after a restart or when
-no failure happened for the lockout period.
+`Retry-After` without checking the password. Attempts still being checked count as
+failures, so parallel requests cannot get past the delay. `login_lockout_failures`
+failures (default 10) lock the user for `login_lockout_minutes` (default 15), also for
+the correct password and for scripts. Counters are forgotten after a restart or when
+no failure happened for the lockout period. At most four passwords are checked at
+once (Argon2 takes 64 MiB each) and 32 more wait; further sign-ins get `429`. A
+password changed or an account disabled while its password is being checked wins:
+the attempt fails.
 
 | API | Purpose |
 | --- | --- |
@@ -110,7 +131,10 @@ the older `X-Borg-Admin: 1` is still accepted.
   ID is the archive prefix (`ID-YYYY-MM-DD-hhmmss`) and the name of its restore index;
   to change it, add a new destination. Destination IDs are unique, and none may be
   another's prefix followed by `-`, so that a prune never matches another
-  destination's archives. Two destinations of one source use different repositories.
+  destination's archives. Two destinations of one source use different repositories
+  (compared by their normalized location). A destination ID that still has job history
+  of another source cannot be added (`409`), so that history never appears under the
+  wrong source; it can be reused once that history is older than `job_history_days`.
 - A **repository** is a Borg repository (`location`: a path, relative to the server's
   working directory, or a Borg SSH address) with an optional credential and
   maintenance settings (scheduled checks, compaction; see
@@ -223,31 +247,40 @@ Repository jobs run at the **maintenance time**, `maintenance_time` in `server.j
 They run one at a time, beside backups, and wait for the repository like any other job
 (an exclusive lock, so a backup into the same repository waits for them and vice versa).
 A maintenance time missed while the server was not running is not caught up; the jobs
-run at the next one.
+run at the next one. Each job claims the maintenance time together with its insertion
+(per repository and action, or per source for cleanups), so one that could not be queued
+is tried again within that minute, and none runs twice.
 
 - **Checks**: with `maintenance.checkEveryDays` (0 = off), `borg check` runs once that
-  many calendar days passed since the last check started; `verifyData` adds
+  many calendar days passed since the last check's `borg check` started (not since it was
+  queued, as it may have waited for the repository); `verifyData` adds
   `--verify-data` (reads and decrypts every chunk: slow, but it finds corrupted data).
   Borg reports problems it found with exit code 1; such a check fails ("Repository check
   found problems; see log"). **Run check** (`POST /api/admin/repositories/ID/check`) starts
   one now (in the repository's editor, or from the overview's attention list). The result
   is recorded per repository (`lastCheckAt`, `lastCheckResult` in the overview, **Last
-  check** in Repositories) and counts as the last check for the schedule. Checks time out after 7
-  days.
+  check** in Repositories) and counts as the last check for the schedule; the job and the
+  result are saved together. Checks time out after 7 days. A check that timed out or was
+  interrupted (by a shutdown or a crash) leaves `lastCheckResult: "incomplete"`, which
+  needs attention like a failed check until a check passes.
 - **Compaction**: `maintenance.compact: "weekly"` runs `borg compact` at the maintenance
   time on Sundays.
 - **Size**: every backup records the repository's deduplicated size (`unique_csize` of
   `borg create --json`).
 - **Free space**: the free space of the file system holding a local repository is read
-  every 10 minutes (remote repositories have none).
+  every 10 minutes (remote repositories have none), each location on its own and for at
+  most 10 seconds, so a hung mount delays nothing else. When a reading fails, the last one
+  stays (marked outdated in the overview): low disk space stays reported until a reading
+  shows enough space again.
 - **Key export**: **Export key** (`POST /api/admin/repositories/ID/key-export`) downloads
   the output of `borg key export` as `ID.key` and records `keyExportedAt` (audited as
   `repository.key-export`). For `repokey` repositories the key is still protected by the
   passphrase; keep both, separately.
 
-The overview shows administrators what needs attention: a failed check, a check overdue
-by more than a day (`checkEveryDays` + 1 days since the last check, or since checks were
-enabled), less than `low_disk_percent` (`server.json`, default 10; 0 = off) free space,
+The overview shows administrators what needs attention: a failed or incomplete check, a
+check overdue by more than a day (`checkEveryDays` + 1 days since the last check, or since
+checks were enabled; it stays overdue until a check's `borg check` actually started, not
+while the check is queued or waiting), less than `low_disk_percent` (`server.json`, default 10; 0 = off) free space,
 and an encrypted repository (its credential has a passphrase) whose key was never
 exported. Changing a repository's location starts afresh: its recorded size, check
 result and key export belong to the old location.
@@ -268,9 +301,13 @@ Notifications report changes: the first failure of a destination, not every fail
 its recovery when a run succeeds again; a destination that becomes stale; a missed or
 skipped slot; warnings (when enabled); a failed compaction; a check that fails or
 becomes overdue; low disk space; each with a message when it is over. A condition gets
-at most one message an hour; what changed within that hour is sent when it is over, if
-it still holds. Conditions are evaluated after every finished job and once a minute, and
-what was reported is kept in `var/state.db`, so restarts do not repeat messages.
+at most one message an hour, counted from when it was sent (a slow channel delays the
+next one); what changed within that hour is sent when it is over, if it still holds, and
+a message that waited behind slow deliveries is dropped if its condition ended meanwhile.
+Conditions are evaluated after every finished job and once a minute. A message counts as
+reported only once a delivery reached a channel; this is kept in `var/state.db`, so a
+restart sends what was still due and does not repeat delivered messages (a crash during a
+delivery may repeat that one).
 Problems that existed before a channel was configured are not reported later.
 Deliveries that fail are logged and appear in the audit log (`notification.failed`);
 they never stop a job. `stale_hours` of `server.json` is the default for the stale hours
@@ -345,9 +382,11 @@ Server-Sent-Events stream, `GET /api/events` (cookie or Basic authentication):
 
 Permissions are checked for every event, with the user's current access levels. A
 comment line every 25 seconds keeps proxies from closing the stream; the stream
-ends when its session ends. After a reconnect the UI reloads its data, and it
-refreshes it every five minutes in case anything was missed; a change of the user's
-own account reloads what the user may see. A reverse proxy must
+ends when its session ends. After a reconnect the UI reloads its data together with
+the session, and it refreshes it every five minutes in case anything was missed; when
+the user's access changed, it drops what it loaded under the old access (jobs, the
+configuration) and shows only what the user may use now. Events that arrive while
+data loads are applied again after it, so an older answer never undoes them. A reverse proxy must
 not buffer these responses (they carry `X-Accel-Buffering: no` for nginx).
 
 ### Progress and stages
@@ -367,7 +406,7 @@ deduplicatedBytes, path, updatedAt, expectedFiles?, percent? }`. `expectedFiles`
 the file count of the destination's last successful backup and `percent` is
 `files / expectedFiles`, at most 99 — an estimate, not a promise. It is sent as a
 `progress` event (at most once a second), included in the run while it is active,
-and saved to the job every 30 seconds. Lock timeouts are recognized by Borg's
+and saved to the job every 30 seconds (also when no newer sample follows). Lock timeouts are recognized by Borg's
 `msgid` `LockTimeout` (plain text as a fallback).
 
 Each run records its `stages` (`{ name, startedAt, finishedAt, exitCode }`):
@@ -381,14 +420,15 @@ tab; the overview shows the percentage.
 ### Restores: downloads and cleanup
 
 Besides a restore into the restore directory, a selection can be **downloaded as a
-`.tar` file** (`POST /api/restore/DESTINATION/tar`): `borg export-tar` streams it to the
-browser with the same selection rules, while a shared lock keeps backups from changing
+`.tar` file** (`POST /api/restore/DESTINATION/tar` answers a one-time link that the
+browser opens and saves itself): `borg export-tar` streams it with the same selection
+rules, while a shared lock keeps backups from changing
 the repository meanwhile. When the repository stays busy for 30 seconds (a backup or
 check, or a program outside this server holding Borg's lock), the download is refused
 with the reason, and a restore is the alternative: it waits for the repository. Each
 download is a job (the requester, the selection, the bytes sent) and audited.
 `download_max_bytes` in `server.json` limits downloads by the size the browser
-estimates for the selection; `0` turns downloads off. Downloads hold their lock and Borg
+estimates for the selection and by the bytes actually sent; `0` turns downloads off. Downloads hold their lock and Borg
 process while the browser receives the file; closing the browser or cancelling the job
 ends them.
 
@@ -397,11 +437,21 @@ source editor), a daily **cleanup** job at the
 maintenance time removes the folders of that source's restores that finished more than
 `keepDays` ago. It only removes folders that restore jobs created (as recorded in
 `var/state.db`): `…/ARCHIVE/USER-HANDLE` of each restore, and the archive folder when
-nothing else is left in it; anything else in the restore directory stays, and symlinks
-are not followed. What was removed is listed in the job and the audit log
-(`restore.cleanup`). Restores older than `job_history_days` are no longer known, so their
-folders are not removed; keep `keepDays` below it. The example script in the README
-(`find … -delete`) is not needed for sources with `keepDays`.
+nothing else is left in it; anything else in the restore directory stays. A folder is
+only removed when it lies below the source's current restore directory and every folder
+on the way is a real directory, not a symbolic link. What was removed is listed in the job and the audit log
+(`restore.cleanup`). Restores of such a source are kept in the job history until the
+cleanup handled their folder, even beyond `job_history_days`. The example script in the
+README (`find … -delete`) is not needed for sources with `keepDays`.
+
+Restores run as root. Borg extracts into a folder that only root can enter (`0700`);
+afterwards the server removes setuid and setgid bits of regular files and deletes device
+nodes, FIFOs and sockets, without following symbolic links, lists each change in the
+restore log, and only then gives the folder its normal mode. File capabilities
+(`security.capability`) and other extended attributes are restored as Borg stored them,
+so mount the restore directory `nosuid,nodev` (with `nosuid`, the kernel ignores file
+capabilities, too). A restore is refused when its folder would not lie below the
+source's restore directory, or when a folder on the way is a symbolic link.
 
 ## Remote/pull mode
 
@@ -445,7 +495,11 @@ Each destination contains a frequency (`daily`, selected weekdays, or selected
 month days), one or more exact 24-hour `HH:MM` times, and an IANA timezone. The
 initial time is `03:00` in the server's timezone. The UI displays the next run in
 the viewer's local timezone. Weekly day numbers are Monday=1 through Sunday=7.
-Month days that do not exist in a particular month are skipped.
+Month days that do not exist in a particular month are skipped. A timezone must be
+known to both the scheduler and the browser; a destination whose schedule cannot be
+computed anyway (a document written by an older version) is logged and skipped, and
+the others run as usual. Disabled destinations, and external destinations without a
+restore index, have no next run and are never stale.
 
 The scheduler checks every ten seconds. It records each slot before queuing the
 run, so a normal process restart in that minute does not repeat it. Repeated DST
@@ -454,8 +508,11 @@ Every slot leaves a record in the run history:
 
 - A slot that was due while the server was not running appears as **Skipped**,
   "Missed: the server was not running at 03:00 (Europe/Berlin)". The server looks
-  back at most seven days and never before it first saw the destination, so an
-  upgrade or a long outage does not produce a flood of records.
+  back at most seven days, never before it first saw the destination and never
+  before its current schedule took effect (`var/state.db` records when the schedule
+  last changed), so an upgrade, a long outage or a schedule edit does not produce a
+  flood of records or invent slots. When the clock goes back, the server logs it and
+  measures downtime from the new time.
 - A slot that is due while the destination's previous run is still queued or
   running appears as **Skipped**, "Skipped: the previous run was still active".
 - With **Catch-up window** (`catchUpHours` in the schedule, 0–48, default 0), the
@@ -475,7 +532,13 @@ initializations and restores that were queued, waiting or running become
 **Interrupted**; inspect the repository before retrying. The service does not
 break Borg locks or assume that an interrupted archive is complete. A normal
 shutdown (SIGTERM) terminates running Borg processes with the same 60-second grace
-period as a cancellation.
+period as a cancellation; their jobs, and queued ones, end as **Interrupted**, not as
+cancelled.
+
+A backup or index refresh records the repository it was queued for. When a destination
+moves to another repository, its health (last success, failures, stale, the 30-day
+strip, the percent estimate) only counts runs into the new one, and stale counts from
+the move; runs recorded before this version count for any repository.
 
 An index is bound to its repository identity. Changing a repository hides its old
 index immediately, and the next backup rebuilds it from scratch. Reusing a removed
@@ -517,7 +580,11 @@ existed have no saved job and are available only to administrators.
 ### Exclusions
 
 A source's exclusions apply to all its destinations; a destination adds its own
-`extraPatterns`.
+`extraPatterns`. Local sources always exclude this service's configuration directory
+(`etc`, or the directory `BORG_WEBGUI_CONFIG_DIR` names: passphrases, password hashes),
+its state directory `var` (session hashes, the audit log) and the local repositories,
+whether or not the **webgui** template is selected; that template adds the logs,
+restore indexes and restore directories. Back up `etc` separately and securely.
 
 ## Restores
 
@@ -543,8 +610,13 @@ The server migrates once at startup, before it reads `server.json`:
   first destination; `compact` becomes `maintenance.compact: "after-prune"`.
   Grants become levels per source (`run` → operate, `restore` → restore, `browse` →
   browse; the highest wins; `*` stays `*`). Note that levels are cumulative: a user
-  who could only run a backup may now also browse and restore it. Passphrases move
-  to `etc/secrets`. Existing indexes and their repository bindings stay valid.
+  who could only run a backup may now also browse and restore it, and a level applies
+  to every destination of its source. Every destination where a user gains rights is
+  listed in the audit entry (`accessExpansions`: user, source, new level, the old
+  grants per destination, what is added and why) and printed as an `Access widened: …`
+  line by `npm run setup -- migrate` and in the server log; review them after the
+  migration. Passphrases move to `etc/secrets`. Existing indexes and their repository
+  bindings stay valid.
 - The legacy restore trees in `server.json` (`data`, `borg_repo`) become external
   sources, one per tree, named after it, disabled (enable their schedule to let the
   server refresh the index instead of a cron job) and bound to their repository.
@@ -556,7 +628,10 @@ The server migrates once at startup, before it reads `server.json`:
 The originals stay as `etc/management.v1.json` and `etc/server.v1.json`, and the
 audit log has a `config.migrate` entry. `config.js` is no longer evaluated; starting
 with only `config.js` fails with a message naming `npm run setup -- migrate`, which
-converts it (and refuses JavaScript hooks unless `--drop-hooks` is given).
+converts it (and refuses JavaScript hooks unless `--drop-hooks` is given). It
+validates the whole conversion (settings, users, legacy trees) before it writes any
+file; when an earlier attempt stopped after writing `server.json` but before
+`management.json`, running it again still imports the users of `config.js`.
 
 ## Validation
 

@@ -91,6 +91,11 @@ export function managementRouter ({ store, service, access, state, onChanged }: 
             const removed = before.filter (destination => !after.includes (destination));
             const busy = removed.find (destination => service.busy (destination));
             if (busy !== undefined) failure ('Cancel or finish the active run of ' + busy + ' before removing it', 409);
+            // Jobs show under the source that now has their destination: an ID used by another source keeps its history there.
+            for (const destination of after.filter (item => !before.includes (item))) {
+                const other = state.otherSourceOf (destination, id);
+                if (other !== undefined) failure ('Destination ID ' + destination + ' has job history of ' + (other === null ? 'another source' : 'source ' + other) + '; choose another ID', 409);
+            }
             draft.sources = previous ? draft.sources.map (item => item.id === id ? source : item) : [...draft.sources, source];
             // Hooks are commands run as root: every change is recorded, without the commands.
             detail = { created: !previous, destinations: after, added: after.filter (destination => !before.includes (destination)), removed,
@@ -246,7 +251,8 @@ export function managementRouter ({ store, service, access, state, onChanged }: 
             const previous = expectRevision (draft.users, input.user.id, input.revision, 'User');
             const hash = passwordHash ?? previous?.passwordHash;
             if (!hash) failure ('A password is required for new users', 400);
-            const user = userSchema.parse ({ id: input.user.id, enabled: input.user.enabled, admin: input.user.admin, access: input.user.access, passwordHash: hash });
+            const user = userSchema.parse ({ id: input.user.id, createdAt: previous ? previous.createdAt : new Date ().toISOString (), enabled: input.user.enabled,
+                admin: input.user.admin, access: input.user.access, passwordHash: hash });
             draft.users = previous ? draft.users.map (item => item.id === user.id ? user : item) : [...draft.users, user];
             const before = accessList (previous), after = accessList (user);
             // Whether the password changed, never the password or its hash.

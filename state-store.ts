@@ -16,6 +16,19 @@ export const REPOSITORY_KINDS: readonly JobKind[] = ['initialize', 'check', 'com
 /** What happened to a scheduled slot: run, rejected while the previous run was active, missed while stopped, or run late. */
 export type SlotOutcome = 'queued' | 'skipped-busy' | 'missed' | 'caught-up';
 const activeStates: readonly JobState[] = ['queued', 'waiting', 'running'];
+/** Jobs that ran (or were stopped); skipped slots never ran. */
+export const FINISHED_STATES: readonly JobState[] = ['done', 'warning', 'error', 'interrupted', 'cancelled'];
+const FINISHED_SQL = "('done', 'warning', 'error', 'interrupted', 'cancelled')";
+/** A finished job that says how its target is: everything but a cancellation by a user (a timeout counts). */
+const DECISIVE_SQL = `state IN ${FINISHED_SQL} AND NOT (state = 'cancelled' AND substr (message, 1, 9) <> 'Timed out')`;
+/** Jobs without a recorded repository (older rows) count for every repository. */
+const REPOSITORY_SQL = `($repository IS NULL OR json_extract (details, '$.repository') IS NULL OR json_extract (details, '$.repository') = $repository)`;
+/** Why a job ended as interrupted: the server stopped (on shutdown, or found it active at the next start). */
+const RUN_INTERRUPTED = 'Server stopped before this run finished; inspect the repository before retrying';
+export const INTERRUPTED: Record<JobKind, string> = { backup: RUN_INTERRUPTED, index: RUN_INTERRUPTED, initialize: RUN_INTERRUPTED, check: RUN_INTERRUPTED,
+    compact: RUN_INTERRUPTED, restore: 'Server stopped before this restore finished', download: 'Server stopped during this download',
+    cleanup: 'Server stopped before this cleanup finished' };
+const sqlText = (text: string) => "'" + text.replaceAll ("'", "''") + "'";
 
 const metric = z.number ().int ().min (0).optional ();
 export const backupStatisticsSchema = z.strictObject ({
@@ -44,6 +57,8 @@ export type RestoreParams = z.infer<typeof restoreParamsSchema>;
 export const jobDetailsSchema = z.strictObject ({
     /** Checks: whether the data was verified. */
     verifyData: z.boolean ().optional (),
+    /** Backups and index refreshes: the repository (ID) of the destination when queued; health only counts runs of its current one. */
+    repository: z.string ().optional (),
     /** Downloads: the selection and the bytes sent. */
     archive: z.string ().optional (), paths: count.optional (), firstPath: z.string ().optional (), bytes: count.optional (),
     /** Restores: when the cleanup handled their folder (removed it, or found it gone). */
@@ -57,7 +72,10 @@ export const repositoryStatusSchema = z.strictObject ({
     /** Deduplicated, compressed size of all archives (`cache.stats.unique_csize`). */
     sizeBytes: count.optional (), sizeAt: z.string ().optional (),
     lastCheckAt: z.string ().optional (), lastCheckQueuedAt: z.string ().optional (),
-    lastCheckResult: z.enum (['ok', 'failed']).optional (), lastCheckJob: z.string ().optional (),
+    /** When the last check's Borg check started (its `check` stage); the cadence of scheduled checks counts from here. */
+    lastCheckStartedAt: z.string ().optional (),
+    /** `incomplete`: the last check timed out or was interrupted, which needs attention like a failure. */
+    lastCheckResult: z.enum (['ok', 'failed', 'incomplete']).optional (), lastCheckJob: z.string ().optional (),
     /** When scheduled checks were first seen enabled; the reference for "overdue" before the first check. */
     checkingSince: z.string ().optional ()
 });
@@ -124,11 +142,11 @@ export interface Session {
     expires: string;
     address: string;
     userAgent: string;
+    /** Fingerprint of the user's password hash at sign-in; sessions saved before it existed have none and no longer count. */
+    credential?: string;
 }
-const sessionRowSchema = z.object ({
-    id_hash: z.string (), user: z.string (), created: z.string (), last_seen: z.string (), expires: z.string (), address: z.string (), user_agent: z.string ()
-}).transform (row => ({ idHash: row.id_hash, user: row.user, created: row.created, lastSeen: row.last_seen, expires: row.expires,
-    address: row.address, userAgent: row.user_agent }));
+/** When the scheduler first saw a destination, and since when its schedule and its repository are in effect. */
+export interface DestinationSeen { firstSeen: string; scheduleSince: string; repositorySince: string }
 export interface JobQuery {
     kinds: readonly JobKind[];
     /** Restrict to these targets (null: all) ... */
@@ -142,6 +160,8 @@ export interface JobQuery {
 export function activeJob (job: Pick<Job, 'state'>): boolean {
     return activeStates.includes (job.state);
 }
+/** A job that ran into its time limit (recorded as cancelled, but not by a user). */
+export function timedOut (job: Pick<Job, 'state' | 'message'>): boolean { return job.state === 'cancelled' && job.message.startsWith ('Timed out'); }
 
 /** Version 1 of `var/backup-state.json`, imported once. */
 const legacyRunSchema = z.strictObject ({
@@ -156,9 +176,16 @@ const legacyRunSchema = z.strictObject ({
 const legacyStateSchema = z.strictObject ({ version: z.literal (1), slots: z.record (z.string (), z.string ()), runs: z.array (legacyRunSchema).max (500) });
 
 const text = z.string ().nullable ().transform (value => value ?? undefined);
+const sessionRowSchema = z.object ({
+    id_hash: z.string (), user: z.string (), created: z.string (), last_seen: z.string (), expires: z.string (), address: z.string (), user_agent: z.string (),
+    credential: text
+}).transform (row => defined ({ idHash: row.id_hash, user: row.user, created: row.created, lastSeen: row.last_seen, expires: row.expires,
+    address: row.address, userAgent: row.user_agent, credential: row.credential }));
 function json<T extends z.ZodType> (schema: T) {
     return z.string ().nullable ().transform ((value): unknown => value === null ? undefined : JSON.parse (value)).pipe (schema.optional ());
 }
+const destinationSeenSchema = z.object ({ first_seen: z.string (), schedule_hash: z.string ().nullable (), schedule_since: z.string ().nullable (),
+    repository: z.string ().nullable (), repository_since: z.string ().nullable () });
 const jobRowSchema = z.object ({
     seq: z.number (), id: z.string (), kind: z.enum (jobKinds), target: z.string (),
     source_id: text, source_name: text, destination_name: text, origin: z.enum (jobOrigins), requested_by: text,
@@ -232,7 +259,10 @@ const MIGRATIONS = [
     `ALTER TABLE jobs ADD COLUMN details TEXT;
     CREATE TABLE repository_status (repository_id TEXT PRIMARY KEY, location TEXT NOT NULL, status TEXT NOT NULL) STRICT, WITHOUT ROWID;`,
     `CREATE TABLE notifications (key TEXT PRIMARY KEY, active INTEGER NOT NULL, since TEXT NOT NULL, notified INTEGER NOT NULL, notified_at TEXT,
-        reported INTEGER NOT NULL, data TEXT NOT NULL) STRICT, WITHOUT ROWID;`
+        reported INTEGER NOT NULL, data TEXT NOT NULL) STRICT, WITHOUT ROWID;`,
+    'ALTER TABLE sessions ADD COLUMN credential TEXT',
+    `ALTER TABLE schedule_destinations ADD COLUMN schedule_hash TEXT; ALTER TABLE schedule_destinations ADD COLUMN schedule_since TEXT;
+    ALTER TABLE schedule_destinations ADD COLUMN repository TEXT; ALTER TABLE schedule_destinations ADD COLUMN repository_since TEXT`
 ];
 const SCHEMA_VERSION = 1 + MIGRATIONS.length;
 const JOB_COLUMNS = 'rowid AS seq, id, kind, target, source_id, source_name, destination_name, origin, requested_by, state, queued_at, started_at, ' +
@@ -291,33 +321,52 @@ export class StateStore {
             activeFor: db.prepare (`SELECT 1 AS found FROM jobs WHERE target = ? AND state IN ('queued', 'waiting', 'running')
                 AND kind IN (SELECT value FROM json_each (?)) LIMIT 1`),
             latest: db.prepare (`SELECT ${JOB_COLUMNS} FROM jobs WHERE target = $target AND kind IN (SELECT value FROM json_each ($kinds))
-                AND state IN (SELECT value FROM json_each ($states)) ORDER BY queued_at DESC, rowid DESC LIMIT 1`),
+                AND state IN (SELECT value FROM json_each ($states)) AND ${REPOSITORY_SQL} ORDER BY queued_at DESC, rowid DESC LIMIT 1`),
+            decisive: db.prepare (`SELECT ${JOB_COLUMNS} FROM jobs WHERE target = $target AND kind IN (SELECT value FROM json_each ($kinds))
+                AND ${DECISIVE_SQL} AND ${REPOSITORY_SQL} ORDER BY queued_at DESC, rowid DESC LIMIT 1`),
             since: db.prepare (`SELECT ${JOB_COLUMNS} FROM jobs WHERE kind IN (SELECT value FROM json_each ($kinds)) AND queued_at >= $since
                 ORDER BY queued_at, rowid`),
             lastArchive: db.prepare (`SELECT max (archive) AS archive FROM jobs WHERE target = ? AND kind = 'backup'`),
+            otherSource: db.prepare (`SELECT source_id FROM jobs WHERE target = ? AND kind IN ('backup', 'index', 'restore', 'download') AND source_id IS NOT ? LIMIT 1`),
             toClean: db.prepare (`SELECT ${JOB_COLUMNS} FROM jobs WHERE kind = 'restore' AND source_id = ? AND finished_at < ?
                 AND state NOT IN ('queued', 'waiting', 'running') AND json_extract (details, '$.cleanedAt') IS NULL ORDER BY finished_at LIMIT 1000`),
-            lastFiles: db.prepare (`SELECT json_extract (statistics, '$.files') AS files FROM jobs WHERE target = ? AND kind = 'backup'
-                AND state IN ('done', 'warning') AND json_extract (statistics, '$.files') IS NOT NULL ORDER BY queued_at DESC, rowid DESC LIMIT 1`),
+            lastFiles: db.prepare (`SELECT json_extract (statistics, '$.files') AS files FROM jobs WHERE target = $target AND kind = 'backup'
+                AND state IN ('done', 'warning') AND json_extract (statistics, '$.files') IS NOT NULL AND ${REPOSITORY_SQL} ORDER BY queued_at DESC, rowid DESC LIMIT 1`),
             interrupt: db.prepare (`UPDATE jobs SET state = 'interrupted', finished_at = $now, waiting_since = NULL, retry_at = NULL,
-                message = CASE kind WHEN 'restore' THEN 'Server stopped before this restore finished'
-                    WHEN 'download' THEN 'Server stopped during this download'
-                    WHEN 'cleanup' THEN 'Server stopped before this cleanup finished'
-                    ELSE 'Server stopped before this run finished; inspect the repository before retrying' END
+                message = CASE kind ${Object.entries (INTERRUPTED).map (([kind, text]) => 'WHEN ' + sqlText (kind) + ' THEN ' + sqlText (text)).join (' ')} END
                 WHERE state IN ('queued', 'waiting', 'running')`),
             getSlot: db.prepare ('SELECT outcome FROM schedule_slots WHERE destination_id = ? AND slot = ?'),
             claimSlot: db.prepare ('INSERT INTO schedule_slots VALUES (?, ?, ?, ?) ON CONFLICT DO NOTHING'),
-            seeDestination: db.prepare ('INSERT INTO schedule_destinations VALUES (?, ?) ON CONFLICT DO NOTHING'),
-            firstSeen: db.prepare ('SELECT first_seen FROM schedule_destinations WHERE destination_id = ?'),
+            seeDestination: db.prepare ('INSERT INTO schedule_destinations (destination_id, first_seen) VALUES (?, ?) ON CONFLICT DO NOTHING'),
+            seen: db.prepare ('SELECT first_seen, schedule_hash, schedule_since, repository, repository_since FROM schedule_destinations WHERE destination_id = ?'),
+            clampSeen: db.prepare (`UPDATE schedule_destinations SET first_seen = min (first_seen, $now), schedule_since = min (schedule_since, $now),
+                repository_since = min (repository_since, $now)`),
+            observe: db.prepare (`UPDATE schedule_destinations SET schedule_hash = $hash, schedule_since = $scheduleSince, repository = $repository,
+                repository_since = $repositorySince WHERE destination_id = $destination`),
             audit: db.prepare ('INSERT INTO audit (at, user, action, target, detail) VALUES (?, ?, ?, ?, ?)'),
             listAudit: db.prepare ('SELECT id, at, user, action, target, detail FROM audit WHERE ($before IS NULL OR at < $before) ORDER BY at DESC, id DESC LIMIT $limit'),
             sameAuditTime: db.prepare ('SELECT id, at, user, action, target, detail FROM audit WHERE at = ? AND id < ? ORDER BY id DESC'),
-            pruneJobs: db.prepare (`DELETE FROM jobs WHERE queued_at < ? AND state NOT IN ('queued', 'waiting', 'running')`),
+            // Per destination (and repository), repository or source, the newest job, finished job, success and decisive outcome stay:
+            // health is computed from them, and removing them would invent recoveries or stale alerts.
+            pruneJobs: db.prepare (`WITH grouped AS (
+                    SELECT id, rowid AS seq, target, queued_at, state, message, CASE WHEN kind IN ('backup', 'index') THEN 'destination' ELSE kind END AS grp,
+                        coalesce (json_extract (details, '$.repository'), '') AS repo
+                    FROM jobs WHERE kind IN ('backup', 'index', 'check', 'compact', 'cleanup')),
+                kept AS (
+                    SELECT id, row_number () OVER (PARTITION BY target, grp, repo ORDER BY queued_at DESC, seq DESC) AS n FROM grouped
+                    UNION ALL SELECT id, row_number () OVER (PARTITION BY target, grp, repo ORDER BY queued_at DESC, seq DESC) FROM grouped WHERE state IN ${FINISHED_SQL}
+                    UNION ALL SELECT id, row_number () OVER (PARTITION BY target, grp, repo ORDER BY queued_at DESC, seq DESC) FROM grouped WHERE state IN ('done', 'warning')
+                    UNION ALL SELECT id, row_number () OVER (PARTITION BY target, grp, repo ORDER BY queued_at DESC, seq DESC) FROM grouped WHERE ${DECISIVE_SQL})
+                DELETE FROM jobs WHERE coalesce (finished_at, queued_at) < $cutoff AND state NOT IN ('queued', 'waiting', 'running')
+                AND NOT (kind = 'restore' AND json_extract (details, '$.cleanedAt') IS NULL AND source_id IN (SELECT value FROM json_each ($sources)))
+                AND id NOT IN (SELECT id FROM kept WHERE n = 1)
+                RETURNING kind, handle`),
             pruneSlots: db.prepare ('DELETE FROM schedule_slots WHERE slot < ?'),
             pruneAudit: db.prepare ('DELETE FROM audit WHERE at < ?'),
-            putSession: db.prepare ('INSERT INTO sessions VALUES (?, ?, ?, ?, ?, ?, ?)'),
+            putSession: db.prepare ('INSERT INTO sessions (id_hash, user, created, last_seen, expires, address, user_agent, credential) VALUES (?, ?, ?, ?, ?, ?, ?, ?)'),
             getSession: db.prepare ('SELECT * FROM sessions WHERE id_hash = ?'),
             touchSession: db.prepare ('UPDATE sessions SET last_seen = ? WHERE id_hash = ?'),
+            bindSession: db.prepare ('UPDATE sessions SET credential = ? WHERE id_hash = ?'),
             deleteSession: db.prepare ('DELETE FROM sessions WHERE id_hash = ?'),
             deleteUserSessions: db.prepare ('DELETE FROM sessions WHERE user = ? AND id_hash IS NOT ?'),
             pruneSessions: db.prepare ('DELETE FROM sessions WHERE expires <= ? OR last_seen <= ?'),
@@ -335,7 +384,8 @@ export class StateStore {
      * Opens `DIRECTORY/state.db` (mode 0600; SQLite gives its WAL files the same mode), imports a
      * `backup-state.json` journal once, and marks jobs that were active when the server stopped as interrupted.
      */
-    static async open (directory: string, now = new Date ()): Promise<StateStore> {
+    /** `recover: false` (tools like setup): a running server's active jobs stay as they are. */
+    static async open (directory: string, now = new Date (), { recover = true }: { recover?: boolean } = {}): Promise<StateStore> {
         await fs.mkdir (directory, { recursive: true, mode: 0o700 });
         const filename = path.join (directory, 'state.db');
         await (await fs.open (filename, 'a', 0o600)).close ();
@@ -343,7 +393,7 @@ export class StateStore {
         const store = new StateStore (new DatabaseSync (filename));
         try {
             await store.importJournal (path.join (directory, 'backup-state.json'));
-            store.statements.interrupt.run ({ now: now.toISOString () });
+            if (recover) store.statements.interrupt.run ({ now: now.toISOString () });
         } catch (error) { store.close (); throw error; }
         return store;
     }
@@ -417,9 +467,14 @@ export class StateStore {
     hasActive (target: string, kinds: readonly JobKind[]): boolean {
         return this.statements.activeFor.get (target, JSON.stringify (kinds)) !== undefined;
     }
-    /** The newest job of `target` in one of `states`. */
-    latestJob (target: string, kinds: readonly JobKind[], states: readonly JobState[] = jobStates): Job | undefined {
-        const row = this.statements.latest.get ({ target, kinds: JSON.stringify (kinds), states: JSON.stringify (states) });
+    /** The newest job of `target` in one of `states`; with `repository`, only jobs of that repository (or without one recorded). */
+    latestJob (target: string, kinds: readonly JobKind[], states: readonly JobState[] = jobStates, repository?: string): Job | undefined {
+        const row = this.statements.latest.get ({ target, kinds: JSON.stringify (kinds), states: JSON.stringify (states), repository: repository ?? null });
+        return row === undefined ? undefined : toJob (jobRowSchema.parse (row));
+    }
+    /** The newest finished job of `target` that is not a cancellation by a user (timeouts and interruptions count). */
+    latestDecisive (target: string, kinds: readonly JobKind[], repository?: string): Job | undefined {
+        const row = this.statements.decisive.get ({ target, kinds: JSON.stringify (kinds), repository: repository ?? null });
         return row === undefined ? undefined : toJob (jobRowSchema.parse (row));
     }
     /** Every job queued at or after `since`, oldest first. */
@@ -430,14 +485,20 @@ export class StateStore {
     restoresToClean (sourceId: string, before: string): Job[] {
         return this.statements.toClean.all (sourceId, before).map (row => toJob (jobRowSchema.parse (row)));
     }
+    /** A source other than `sourceId` that has jobs of the destination `target` (null: jobs without a source), if any. */
+    otherSourceOf (target: string, sourceId: string): string | null | undefined {
+        const row = this.statements.otherSource.get (target, sourceId);
+        if (row === undefined) return undefined;
+        return typeof row.source_id === 'string' ? row.source_id : null;
+    }
     lastArchive (target: string): string | undefined {
         const value = this.statements.lastArchive.get (target)?.archive;
         return typeof value === 'string' ? value : undefined;
     }
 
-    /** Files in the newest successful (or warning) backup of `target`. */
-    lastFileCount (target: string): number | undefined {
-        const value = this.statements.lastFiles.get (target)?.files;
+    /** Files in the newest successful (or warning) backup of `target` into `repository`. */
+    lastFileCount (target: string, repository?: string): number | undefined {
+        const value = this.statements.lastFiles.get ({ target, repository: repository ?? null })?.files;
         return typeof value === 'number' ? value : undefined;
     }
 
@@ -449,16 +510,33 @@ export class StateStore {
     claimSlot (destination: string, slot: string, outcome: SlotOutcome, jobId: string): boolean {
         return this.statements.claimSlot.run (destination, slot, outcome, jobId).changes > 0;
     }
-    /** When the scheduler first saw this destination, without recording it. */
-    seenSince (destination: string): string | undefined {
-        const value = this.statements.firstSeen.get (destination)?.first_seen;
-        return typeof value === 'string' ? value : undefined;
+    /**
+     * When the scheduler first saw this destination, and since when its schedule (identified by `scheduleHash`)
+     * and its repository are in effect; a change is recorded now. Unknown before: since it was first seen.
+     */
+    observeDestination (destination: string, scheduleHash: string, repository: string, now: Date): DestinationSeen {
+        return this.transaction (() => {
+            this.statements.seeDestination.run (destination, now.toISOString ());
+            const row = destinationSeenSchema.parse (this.statements.seen.get (destination));
+            const seen: DestinationSeen = {
+                firstSeen: row.first_seen,
+                scheduleSince: row.schedule_hash === scheduleHash ? row.schedule_since ?? row.first_seen : row.schedule_hash === null ? row.first_seen : now.toISOString (),
+                repositorySince: row.repository === repository ? row.repository_since ?? row.first_seen : row.repository === null ? row.first_seen : now.toISOString ()
+            };
+            if (row.schedule_hash !== scheduleHash || row.repository !== repository) {
+                this.statements.observe.run ({ destination, hash: scheduleHash, scheduleSince: seen.scheduleSince, repository, repositorySince: seen.repositorySince });
+            }
+            return seen;
+        });
     }
-    /** When the scheduler first saw this destination (recorded now if never). */
-    firstSeen (destination: string, now: Date): string {
-        this.statements.seeDestination.run (destination, now.toISOString ());
-        const value = this.statements.firstSeen.get (destination)?.first_seen;
-        return typeof value === 'string' ? value : now.toISOString ();
+    /** After the clock went back: times recorded in the future become `now`. */
+    clampDestinationTimes (now: Date): void { this.statements.clampSeen.run ({ now: now.toISOString () }); }
+    /** What `observeDestination` recorded last, without recording anything. */
+    destinationSeen (destination: string): DestinationSeen | undefined {
+        const row = this.statements.seen.get (destination);
+        if (row === undefined) return undefined;
+        const value = destinationSeenSchema.parse (row);
+        return { firstSeen: value.first_seen, scheduleSince: value.schedule_since ?? value.first_seen, repositorySince: value.repository_since ?? value.first_seen };
     }
 
     /** Never pass secrets or password hashes in `detail`. */
@@ -477,24 +555,33 @@ export class StateStore {
         return rows.reverse ();
     }
 
-    /** Removes finished jobs, slot records and audit entries older than `cutoff`. */
-    prune (cutoff: Date): void {
+    /**
+     * Removes jobs that finished before `cutoff` (except the outcomes health needs), audit entries older
+     * than `cutoff`, and slot records older than `slotCutoff`. Restores of `cleanupSources` (sources that
+     * remove old restore folders) stay until a cleanup handled their folder. Returns the handles of the
+     * removed restores, whose logs are due for removal.
+     */
+    prune (cutoff: Date, cleanupSources: readonly string[] = [], slotCutoff = cutoff): string[] {
         const time = cutoff.toISOString ();
-        this.transaction (() => {
-            this.statements.pruneJobs.run (time);
-            this.statements.pruneSlots.run (time);
+        return this.transaction (() => {
+            const removed = this.statements.pruneJobs.all ({ cutoff: time, sources: JSON.stringify (cleanupSources) });
+            this.statements.pruneSlots.run (slotCutoff.toISOString ());
             this.statements.pruneAudit.run (time);
+            return removed.flatMap (row => row.kind === 'restore' && typeof row.handle === 'string' ? [row.handle] : []);
         });
     }
 
     createSession (session: Session): void {
-        this.statements.putSession.run (session.idHash, session.user, session.created, session.lastSeen, session.expires, session.address, session.userAgent);
+        this.statements.putSession.run (session.idHash, session.user, session.created, session.lastSeen, session.expires, session.address, session.userAgent,
+            session.credential ?? null);
     }
     session (idHash: string): Session | undefined {
         const row = this.statements.getSession.get (idHash);
         return row === undefined ? undefined : sessionRowSchema.parse (row);
     }
     touchSession (idHash: string, at: Date): void { this.statements.touchSession.run (at.toISOString (), idHash); }
+    /** Moves a session to a new password (the user changed the own password in it). */
+    bindSession (idHash: string, credential: string): void { this.statements.bindSession.run (credential, idHash); }
     deleteSession (idHash: string): void { this.statements.deleteSession.run (idHash); }
     /** Ends every session of `user`, except the one with hash `except`; returns how many ended. */
     deleteUserSessions (user: string, except?: string): number {
@@ -508,6 +595,18 @@ export class StateStore {
         const row = this.statements.getRepositoryStatus.get (id);
         if (row?.location !== location || typeof row.status !== 'string') return {};
         return repositoryStatusSchema.parse (JSON.parse (row.status));
+    }
+    /**
+     * Records a finished check of the repository at `location`: passed, failed, or incomplete (timed out,
+     * interrupted). A check a user cancelled says nothing.
+     */
+    recordCheck (id: string, location: string, job: Job): void {
+        const result = job.state === 'done' ? 'ok' : job.state === 'error' ? 'failed' : job.state === 'interrupted' || timedOut (job) ? 'incomplete' : undefined;
+        if (result === undefined) return;
+        const started = job.stages?.find (stage => stage.name === 'check')?.startedAt ?? job.startedAt ?? job.queuedAt;
+        this.updateRepositoryStatus (id, location, status => {
+            Object.assign (status, { lastCheckAt: job.finishedAt, lastCheckQueuedAt: job.queuedAt, lastCheckStartedAt: started, lastCheckResult: result, lastCheckJob: job.id });
+        });
     }
     updateRepositoryStatus (id: string, location: string, change: (status: RepositoryStatus) => void): RepositoryStatus {
         return this.transaction (() => {

@@ -117,7 +117,8 @@ export interface OverviewRepository {
     maintenance?: { compact: 'never' | 'after-prune' | 'weekly'; checkEveryDays: number; verifyData: boolean };
     keyExportedAt?: string | null;
     lastCheckAt?: string | null;
-    lastCheckResult?: 'ok' | 'failed' | null;
+    /** `incomplete`: the last check timed out or was interrupted. */
+    lastCheckResult?: 'ok' | 'failed' | 'incomplete' | null;
     lastCheckJob?: string | null;
     /** Deduplicated size of all archives, from the last backup. */
     sizeBytes?: number | null;

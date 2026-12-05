@@ -20,7 +20,7 @@ contract for the UI: what each route takes, returns and requires.
   each `path: problem`), `401`, `403` (not permitted), `404` (unknown, or not visible to
   this user), `409` (conflict: stale revision, object in use, job already active or no
   longer active, repository busy), `413` (a download larger than allowed), `415`, `429`
-  (sign-in throttled; `Retry-After`), `503` (stopping).
+  (sign-in throttled or too many sign-ins at once; `Retry-After`), `503` (stopping).
 - **Times** are ISO 8601 strings in UTC (`2026-12-04T03:00:00.000Z`). Archive names are
   `DESTINATION-YYYY-MM-DD-hhmmss` (UTC); browsing and restoring use the
   `YYYY-MM-DD-hhmmss` part.
@@ -96,10 +96,11 @@ and `*` to levels, e.g. `{ "*": "browse", "fileserver": "restore" }`.
     "id", "name", "location", "credential",   // credential ID or null
     "hasPassphrase": true, "borgId": "5d17…", // borgId null until a backup reported it
     "maintenance": { "compact": "never", "checkEveryDays": 0, "verifyData": false }, "keyExportedAt": null,
-    "lastCheckAt": "2026-12-01T05:42:10.000Z", "lastCheckResult": "ok",   // "ok" | "failed" | null (never checked)
+    "lastCheckAt": "2026-12-01T05:42:10.000Z", "lastCheckResult": "ok",   // "ok" | "failed" | "incomplete" (timed out, interrupted) | null (never checked)
     "lastCheckJob": "…",                      // the job of the last check, or null
     "sizeBytes": 812345678901, "sizeAt": "…", // deduplicated size of all archives, from the last backup's `borg create --json`; null before
     "freeBytes": 1234567890, "totalBytes": 4000000000000, "spaceAt": "…",   // local repositories: their file system, read every 10 minutes; else null
+    "spaceOutdated": false,                   // the last reading failed (not mounted, no answer within 10 s): the values are from spaceAt
     "destinations": [{ "id": "fileserver-local", "sourceId": "fileserver" }],
     "lock": { "holders": ["backup File server to Local array (create archive)"], "waiting": [] }
   }]
@@ -119,9 +120,9 @@ hours (`settings.notifications.staleHours`, else `stale_hours` of `server.json`,
 Attention items for administrators only: `failed` (error, target `{ sourceId, jobId }`)
 when the last cleanup of a source's restore folders failed; of repositories: `failed`
 (error) when the last compaction failed; `check-failed` (error) when
-the last check failed or found problems; `check-overdue` when `checkEveryDays` passed by
-more than a day since the last check (or since checks were enabled) and no check is
-active; `low-disk` when a local repository's file system has less than
+the last check failed, found problems, timed out or was interrupted; `check-overdue` when
+`checkEveryDays` passed by more than a day since the last check (or since checks were
+enabled) and no check is running (a queued or waiting check does not count); `low-disk` when a local repository's file system has less than
 `low_disk_percent` (`server.json`, default 10) free; `key-not-exported` when the
 repository's credential has a passphrase and its key was never exported.
 
@@ -130,15 +131,21 @@ repository's credential has a passphrase and its key was never exported.
 | Route | Level | Result |
 | --- | --- | --- |
 | `GET /api/archives/:destination` | browse | `[null, "2026-11-30-030000", …]`: archive names of the restore index; position = archive number |
-| `GET /api/data/:destination/PATH` | browse | union view of all archives: `{ a, s, t, l, C, S, c: { NAME: node } }` |
-| `GET /api/data/:destination/PATH?archive=N&cursor=C` | browse | one archive, 200 entries per page: `{ c: { NAME: node }, next }` (`next` is the next cursor or null) |
+| `GET /api/data/:destination/PATH?revision=R` | browse | union view of all archives: `{ a, s, t, l, C, S, c: { NAME: node } }` |
+| `GET /api/data/:destination/PATH?archive=N&cursor=C&revision=R` | browse | one archive, 200 entries per page: `{ c: { NAME: node }, next }` (`next` is the next cursor or null) |
 | `POST /api/restore/:destination` | restore | body `{ archive, list }` → the restore handle (a JSON string) |
-| `POST /api/restore/:destination/tar` | restore | body `{ archive, list, estimatedBytes? }` → the selection as `DESTINATION-ARCHIVE.tar` (`application/x-tar`, streamed) |
+| `POST /api/restore/:destination/tar` | restore | body `{ archive, list, estimatedBytes? }` → `{ url }`: a one-time download link, valid for 60 seconds |
+| `GET /api/restore/tar/:ticket` | restore | the selection as `DESTINATION-ARCHIVE.tar` (`application/x-tar`, streamed, `Content-Disposition: attachment`) |
 
 A destination without a restore index answers `404`. Directory names in `c` start with
 `/`; nodes have `s` size, `t` time, `l` link target, `C`/`S` file count and size of a
 directory, `a` the archive numbers (negative: unchanged since), and `c: null` for an
 unloaded directory. `archive` and `cursor` are nonnegative integers given once.
+
+Pruning renumbers the archives, so archive numbers, histories and cursors belong to one
+revision of the archive table. These responses carry it in the `X-Index-Revision`
+header; a listing request with `revision` (optional) answers `409` when the index has a
+different one meanwhile: load the archive names again and start over.
 
 `list` contains paths without a leading slash (`etc/hosts`, `home/alice/` for a whole
 directory); no line breaks. The restore uses the destination's repository and
@@ -151,21 +158,42 @@ later changes do not affect it. It extracts into
 
 A **download** sends the same selection (the same Borg patterns) as a tar file from
 `borg export-tar`, with `--strip-components` of the extract arguments (the others do not
-apply). It takes a shared repository lock: when the repository is busy for 30 seconds
+apply). It takes two steps, so that the browser saves the file itself instead of holding
+it in memory: `POST …/tar` checks access, the selection, the limit and the repository and
+answers `{ url }`; `GET` on that URL (once, within 60 seconds, by the same user and, for
+the web UI, the same session; otherwise `404`) checks access and the limit again and
+streams the file. Scripts do the same with their Basic credentials:
+
+```Shell
+url=$(curl -su user:password -H 'Content-Type: application/json' \
+  -d '{"archive":"2026-11-30-030000","list":["etc/hosts"]}' https://host/api/restore/fileserver-local/tar | jq -r .url)
+curl -su user:password -OJ "https://host$url"
+```
+
+A download takes a shared repository lock: when the repository is busy for 30 seconds
 (a backup, a check, or a program outside this server), it is refused with `409` and the
-reason ("The repository is in use by …; request a restore instead"). `download_max_bytes`
-in `server.json` limits downloads by the client's `estimatedBytes` (then required; `413`
-when larger, `400` when missing); `0` disables downloads (`403`); the overview's and
-`/api/status`'s `downloads` say so. Errors before the first byte are answered as usual
-(`500` when Borg fails); a failure while streaming ends the connection, so the file is
-incomplete rather than wrong. Each download is a `download` job of the requester (running
-while it streams; `details` has the selection and the bytes sent), audited as
-`restore.download`. Cancelling it, or closing the connection, stops Borg.
+reason ("The repository is in use by …; request a restore instead"), by the `POST`
+before a link is issued and, should it be busy again then, by the `GET`.
+`download_max_bytes` in `server.json` limits downloads by the client's `estimatedBytes`
+(`413` at the `POST` when larger; it may be left out when sizes are unknown) and by the
+bytes actually sent: a larger tar stops Borg, ends the connection and leaves the job as an
+error ("Over the download limit; request a restore"). `0` disables downloads (`403`); the
+overview's and `/api/status`'s `downloads` say so. The `GET` answers errors before the
+first byte with a short `text/plain` message (`409` busy or cancelled first, `413` over
+the limit, `500` "The download failed; see the job log", with Borg's output in the job
+log); a failure while streaming ends the connection, so the file is incomplete rather
+than wrong. Each download is a `download` job of the requester (running while it streams;
+`details` has the selection and the bytes sent), audited as `restore.download`.
+Cancelling it, or closing the connection, stops Borg. Restore and download logs hide the
+repository passphrase like backup logs.
+
+A request body that is not valid JSON is answered `400` "Invalid JSON".
 
 `GET /api/status`: browsable trees (`backups`: destination → archive count), the client
 limits (`config`), `downloads` (as in the overview; the restore browser offers **Download
 as .tar** only when enabled), and, for scripts, restore rows (`state`), `scheduled`
-destinations and `backupRuns` (jobs).
+destinations and `backupRuns` (jobs the user may see, as in `/api/jobs`: repository
+jobs only for administrators).
 
 ## Jobs
 
@@ -190,7 +218,8 @@ compactions, restores, downloads and cleanups of restore folders are jobs:
   "progress": { "files", "originalBytes", "compressedBytes", "deduplicatedBytes", "path", "updatedAt", "expectedFiles", "percent" },  // while a backup runs
   "stages": [{ "name": "create", "startedAt": "…", "finishedAt": "…", "exitCode": 0 }],   // connect, before-hook, create, after-hook, prune, compact, index, initialize, check
   "details": { "verifyData": true },          // checks: whether data was verified; downloads: { archive, paths, firstPath, bytes };
-                                              // cleanups: { removed: [folders], missing }; restores: { cleanedAt } once their folder was removed
+                                              // cleanups: { removed: [folders], missing }; restores: { cleanedAt } once their folder was removed;
+                                              // backups and index refreshes: { repository } they were queued for
   "restore": { "handle": "3fa94c1e", "archive": "2026-12-01-030000", "paths": 2, "firstPath": "etc/hosts", "directory": "/restore/…" },  // restores
   "canOperate": true                          // the user may cancel it (while active) and read its log
 }
@@ -199,7 +228,7 @@ compactions, restores, downloads and cleanups of restore folders are jobs:
 `skipped` jobs are scheduled slots that did not run: missed while the server was
 stopped, or skipped because the previous run was still active or the repository was
 still in use at the next slot. They have no log. `interrupted` jobs were active when
-the server stopped. A check whose Borg reports problems (exit code 1) ends as `error`
+the server stopped (ended by its shutdown, or found active at the next start). A check whose Borg reports problems (exit code 1) ends as `error`
 ("Repository check found problems; see log"). Scheduled checks, compactions and cleanups
 have `origin: "scheduled"`.
 
@@ -230,7 +259,8 @@ which job it waits for in `message`.
 
 `GET /api/events` (`Accept: text/event-stream`) sends what changes, each event filtered
 with the user's current levels. A comment line every 25 seconds keeps it open; it ends
-when the session ends or the user is disabled. Reload the REST data after every
+when the session ends, the password changes or the user is disabled (checked before
+every event). A followed job log ends as soon as the user may no longer read it. Reload the REST data after every
 (re)connect, then apply events.
 
 | Event | Data | Sent to |
@@ -268,7 +298,10 @@ stored revision (`409` "was changed meanwhile; reload before saving", or "no lon
 exists"); edits of other objects never conflict. A `revision` inside the object is
 ignored, so the object from `GET` can be sent back. The ID in the path must equal the
 object's ID. `changes` lists every object the write changed (deleting a source also
-changes the users that had access to it). Unknown objects in `DELETE` are `404`.
+changes the users that had access to it). Unknown objects in `DELETE` are `404`. An
+object created after a deletion gets a revision above the deleted one's, so a stale
+revision never matches its replacement. Adding a destination whose ID has job history of
+another source is `409`.
 
 **Source**
 
@@ -361,7 +394,12 @@ source host. Deleting a credential in use is `409`.
   "password": "…" }                                     // write only, 12–1024 characters; required for new users
 ```
 
-Disabling a user ends its sessions; a new password ends its other sessions. The last
+The server records `createdAt` when it creates a user (not returned): restores and
+downloads requested before that time belong to an earlier account of the same name, so
+the new account does not see, read or cancel them as their requester.
+
+Disabling a user ends its sessions; a new password ends its other sessions (sessions
+are bound to the password hash, so this holds even after a crash). The last
 enabled administrator cannot be removed or disabled (`409`).
 
 **Settings**
@@ -401,13 +439,14 @@ message), evaluated after every finished job and every minute:
 | `stale` | destination | enabled, and no success for the stale hours | a success |
 | `failed` | repository | its last compaction failed | a compaction succeeds |
 | `failed` | source (with `keepDays`) | its last cleanup of restore folders failed | a cleanup succeeds |
-| `check-failed` | repository | its last check failed or found problems | a check passes |
-| `check-overdue` | repository | as the attention item | a check starts |
+| `check-failed` | repository | its last check failed, found problems, timed out or was interrupted | a check passes |
+| `check-overdue` | repository | as the attention item | a check's `borg check` starts |
 | `low-disk` | repository | as the attention item | enough free space |
 
 Each condition gets at most one message an hour; a change within that hour is sent when
-it is over, if it still holds. What was sent is kept in `var/state.db`, so a restart
-sends nothing twice. A problem whose begin reached no channel (none configured then, or
+it is over, if it still holds; the hour counts from the dispatch, and a message whose
+condition ended while it waited is not sent. What was delivered is kept in
+`var/state.db`, so a restart sends what is still due and repeats nothing delivered. A problem whose begin reached no channel (none configured then, or
 a warning without `warnings`) sends no end either. A removed destination or repository,
 and a disabled destination's staleness, are forgotten without a message.
 
@@ -445,8 +484,8 @@ text format 0.0.4, all gauges; samples without a value are left out:
 | `borg_webgui_repository_size_bytes` | `repository` | deduplicated size of all archives |
 | `borg_webgui_repository_free_bytes` | `repository` | free space (local repositories) |
 | `borg_webgui_repository_last_check_timestamp_seconds` | `repository` | end of the last check |
-| `borg_webgui_repository_last_check_result` | `repository` | 0 passed, 2 failed or found problems |
-| `borg_webgui_jobs_running`, `borg_webgui_jobs_waiting` | – | jobs running; queued or waiting for their repository |
+| `borg_webgui_repository_last_check_result` | `repository` | 0 passed, 2 failed, found problems, timed out or was interrupted |
+| `borg_webgui_jobs_running`, `borg_webgui_jobs_waiting` | – | jobs running (downloads included); queued or waiting for their repository |
 
 ### Exclusion preview
 
@@ -473,7 +512,7 @@ and, for local sources, every absolute repository location (`pp:`).
 | `restore.download`, `download.cancel` | job ID; archive, number of paths and first path |
 | `restore.cleanup` (user `system`, target the source) | job ID, number of folders removed, the first 100 of them, how many were already gone |
 | `session.login`, `session.logout`, `session.failed`, `session.lockout` | client address (method, lockout end) |
-| `config.migrate` (user `system`) | version migrated from, sources, repositories, moved passphrases, legacy trees, conflicts |
+| `config.migrate` (user `system`) | version migrated from, sources, repositories, moved passphrases, legacy trees, conflicts, access widened by the migration (`accessExpansions`) |
 | `settings.save` | number of recipients, webhook host (never its path or query), whether tokens changed, stale hours, warnings, metrics |
 | `notification.test` | each channel's result |
 | `notification.failed` (user `system`, target the channel) | title of the message, error |

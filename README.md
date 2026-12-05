@@ -58,11 +58,12 @@ Paths are relative to the server's working directory (the checkout). `BORG_WEBGU
 | `etc/management.json` | Configuration version 2: sources with their destinations, repositories, credentials (without secrets), users with their access levels, notification and metrics settings; edited in the web UI or through `/api/admin` |
 | `etc/secrets/` | Passphrases and tokens, one file each (directory `0700`, files `0600`) |
 | `var/state.db` | SQLite: jobs, schedule records, repository sizes and checks, sessions and the audit log; keep `state.db-wal` and `state.db-shm` with it |
+| `var/server.pid` | The running server's process ID: one server per directory |
 | `log/` | Logs of backups, maintenance jobs and restores |
 | `data/managed/` | Restore indexes of the destinations |
 | `ssl/server.key`, `ssl/server.crt` | Certificate for HTTPS, see [Certificates](#certificates) |
 
-Configuration and state files are written `0600`; back up `etc` securely. The [backup-management guide](docs/backup-management.md#setup-and-configuration) describes every file.
+Configuration and state files are written `0600`; back up `etc` securely. Backups of local sources never include `etc` (or `BORG_WEBGUI_CONFIG_DIR`) and `var`. The [backup-management guide](docs/backup-management.md#setup-and-configuration) describes every file.
 
 ### Server settings
 
@@ -91,7 +92,7 @@ Configuration and state files are written `0600`; back up `etc` securely. The [b
 - `sendmail_path`:\
   The MTA's sendmail program for notification emails (default `/usr/sbin/sendmail`)
 - `download_max_bytes`:\
-  Largest selection (by the browser's size estimate) that may be downloaded as a `.tar` file instead of restored; `0` disables downloads (default: no limit)
+  Largest selection (by the browser's size estimate, and by the bytes actually sent) that may be downloaded as a `.tar` file instead of restored; `0` disables downloads (default: no limit)
 - `client_config`: Information sent to the browser
   - `max_restore_entries_trivial`: Restoring more files needs an explicit confirmation
   - `max_restore_size_trivial`: Restoring more bytes needs an explicit confirmation
@@ -109,7 +110,7 @@ npm run setup -- migrate --drop-hooks # leaves the hooks out
 
 This writes `etc/server.json`, imports the users of `auth` (the account `admin`, or else the first one, becomes administrator; the others may browse and restore everything) and then migrates `etc/management.json`. JavaScript hooks (`hook_preroutes`, `hook_postroutes`, `hook_poststartup`) are not supported any more; sources have shell-command [hooks](#hooks) around `borg create` instead. `config.js` stays where it is and can be deleted afterwards.
 
-The legacy restore trees (`data`, with `borg_repo`) become *external sources*: one per tree, named after the tree, with its restore directory and `borg_args` as extract arguments (only `--sparse`, `--numeric-ids` and `--strip-components N` are allowed; anything else stops the migration with a message). Their index files stay where they are. The external backup log (`borg_backup_log`) is dropped. A version 1 `management.json` is converted as well. The server does both at every start for what it still finds, keeps the originals as `etc/server.v1.json` and `etc/management.v1.json`, and records a `config.migrate` audit entry; see the [migration notes](docs/backup-management.md#migration-to-configuration-version-2).
+The legacy restore trees (`data`, with `borg_repo`) become *external sources*: one per tree, named after the tree, with its restore directory and `borg_args` as extract arguments (only `--sparse`, `--numeric-ids` and `--strip-components N` are allowed; anything else stops the migration with a message). Their index files stay where they are. The external backup log (`borg_backup_log`) is dropped. A version 1 `management.json` is converted as well. The server does both at every start for what it still finds, keeps the originals as `etc/server.v1.json` and `etc/management.v1.json`, and records a `config.migrate` audit entry. Access levels now apply per source and are cumulative, which can widen access; each such case is printed as `Access widened: …` (and audited), see the [migration notes](docs/backup-management.md#migration-to-configuration-version-2).
 
 ## Running as a service
 
@@ -121,7 +122,9 @@ systemctl daemon-reload
 systemctl enable --now borg-webgui
 journalctl -u borg-webgui -f
 ```
-After an update, run `npm ci && npm run build` and `systemctl restart borg-webgui`. Stopping gives running Borg processes 60 seconds to release their repository locks; jobs that were still active show as **Interrupted** after the next start.
+Restores run as root, too. Before users can enter a restore folder, the server removes setuid and setgid bits and deletes device nodes, FIFOs and sockets in it (the restore log lists each change). File capabilities are restored as Borg stored them: mount the restore directories `nosuid,nodev`.
+
+After an update, run `npm ci && npm run build` and `systemctl restart borg-webgui`. Stopping gives running Borg processes 60 seconds to release their repository locks; jobs that were still active end as **Interrupted** (after a crash, at the next start).
 
 ## Certificates
 
@@ -161,7 +164,8 @@ A sign-in lasts until the browser is closed, at most `session_idle_minutes` with
 request and `session_max_days` in total. From the fifth failed attempt on, further
 attempts are delayed; `login_lockout_failures` failures lock the user for
 `login_lockout_minutes`. Disabling or deleting a user ends their sessions; a new
-password ends the user's other sessions. Scripts use HTTP Basic authentication instead
+password ends the user's other sessions. Sessions are bound to the password they were
+started with: after upgrading to this version, everyone signs in once more. Scripts use HTTP Basic authentication instead
 (see [API for scripts](#api-for-scripts)).
 
 ## Overview
@@ -190,24 +194,33 @@ large folders (**Load more entries**).
 
 The right column is the archive timeline. The ruler at the top has one tick per backup,
 oldest on the left; shading marks where backups are daily, weekly or monthly. Each
-row shows when its entry existed: a file's versions alternate between two shades,
-folders are grey. A line marks the **pinned backup**: click the ruler or a bar, use the
+row shows when its entry existed: a file's versions alternate between two shades (a
+file that returns unchanged after a gap keeps its shade), folders are grey. A line marks the **pinned backup**: click the ruler or a bar, use the
 arrow keys on the focused ruler, or **◀ ▶**. Entries that are not in the pinned backup
 are dimmed and tagged "Not in this backup"; entries removed later are tagged "Deleted
 after DATE". **Hide missing entries** hides the dimmed ones. In one-backup mode the
 pinned backup is the one shown.
 
-Tick the files and folders to restore. A ticked folder restores all of it, including
+Tick the files and folders to restore (users who may only browse a source see no
+checkboxes there). A ticked folder restores all of it, including
 entries that are not loaded. A partly ticked folder (a dash) has some ticked entries
 below it. In one-backup mode, ticking every loaded entry of a large folder ticks the
 folder only once its last page is loaded. Switching between the two modes, or to
-another backup, keeps the ticked entries that exist there and says how many do not.
+another backup, keeps the ticked entries that exist there and says how many do not. A
+folder that is ticked only because all its entries are carries over as those entries.
+In a large folder, ticked entries beyond the pages searched stay ticked, tagged "Not
+checked", until a page lists them or the last page shows that the backup lacks them.
+When the backups change while the page is open (a prune, a new backup), the browser loads
+them again and keeps the pinned backup and the ticked entries where they still exist.
 
 The tray at the bottom summarises the selection with upper bounds for the number of
 files and their size. In all-versions mode, **from** lists the backups that hold all
 selected entries; consecutive backups in which nothing selected changed form one
-choice, and you have to choose one. In one-backup mode the pinned backup is used.
-Large restores (see `client_config`) ask for confirmation. After **Restore**, the tray
+choice, and you have to choose one. In one-backup mode the pinned backup is used;
+**Restore** and **Download as .tar** wait until its tree is loaded.
+Large restores (see `client_config`) ask for confirmation. The index keeps only the
+newest size of each entry: when the backup restored from holds older versions, the
+tray says "size unknown for older versions" and always asks. After **Restore**, the tray
 follows the restore job: why it waits, where it wrote the files, and a link to it in
 Jobs. **Download as .tar** (when the server allows downloads, see
 `download_max_bytes`) saves the selection from the same backup as a tar file in the
@@ -215,11 +228,11 @@ browser instead; the selection stays. When the repository is busy or the selecti
 larger than downloads may be, the tray says so and offers **Restore**.
 
 > [!IMPORTANT]
-> Humans consider dates, when they worked on a file, not when a backup is done. As backups are typically done during the night, often past midnight, all backups performed between 12am and 6am are considered to contain the state of the previous date and displayed accordingly. Tooltips and the pinned backup show the true backup times and dates.
+> Humans consider dates, when they worked on a file, not when a backup is done. As backups are typically done during the night, often past midnight, all backups performed between 12am and 6am (local time in the browser) are considered to contain the state of the previous date and displayed accordingly. Tooltips and the pinned backup show the true backup times and dates.
 
 The restored entries appear within the source's restore directory in `DESTINATION/DATE-TIME/USER-REQUEST`, for example `fileserver-local/2024-05-02-031500/alice-3fa94c1e/` (external sources, such as migrated legacy trees, leave out the `DESTINATION` level). Every restore request gets its own folder, so two restores from the same backup never overwrite each other. The restore job shows the full path. Sources with **Remove restores after** remove these folders that many days later (see [cleanup](#downloads-and-cleanup-of-restore-folders)).
 
-Sizes use the latest indexed file metadata and maximum directory totals; they are estimates, not historical sizes. One-backup mode is fast with the indexed `bOt1` format of the restore index; older `bOt0` files are scanned (see [restore index](#restore-index) to upgrade them).
+Sizes use the latest indexed file metadata and maximum directory totals; they are estimates, not historical sizes. In one-backup mode a file's size and time are shown only where that backup holds its newest version. One-backup mode is fast with the indexed `bOt1` format of the restore index; older `bOt0` files are scanned (see [restore index](#restore-index) to upgrade them).
 
 ## Jobs
 
@@ -257,7 +270,9 @@ parts:
 
 **Save source** saves the source and all its destinations; the header counts unsaved
 fields and **Discard** drops them. If someone else saves the same source meanwhile,
-your changes stay and **Reload** shows the saved version. Deleting a source keeps its
+your changes stay but cannot be saved; **Reload** reads the saved version from the
+server and replaces them (the same holds for repositories, credentials, users and
+settings). Deleting a source keeps its
 archives, restore indexes and logs.
 
 ## Repositories
@@ -303,7 +318,7 @@ Notifications report changes, not every failed run: a destination's first failur
 its recovery, a destination that becomes stale, missed or skipped runs, warnings (when
 enabled), failed compactions, failed or overdue checks and low disk space, each with a
 message when it is over. A condition gets at most one message an hour, and what was
-reported survives restarts. Email goes through the local MTA (`sendmail_path`); the
+delivered survives restarts (what was not, is sent after one). Email goes through the local MTA (`sendmail_path`); the
 webhook gets a JSON POST. Failed deliveries are logged and audited. Details:
 [notifications](docs/backup-management.md#notifications).
 
@@ -335,7 +350,7 @@ variables: [hooks](docs/backup-management.md#hooks).
 
 ## Downloads and cleanup of restore folders
 
-**Download as .tar** streams the selection with `borg export-tar` while holding a shared
+**Download as .tar** asks the server for a one-time link, which the browser opens and saves; the server streams the selection with `borg export-tar` while holding a shared
 repository lock. It is refused when the repository stays busy for 30 seconds; a restore,
 which waits, is the alternative. `download_max_bytes` limits or disables downloads.
 Each download is a job and audited.

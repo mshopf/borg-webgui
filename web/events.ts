@@ -19,30 +19,21 @@ export const RECONNECT_MS = 5000;
 export const REFRESH_MS = 300000;
 
 /**
- * Follows `/api/events`. `reload` loads a snapshot whenever the stream (re)connects; events that arrive
- * meanwhile are applied after it, in order. Returns a function that stops everything.
+ * Follows `/api/events`. `reload` loads a snapshot whenever the stream (re)connects; it has to apply the
+ * events that arrive meanwhile again after the snapshot (see LiveStore). Returns a function that stops everything.
  */
 export function liveUpdates (handle: EventHandler, reload: () => Promise<void>): () => void {
     let source: EventSource | undefined;
-    let pending: [keyof EventMap, unknown][] | undefined;
     let retry: number | undefined;
     let stopped = false;
-    const deliver = (type: keyof EventMap, data: unknown) => { handle (type, data as EventMap[typeof type]); };
     const refresh = () => reload ().catch (() => {});
     const connect = () => {
         const current = source = new window.EventSource ('/api/events');
-        current.addEventListener ('open', () => {
-            const queue: [keyof EventMap, unknown][] = pending = [];
-            void refresh ().then (() => {
-                if (pending !== queue) return;
-                pending = undefined;
-                for (const [type, data] of queue) deliver (type, data);
-            });
-        });
+        current.addEventListener ('open', () => { void refresh (); });
         for (const type of eventTypes) {
             current.addEventListener (type, event => {
                 const data: unknown = JSON.parse ((event as MessageEvent<string>).data);
-                if (pending) pending.push ([type, data]); else deliver (type, data);
+                handle (type, data as EventMap[typeof type]);
             });
         }
         current.addEventListener ('error', () => {

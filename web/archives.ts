@@ -1,8 +1,8 @@
 // Backups (archives) of a restore tree: dates, day labels and the ordinal ruler that the timeline draws.
 import { dateTime, month, shortDay } from './format.js';
 
-/** Backups made before 06:00 count as the previous day: people think of the day they worked on the files. */
-const DAY_SHIFT_MS = 6 * 3600000;
+/** Backups made before 06:00 (local wall-clock time) count as the previous day: people think of the day they worked on the files. */
+const DAY_STARTS_AT = 6;
 const DAY_MS = 24 * 3600000;
 
 export interface Archive {
@@ -29,8 +29,12 @@ export function parseArchives (names: readonly (string | null)[], now: Date = ne
     });
     return archives;
 }
-/** "25 Nov" for a backup made on 26 Nov at 03:00. */
-export function workingDay (time: number, now: Date = new Date ()): string { return shortDay (new Date (time - DAY_SHIFT_MS), now); }
+/** "25 Nov" for a backup made on 26 Nov at 03:00. Calendar days, so a change to or from summer time moves no backup. */
+export function workingDay (time: number, now: Date = new Date ()): string {
+    const date = new Date (time);
+    if (date.getHours () < DAY_STARTS_AT) date.setDate (date.getDate () - 1);
+    return shortDay (date, now);
+}
 
 export type Density = 'daily' | 'weekly' | 'monthly' | 'sparse';
 export interface Band { from: number; to: number; density: Density }

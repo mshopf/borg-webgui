@@ -168,9 +168,9 @@ const { setTimeout: delay } = require('node:timers/promises');
 })();
 `, { mode: 0o755 });
     const job = { id: 'j', kind: 'restore', target: 'b', origin: 'manual', state: 'running', queuedAt: new Date ().toISOString (), message: '',
-        handle: 'lines001', requestedBy: 'alice', params: { archive: '2026-12-01-030000', list: ['srv/'], short: 'srv/', directory: path.join (dir, 'restore') } };
-    const result = await extract (job, { repository: '/repo/b', args: [], env: process.env }, 1);
-    assert.deepEqual (result, { lines: 6, target: path.join (dir, 'restore') });
+        handle: 'lines001', requestedBy: 'alice', params: { archive: '2026-12-01-030000', list: ['srv/'], short: 'srv/', directory: path.join (dir, 'restore/b/2026-12-01-030000/alice-lines001') } };
+    const result = await extract (job, { repository: '/repo/b', root: path.join (dir, 'restore/b'), args: [], env: process.env }, 1);
+    assert.deepEqual (result, { lines: 6, target: path.join (dir, 'restore/b/2026-12-01-030000/alice-lines001') });
     const log = await fs.readFile ('log/lines001.log', 'utf8');
     for (const line of ['srv/a', 'srv/b', 'srv/c', 'srv/ä', 'srv/last', 'warning: one']) assert.ok (log.includes ('\n' + line + '\n'), line);
     assert.ok (!log.includes ('\r'));

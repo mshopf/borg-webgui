@@ -113,7 +113,7 @@ export function pullInvocation (plan: DestinationPlan, run: { id: string; archiv
         'export LC_ALL=C',
         ...(before || after ? [
             'export ' + Object.entries (hookVariables (plan, run.archive)).map (([key, value]) => key + '=' + shellQuote (value)).join (' '),
-            'mark () { printf \'{"type":"borg_webgui_stage","run":"%s","name":"%s","event":"%s","exitCode":%s}\\n\' ' + shellQuote (run.id) + ' "$1" "$2" "${3:-null}" >&2; }'] : []),
+            'mark () { printf \'\\n{"type":"borg_webgui_stage","run":"%s","name":"%s","event":"%s","exitCode":%s}\\n\' ' + shellQuote (run.id) + ' "$1" "$2" "${3:-null}" >&2; }'] : []),
         ...(before ? ['mark before-hook start', hook ('before', before, ''), 'mark before-hook end "$rc"', '[ "$rc" -eq 0 ] || exit "$rc"'] : []),
         'export BORG_RSH=' + shellQuote (rsh),
         ...(passphrase !== undefined ? ['export BORG_PASSPHRASE=' + shellQuote (passphrase)] : []),
@@ -171,6 +171,23 @@ function hookProblem (which: 'before' | 'after', result: HookResult, hook: Hook)
     return which + ' hook ' + (result.timedOut ? 'timed out after ' + limit : 'failed with exit code ' + String (result.code));
 }
 const DEFAULT_RETRY_DELAYS_MS = [60000, 120000, 300000, 600000];
+/** Timers hold at most 2^31-1 ms (24.8 days); a monthly schedule's next slot is further away. */
+const MAX_TIMER_MS = 2 ** 31 - 1;
+/**
+ * Aborts at `until` (epoch milliseconds), however far away; `clear` stops its timer. A deadline that has
+ * passed aborts on the next turn of the event loop, so a lock that is free right now is still taken.
+ */
+export function deadlineSignal (until: number): { signal: AbortSignal; clear: () => void } {
+    const controller = new AbortController ();
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const arm = () => {
+        const left = until - Date.now ();
+        timer = left <= 0 ? setTimeout (() => { controller.abort (new DOMException ('The deadline passed', 'TimeoutError')); }, 0)
+            : setTimeout (arm, Math.min (left, MAX_TIMER_MS));
+    };
+    arm ();
+    return { signal: controller.signal, clear: () => { clearTimeout (timer); } };
+}
 /** What a job does: back up or index a destination, initialize, check or compact a repository, or remove old restore folders of a source. */
 export type ExecutionPlan = { kind: 'backup'; destination: DestinationPlan } | { kind: 'index'; destination: DestinationPlan }
     | { kind: 'initialize'; repository: RepositoryPlan } | { kind: 'compact'; repository: RepositoryPlan }
@@ -197,7 +214,12 @@ export function createBackupExecutor (onIndexed: (plan: DestinationPlan) => Prom
     const minuteMs = options.minuteMs ?? 60000;
     return async (plan: ExecutionPlan, run: RunRef, signal: AbortSignal, context: ExecutionContext = {}): Promise<number> => {
         if (plan.kind === 'cleanup') return removeRestoreFolders (plan, path.resolve ('log/backups', run.id + '.log'), signal, (folder, outcome) => { context.cleaned?.(folder, outcome); });
-        const lockWait = options.lockWaitSeconds?.() ?? DEFAULT_LOCK_WAIT_SECONDS;
+        const configuredLockWait = options.lockWaitSeconds?.() ?? DEFAULT_LOCK_WAIT_SECONDS;
+        /** A scheduled run gives up at its next slot, but only before it writes anything: prune and index always follow a create. */
+        let waitUntil = context.waitUntil;
+        /** Borg's own wait for a lock held outside this server ends at the deadline, too. */
+        const borgLockWait = () => waitUntil === undefined ? configuredLockWait
+            : Math.max (1, Math.min (configuredLockWait, Math.floor ((waitUntil - Date.now ()) / 1000)));
         const repository = 'destination' in plan ? plan.destination.repository : plan.repository;
         await fs.mkdir (path.resolve ('log/backups'), { recursive: true, mode: 0o700 });
         const log = new BackupLog (path.resolve ('log/backups', run.id + '.log'), repository.credential?.passphrase);
@@ -284,7 +306,8 @@ export function createBackupExecutor (onIndexed: (plan: DestinationPlan) => Prom
          */
         const withRepository = async (mode: LockMode, what: string, attempt: () => Promise<{ code: number; output: string; lockTimeout?: boolean }>): Promise<number> => {
             for (let retry = 0; ; retry++) {
-                const waitSignal = context.waitUntil === undefined ? signal : AbortSignal.any ([signal, AbortSignal.timeout (Math.max (0, context.waitUntil - Date.now ()))]);
+                const deadline = waitUntil === undefined ? undefined : deadlineSignal (waitUntil);
+                const waitSignal = deadline ? AbortSignal.any ([signal, deadline.signal]) : signal;
                 let waited = false;
                 let release: (() => void) | undefined;
                 try {
@@ -297,7 +320,7 @@ export function createBackupExecutor (onIndexed: (plan: DestinationPlan) => Prom
                 } catch (error) {
                     if (!signal.aborted && waitSignal.aborted) throw new WaitExpired ('Skipped: the repository was still in use when the next scheduled run was due');
                     throw error;
-                }
+                } finally { deadline?.clear (); }
                 try {
                     if (waited || retry > 0) report ({ state: 'running', message: 'Running: ' + what });
                     context.started?.();
@@ -306,7 +329,7 @@ export function createBackupExecutor (onIndexed: (plan: DestinationPlan) => Prom
                     if (result.code === 0 || !(result.lockTimeout || isLockTimeout (result.output))) return result.code;
                 } finally { release?.(); }
                 const delay = retryDelays[Math.min (retry, retryDelays.length - 1)] ?? 60000;
-                if (context.waitUntil !== undefined && Date.now () + delay > context.waitUntil) {
+                if (waitUntil !== undefined && Date.now () + delay > waitUntil) {
                     throw new WaitExpired ('Skipped: the repository was locked by another program until the next scheduled run was due');
                 }
                 const holder = await externalLockHolder (repository.location);
@@ -329,7 +352,7 @@ export function createBackupExecutor (onIndexed: (plan: DestinationPlan) => Prom
                 // `borg list` only needs a shared lock: restores of this repository may run meanwhile.
                 const code = await withRepository ('shared', 'refresh restore index', () => stage ('Tree index', process.execPath,
                     [path.resolve (__dirname, '../tree.js'), '-c', '-a', target, '/^' + filter + '-' + archiveSuffix + '$'],
-                    { name: 'index', extraEnv: { BORG_WEBGUI_INDEX_REPO: repository.location, BORG_WEBGUI_LOCK_WAIT: String (lockWait) } }));
+                    { name: 'index', extraEnv: { BORG_WEBGUI_INDEX_REPO: repository.location, BORG_WEBGUI_LOCK_WAIT: String (borgLockWait ()) } }));
                 if (code === 0) {
                     if (!reusable) await fs.rename (target, file);
                     await recordIndexRepository (destination); await onIndexed (destination);
@@ -347,15 +370,16 @@ export function createBackupExecutor (onIndexed: (plan: DestinationPlan) => Prom
             }
             if (plan.kind === 'check') {
                 log.write (JSON.stringify ({ repository: plan.repository.id, action: 'check', verifyData: plan.verifyData }) + '\n');
-                return await withRepository ('exclusive', 'check', () => stage ('Borg check', 'borg', checkArguments (repository.location, plan.verifyData, lockWait), { name: 'check' }));
+                return await withRepository ('exclusive', 'check', () => stage ('Borg check', 'borg', checkArguments (repository.location, plan.verifyData, borgLockWait ()), { name: 'check' }));
             }
             if (plan.kind === 'compact') {
                 log.write (JSON.stringify ({ repository: plan.repository.id, action: 'compact' }) + '\n');
-                return await withRepository ('exclusive', 'compact', () => stage ('Borg compact', 'borg', compactArguments (repository.location, lockWait), { name: 'compact' }));
+                return await withRepository ('exclusive', 'compact', () => stage ('Borg compact', 'borg', compactArguments (repository.location, borgLockWait ()), { name: 'compact' }));
             }
             const destination = plan.destination;
             log.write (JSON.stringify ({ destination: destination.id, archive: run.archive, action: plan.kind, origin: destination.origin.type }) + '\n');
-            if (plan.kind === 'index') return await refreshIndex (destination);
+            // tree.js exits 1 for any failure: for an index job that is an error, not a Borg warning.
+            if (plan.kind === 'index') return await refreshIndex (destination) === 0 ? 0 : 2;
             const archive = run.archive;
             if (archive === undefined) throw Error ('A backup needs an archive name');
             const stdout: Buffer[] = [];
@@ -367,6 +391,7 @@ export function createBackupExecutor (onIndexed: (plan: DestinationPlan) => Prom
             };
             let createCode: number;
             if (destination.origin.type === 'ssh-pull') {
+                const host = destination.origin.host;
                 // The local `borg serve` takes the repository lock, so wait before connecting to the source host.
                 createCode = await withRepository ('exclusive', 'create archive', async () => {
                     stdout.length = 0; stdoutBytes = 0; afterHook = undefined;
@@ -382,7 +407,9 @@ export function createBackupExecutor (onIndexed: (plan: DestinationPlan) => Prom
                             current = name; mark (name);
                         };
                         let before: HookResult | undefined;
+                        let connected = false;
                         const server = await serveRepository (socketPath, repository.location, log.stream, () => {
+                            connected = true;
                             if (current === 'connect') enter ('create', 0);
                             else if (current === undefined) { current = 'create'; mark ('create'); }
                         });
@@ -396,11 +423,16 @@ export function createBackupExecutor (onIndexed: (plan: DestinationPlan) => Prom
                         let code: number | null = null;
                         mark ('connect');
                         try {
-                            const invocation = pullInvocation (destination, { id: run.id, archive }, socketPath, lockWait, minuteMs);
+                            const invocation = pullInvocation (destination, { id: run.id, archive }, socketPath, borgLockWait (), minuteMs);
                             const result = await stage ('Remote Borg create', 'ssh', invocation.args, { input: invocation.input, onStdout, borgLog: true, onMarker });
                             code = result.code;
                             const hook = destination.hooks.before;
                             if (before && before.code !== 0 && hook) throw Error ('The ' + hookProblem ('before', before, hook) + '; nothing was backed up');
+                            // Without its Borg reaching the repository, exit code 1 is no Borg warning: nothing was backed up.
+                            if (!connected && result.code !== 0) {
+                                throw Error ((hook ? 'The before hook or the connection to ' : 'The connection to ') + host +
+                                    ' failed (exit code ' + String (result.code) + '); nothing was backed up');
+                            }
                             return result;
                         } finally {
                             if (current) mark (current, code);
@@ -411,7 +443,7 @@ export function createBackupExecutor (onIndexed: (plan: DestinationPlan) => Prom
             } else {
                 createCode = await withRepository ('exclusive', 'create archive', () => withLocalHooks (destination, archive, () => {
                     stdout.length = 0; stdoutBytes = 0;
-                    return stage ('Borg create', 'borg', createArguments (destination, archive, repository.location, context.repositories ?? [], lockWait), { name: 'create', onStdout, borgLog: true });
+                    return stage ('Borg create', 'borg', createArguments (destination, archive, repository.location, context.repositories ?? [], borgLockWait ()), { name: 'create', onStdout, borgLog: true });
                 }));
             }
             // A failed after hook may have left a snapshot or mount behind: the run ends with a warning.
@@ -422,8 +454,16 @@ export function createBackupExecutor (onIndexed: (plan: DestinationPlan) => Prom
                 if (createCode <= 1) context.note?.('Backup operation finished, but the ' + problem);
                 createCode = Math.max (createCode, 1);
             }
+            waitUntil = undefined;
             if (createCode > 1) { log.write ('Create failed; skipping prune, compact, and indexing\n'); return createCode; }
             const { statistics, repositoryId, repositoryBytes } = createReport (stdout);
+            if (repositoryId === undefined && repository.borgId !== undefined) {
+                const problem = 'Borg did not report the repository ID, so prune, compaction and indexing were skipped';
+                log.write ('Warning: ' + problem + '\n');
+                context.note?.('Backup operation finished, but ' + problem);
+                if (statistics) context.record?.(statistics);
+                return Math.max (createCode, 1);
+            }
             // Pruning a different repository with this prefix could delete another installation's archives.
             if (repositoryId !== undefined && repository.borgId !== undefined && repositoryId !== repository.borgId) {
                 throw Error (repositoryMismatch (repository.location, repositoryId, repository.borgId));
@@ -432,8 +472,8 @@ export function createBackupExecutor (onIndexed: (plan: DestinationPlan) => Prom
             if (statistics) context.record?.(statistics);
             if (repositoryBytes !== undefined) context.recordSize?.(repositoryBytes);
             let result = createCode;
-            if (destination.retention?.enabled !== false) result = Math.max (result, await withRepository ('exclusive', 'prune', () => stage ('Borg prune', 'borg', pruneArguments (destination, lockWait), { name: 'prune' })));
-            if (repository.compact && result < 2) result = Math.max (result, await withRepository ('exclusive', 'compact', () => stage ('Borg compact', 'borg', compactArguments (repository.location, lockWait), { name: 'compact' })));
+            if (destination.retention?.enabled !== false) result = Math.max (result, await withRepository ('exclusive', 'prune', () => stage ('Borg prune', 'borg', pruneArguments (destination, borgLockWait ()), { name: 'prune' })));
+            if (repository.compact && result < 2) result = Math.max (result, await withRepository ('exclusive', 'compact', () => stage ('Borg compact', 'borg', compactArguments (repository.location, borgLockWait ()), { name: 'compact' })));
             if (destination.index) result = Math.max (result, await refreshIndex (destination));
             return result;
         } catch (error) {

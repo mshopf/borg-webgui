@@ -67,6 +67,9 @@ test ('version 2 defaults are filled in and unsafe or inconsistent documents are
         [doc => { doc.repositories[0].credential = 'missing'; }, /Unknown credential missing in repository local/],
         [doc => { doc.sources[0].origin = { type: 'ssh-pull', host: 'h', user: 'root', credential: 'missing' }; }, /Unknown credential missing in source files/],
         [doc => { doc.sources[0].destinations.push ({ id: 'files-again', name: 'Again', repository: 'local' }); }, /Two destinations of source files use repository local/],
+        // Another ID for the same location is the same repository.
+        [doc => { doc.repositories.push ({ id: 'alias', name: 'Alias', location: '/backup/./files' }); doc.sources[0].destinations.push ({ id: 'files-again', name: 'Again', repository: 'alias' }); },
+            /Two destinations of source files use repository alias \(\/backup\/files\)/],
         [doc => { doc.sources[0].restore = { extractArgs: ['--sparse', '--exclude-from', '/etc/shadow'] }; }, /Allowed extract arguments/],
         [doc => { doc.sources[0].origin = { type: 'external' }; }, /External source files has no paths/],
         [doc => { doc.sources[0].origin = { type: 'external' }; doc.sources[0].paths = []; doc.sources[0].destinations[0].retention = { daily: 1 }; }, /have no retention or compression/],
@@ -198,6 +201,19 @@ test ('service serializes work, rejects overlapping runs and can cancel queued w
     assert.deepEqual (calls, ['host-root']);
     assert.equal (service.runs ().find (run => run.id === first.id).state, 'warning');
     assert.equal (service.runs ().find (run => run.id === second.id).state, 'cancelled');
+});
+
+test ('local backups never include the configuration and state of this service, even without the webgui template', t => {
+    const previous = process.env.BORG_WEBGUI_CONFIG_DIR;
+    t.after (() => { if (previous === undefined) delete process.env.BORG_WEBGUI_CONFIG_DIR; else process.env.BORG_WEBGUI_CONFIG_DIR = previous; });
+    delete process.env.BORG_WEBGUI_CONFIG_DIR;
+    const plan = planOf (definition ({ templates: [] }));
+    assert.deepEqual (effectiveExclusions (plan), ['pp:' + path.resolve ('etc'), 'pp:' + path.resolve ('var'), 'pp:/backup/repo']);
+    process.env.BORG_WEBGUI_CONFIG_DIR = '/srv/borg-webgui-config';
+    assert.ok (effectiveExclusions (plan).includes ('pp:/srv/borg-webgui-config'));
+    // Paths of a pulled host are not this server's.
+    const pulled = planOf (definition ({ mode: 'pull', remote: { host: 'h', user: 'root' }, templates: [] }));
+    assert.deepEqual (effectiveExclusions (pulled), []);
 });
 
 test ('automatic exclusions use literal Borg path prefixes while user patterns stay patterns', () => {

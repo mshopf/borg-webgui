@@ -17,7 +17,7 @@ const { sessionRoutes } = require ('../dist/http/session');
 const password = 'session-test-password';
 const ui = { 'X-Requested-With': 'borg-webgui' };
 
-async function fixture (t, { settings = {}, tls } = {}) {
+async function fixture (t, { settings = {}, tls, verifier } = {}) {
     const dir = await fs.mkdtemp (path.join (os.tmpdir (), 'borg-sessions-'));
     t.after (() => fs.rm (dir, { recursive: true, force: true }));
     const hash = await argon2.hash (password);
@@ -28,7 +28,7 @@ async function fixture (t, { settings = {}, tls } = {}) {
     });
     const state = await StateStore.open (path.join (dir, 'var'));
     const clock = { now: Date.parse ('2026-12-04T08:00:00Z') };
-    const access = new AccessControl (store, state, { clock: () => new Date (clock.now),
+    const access = new AccessControl (store, state, { clock: () => new Date (clock.now), verifier,
         settings: () => ({ idleMinutes: 30, maxDays: 2, lockoutFailures: 10, lockoutMinutes: 15, ...settings }) });
     const service = new BackupService (store, state, async () => 0);
     const app = express ();
@@ -207,6 +207,75 @@ test ('failures from one address are delayed across user names; Basic failures c
     const throttled = (await signIn ('admin')).response;
     assert.equal (throttled.status, 429);
     assert.equal (throttled.headers.get ('retry-after'), '1');
+});
+
+test ('with a one-minute idle time, last_seen is written often enough to keep an active session', async t => {
+    const { call, clock, signIn } = await fixture (t, { settings: { idleMinutes: 1 } });
+    const { cookie } = await signIn ();
+    for (let step = 0; step < 5; step++) {
+        clock.now += 40 * 1000;
+        assert.equal ((await call ('/api/echo', { cookie, headers: ui })).status, 200, 'step ' + step);
+    }
+    clock.now += 61 * 1000;
+    assert.equal ((await call ('/api/echo', { cookie, headers: ui })).status, 401);
+});
+
+test ('sessions are bound to the password hash: a new hash ends old cookies even when their sessions were not deleted', async t => {
+    const { call, signIn, state, store } = await fixture (t);
+    const { cookie } = await signIn ();
+    const newHash = await argon2.hash ('a-completely-new-password');
+    // As after a crash between saving the new hash and deleting the sessions.
+    await store.update (draft => { draft.users.find (user => user.id === 'alice').passwordHash = newHash; });
+    assert.equal ((await call ('/api/echo', { cookie, headers: ui })).status, 401);
+    // A session stored before sessions were bound to a password does not authenticate either.
+    const { createHash } = require ('node:crypto');
+    state.createSession ({ idHash: createHash ('sha256').update ('legacy-token').digest ('hex'), user: 'alice', created: '2026-12-04T08:00:00.000Z',
+        lastSeen: '2026-12-04T08:00:00.000Z', expires: '2026-12-06T08:00:00.000Z', address: '', userAgent: '' });
+    assert.equal ((await call ('/api/echo', { cookie: 'borg_session=legacy-token', headers: ui })).status, 401);
+});
+
+test ('a password changed or an account disabled while Argon2 runs wins over the verification that started before', async t => {
+    const { call, signIn, store } = await fixture (t);
+    const verify = argon2.verify;
+    let during;
+    t.mock.method (argon2, 'verify', async (...args) => {
+        const result = await verify (...args);
+        const hook = during;
+        during = undefined;
+        await hook?.();
+        return result;
+    });
+    const newHash = await argon2.hash ('a-completely-new-password');
+    during = () => store.update (draft => { draft.users.find (user => user.id === 'alice').passwordHash = newHash; });
+    assert.equal ((await signIn ()).response.status, 401);
+    during = () => store.update (draft => { draft.users.find (user => user.id === 'admin').enabled = false; });
+    const basic = await call ('/api/echo', { headers: { Authorization: 'Basic ' + Buffer.from ('admin:' + password).toString ('base64') } });
+    assert.equal (basic.status, 401);
+    assert.equal ((await signIn ('alice', 'a-completely-new-password')).response.status, 200);
+});
+
+test ('parallel sign-ins count against the throttle before Argon2 runs, and Argon2 runs only a few at a time', async t => {
+    const verify = argon2.verify;
+    let verifications = 0;
+    t.mock.method (argon2, 'verify', async (...args) => {
+        verifications++;
+        await new Promise (resolve => { setTimeout (resolve, 100); });
+        return verify (...args);
+    });
+    const { signIn, state } = await fixture (t);
+    for (let failure = 0; failure < 4; failure++) assert.equal ((await signIn ('alice', 'wrong-password')).response.status, 401);
+    verifications = 0;
+    // The fifth failure is still being checked: the parallel attempts already count it.
+    const statuses = (await Promise.all ([1, 2, 3].map (() => signIn ('alice', 'wrong-password')))).map (result => result.response.status).sort ();
+    assert.deepEqual (statuses, [401, 429, 429]);
+    assert.equal (verifications, 1);
+    assert.equal (state.auditEntries (undefined, 100).filter (entry => entry.action === 'session.failed').length, 5);
+
+    const gated = await fixture (t, { verifier: { concurrency: 1, queue: 0 } });
+    const [first, second] = await Promise.all ([gated.signIn ('alice'), gated.signIn ('admin')]);
+    assert.deepEqual ([first.response.status, second.response.status].sort (), [200, 429]);
+    const refused = first.response.status === 429 ? first.response : second.response;
+    assert.deepEqual ([await refused.json (), refused.headers.get ('retry-after')], [{ error: 'Too many sign-ins at once; try again shortly' }, '1']);
 });
 
 const hasOpenssl = spawnSync ('openssl', ['version']).status === 0;

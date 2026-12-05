@@ -92,15 +92,26 @@ function SourceEditor ({ config, saved }: { config: AdminConfig; saved?: Source 
     }, [config]);
 
     const update = (change: (source: Source) => Source) => { setDraft (current => change (current)); setSavedNow (false); };
-    const reload = () => {
-        const current = config.sources.find (source => source.id === base?.id);
-        if (!current) { navigate ({ view: 'sources' }); return; }
-        setBase (current);
-        setDraft (structuredClone (current));
-        setStale (false);
-        setError (undefined);
+    // The source as the server stores it now: the cached configuration may lag behind a refused save.
+    const reload = async () => {
+        setBusy (true);
+        try {
+            const stored = await store.refreshConfig (config => {
+                const current = config.sources.find (source => source.id === base?.id);
+                if (!current) return;
+                setBase (current);
+                setDraft (structuredClone (current));
+                setStale (false);
+                setError (undefined);
+            });
+            if (!stored.sources.some (source => source.id === base?.id)) navigate ({ view: 'sources' });
+        } catch (reason) {
+            setError ('Not reloaded: ' + errorText (reason));
+        } finally { setBusy (false); }
     };
     const save = async () => {
+        // The revision read is outdated: saving would only be refused.
+        if (stale) return;
         setBusy (true);
         setError (undefined);
         try {
@@ -118,7 +129,7 @@ function SourceEditor ({ config, saved }: { config: AdminConfig; saved?: Source 
         } finally { setBusy (false); }
     };
     const remove = async () => {
-        if (!base) return;
+        if (!base || stale) return;
         setBusy (true);
         setError (undefined);
         try {
@@ -145,17 +156,17 @@ function SourceEditor ({ config, saved }: { config: AdminConfig; saved?: Source 
                     {deleting ? <>
                         <span class="hint">Delete {base?.name} and its {base?.destinations.length === 1 ? 'destination' : String (base?.destinations.length ?? 0) + ' destinations'}? Archives stay in the repositories.</span>
                         <button type="button" class="btn" onClick={() => { setDeleting (false); }}>Keep source</button>
-                        <button type="button" class="btn danger" disabled={busy} onClick={() => { void remove (); }}>Delete source</button>
+                        <button type="button" class="btn danger" disabled={busy || stale} onClick={() => { void remove (); }}>Delete source</button>
                     </> : <>
                         <span class="hint" aria-live="polite">{base && changed > 0 ? 'Unsaved changes in ' + (changed === 1 ? '1 field' : String (changed) + ' fields') : savedNow ? 'Saved' : ''}</span>
                         {base && <button type="button" class="btn ghost danger" onClick={() => { setDeleting (true); }}>Delete source</button>}
                         {base && changed > 0 && <button type="button" class="btn" onClick={() => { setDraft (structuredClone (base)); setError (undefined); }}>Discard</button>}
-                        <button type="button" class="btn primary" disabled={busy || !dirty} onClick={() => { void save (); }}>Save source</button>
+                        <button type="button" class="btn primary" disabled={busy || !dirty || stale} onClick={() => { void save (); }}>Save source</button>
                     </>}
                 </div>
             </div>
             <div class="stack">
-                {stale && <Notice tone="warn" action={<button type="button" class="btn s" onClick={reload}>Reload</button>}>{conflictMessage}</Notice>}
+                {stale && <Notice tone="warn" action={<button type="button" class="btn s" disabled={busy} onClick={() => { void reload (); }}>Reload</button>}>{conflictMessage}</Notice>}
                 {error && <Notice>{error}</Notice>}
                 <div class="editor">
                     <section class="panel">

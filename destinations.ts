@@ -90,6 +90,10 @@ export function destinationPlans (document: ManagementDocument): DestinationPlan
     }
     return plans;
 }
+/** Runs on its schedule: enabled, and not an external destination without a restore index (which has nothing to run). */
+export function scheduled (plan: Pick<DestinationPlan, 'enabled' | 'origin' | 'index'>): boolean {
+    return plan.enabled && (plan.origin.type !== 'external' || plan.index);
+}
 export function destinationPlan (document: ManagementDocument, id: string): DestinationPlan | undefined {
     return destinationPlans (document).find (plan => plan.id === id);
 }

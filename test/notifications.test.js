@@ -45,11 +45,14 @@ echo "ARGS $*" >> "${dir}/mail.txt"; cat >> "${dir}/mail.txt"; echo "<<<END" >> 
 `, { mode: 0o755 });
     // A webhook receiver; it answers 500 while `failing` is set.
     const received = [];
-    const receiver = { failing: false };
+    // `hold`: answers wait for it (a slow receiver).
+    const receiver = { failing: false, hold: Promise.resolve () };
     const hook = http.createServer ((req, res) => {
         let body = '';
         req.on ('data', chunk => { body += chunk; });
-        req.on ('end', () => { received.push ({ path: req.url, authorization: req.headers.authorization, body: JSON.parse (body) }); res.writeHead (receiver.failing ? 500 : 204).end (); });
+        req.on ('end', () => { void receiver.hold.then (() => {
+            received.push ({ path: req.url, authorization: req.headers.authorization, body: JSON.parse (body) }); res.writeHead (receiver.failing ? 500 : 204).end ();
+        }); });
     });
     hook.listen (0);
     await new Promise (resolve => { hook.once ('listening', resolve); });
@@ -103,7 +106,7 @@ async function configure (store, notifications) {
 
 test ('notifications report the begin and end of each problem, at most once an hour, and survive a restart', async t => {
     const { store, state, maintenance, notifier, received, mails, hookUrl, setNow, advance, config } = await sandbox (t);
-    state.firstSeen ('web-local', new Date ('2026-12-04T00:00:00Z'));
+    state.observeDestination ('web-local', 'schedule', 'local', new Date ('2026-12-04T00:00:00Z'));
     // Problems that exist before notifications are configured are not reported afterwards.
     state.putJob (job ({ state: 'skipped', message: 'Missed: the server was not running at 03:00 (UTC)', startedAt: undefined }));
     notifier.evaluate ();
@@ -188,8 +191,8 @@ test ('repository checks and disk space are reported; delivery failures are audi
     const { store, state, maintenance, notifier, received, receiver, mails, hookUrl, dir, spaces, setNow } = await sandbox (t);
     await configure (store, { email: ['ops@example.org'], webhook: hookUrl });
     // Checks were enabled at 10:00 on December 4th and never ran.
-    maintenance.tick ();
     spaces['/repo/mail'] = { bavail: 3, blocks: 100, bsize: 1000 };
+    maintenance.tick ();
     await maintenance.refreshSpace ();
     notifier.evaluate ();
     await notifier.idle ();
@@ -307,4 +310,63 @@ test ('sendmail failures and timeouts are errors', async t => {
     await assert.rejects (sendMail (path.join (dir, 'missing'), ['a@b.c'], 'Subject', 'Body'), /ENOENT/);
     await fs.writeFile (path.join (dir, 'slow'), '#!/bin/sh\nexec sleep 10\n', { mode: 0o755 });
     await assert.rejects (sendMail (path.join (dir, 'slow'), ['a@b.c'], 'Subject', 'Body', 200), /sendmail exited with code 2/);
+});
+
+test ('a message is reported only after its delivery: a stop before dispatch sends it after the restart', async t => {
+    const { store, state, maintenance, notifier, received, hookUrl, config } = await sandbox (t);
+    await configure (store, { webhook: hookUrl });
+    state.putJob (job ({ queuedAt: '2026-12-04T09:00:00.000Z', state: 'error', exitCode: 2, message: 'Backup operation failed; see log' }));
+    // The process ends while the message is still on its way.
+    let end;
+    t.mock.method (notifier, 'deliver', () => new Promise (resolve => { end = () => { resolve ([]); }; }));
+    notifier.evaluate ();
+    await new Promise (resolve => { setImmediate (resolve); });
+    assert.equal (state.notificationStates ()[0].notified, false);
+    const restarted = new Notifier (store, state, maintenance, { config: () => config, clock: () => new Date ('2026-12-04T10:05:00Z') });
+    restarted.evaluate ();
+    await restarted.idle ();
+    assert.deepEqual (received.map (item => [item.body.event, item.body.kind]), [['problem', 'failed']]);
+    assert.deepEqual (state.notificationStates ().map (row => [row.notified, row.reported, row.notifiedAt]), [[true, true, '2026-12-04T10:05:00.000Z']]);
+    end ();
+});
+
+test ('the hourly limit and whether a message is still due are decided at dispatch, not when it was queued', async t => {
+    const { store, state, notifier, received, receiver, hookUrl, setNow } = await sandbox (t);
+    await configure (store, { webhook: hookUrl });
+    const mailJob = fields => job ({ target: 'mail-local', sourceId: 'mail', ...fields });
+    let release;
+    receiver.hold = new Promise (resolve => { release = resolve; });
+    // Two problems at 10:00; the receiver is slow, so the second (web) waits behind the first (mail).
+    state.putJob (mailJob ({ queuedAt: '2026-12-04T09:00:00.000Z', state: 'error', message: 'Backup operation failed; see log' }));
+    state.putJob (job ({ queuedAt: '2026-12-04T09:00:00.000Z', state: 'error', message: 'Backup operation failed; see log' }));
+    notifier.evaluate ();
+    // At 11:10 the receiver answers: the second problem is dispatched now, and its hour starts now.
+    setNow ('2026-12-04T11:10:00Z');
+    release ();
+    await notifier.idle ();
+    assert.deepEqual (received.map (item => [item.body.event, item.body.subject.id]), [['problem', 'mail-local'], ['problem', 'web-local']]);
+    const web = () => state.notificationStates ().find (row => row.key === 'failed:destination:web-local');
+    assert.equal (web ().notifiedAt, '2026-12-04T11:10:00.000Z');
+    // It ends at 11:15: no recovery right behind the problem.
+    state.putJob (job ({ queuedAt: '2026-12-04T11:12:00.000Z' }));
+    setNow ('2026-12-04T11:15:00Z');
+    notifier.evaluate ();
+    await notifier.idle ();
+    assert.equal (received.length, 2);
+    setNow ('2026-12-04T12:10:01Z');
+    notifier.evaluate ();
+    await notifier.idle ();
+    assert.deepEqual (received.slice (2).map (item => [item.body.event, item.body.subject.id]), [['recovery', 'web-local']]);
+    // A problem that ended while its message waited is not sent at all.
+    receiver.hold = new Promise (resolve => { release = resolve; });
+    state.putJob (mailJob ({ queuedAt: '2026-12-04T12:20:00.000Z' }));
+    state.putJob (job ({ queuedAt: '2026-12-04T12:30:00.000Z', state: 'error', message: 'Backup operation failed; see log' }));
+    setNow ('2026-12-04T13:20:00Z');
+    notifier.evaluate ();
+    state.putJob (job ({ queuedAt: '2026-12-04T13:21:00.000Z' }));
+    setNow ('2026-12-04T13:22:00Z');
+    notifier.evaluate ();
+    release ();
+    await notifier.idle ();
+    assert.deepEqual (received.slice (3).map (item => [item.body.event, item.body.subject.id]), [['recovery', 'mail-local']]);
 });
