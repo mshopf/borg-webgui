@@ -153,6 +153,36 @@ Local mode reads the filesystem on the server, or a filesystem already mounted
 there. A repository's SSH host key must already be trusted by the service account.
 Repository initialization is never automatic during a backup.
 
+### Hooks
+
+A source can run a command before and after `borg create` (`hooks.before`,
+`hooks.after`, each `{ command, timeoutMinutes }`), e.g. to create and mount a snapshot
+and to remove it again. Hooks are shell commands (`sh -c`) run as the service account,
+usually root, so only administrators edit them; the audit log records that they changed,
+not the commands.
+
+- **before** runs once the run holds its repository, right before `borg create`. A
+  non-zero exit, or its time limit, ends the run as failed ("The before hook failed
+  with exit code 3; nothing was backed up"); the after hook does not run then.
+- **after** runs after `borg create` whenever the before hook succeeded (or there is
+  none), also after a failed or cancelled create, so it can undo what the before hook
+  did. Its failure turns a successful run into a warning ("Backup operation finished,
+  but the after hook failed with exit code 1"); prune, compact and index still run.
+- When Borg finds the repository locked by another program and the create is retried
+  later, both hooks run again for each attempt.
+
+Hooks get `BORG_WEBGUI_SOURCE`, `BORG_WEBGUI_DESTINATION`, `BORG_WEBGUI_ARCHIVE`,
+`BORG_WEBGUI_HOOK` (`before` or `after`) and, after, `BORG_WEBGUI_CREATE_EXIT` (Borg's
+exit code); never the repository passphrase. Their output appears in the run's log, and
+they are stages of the run (`before-hook`, `after-hook`) with their durations and exit
+codes. A hook that exceeds `timeoutMinutes` (default 10) is terminated.
+
+Local sources run hooks on this server in a new private directory (`0700`, removed
+afterwards). SSH pull sources run them on the source host, in the same SSH session as
+the remote `borg create`: they are part of the script sent on SSH's stdin, read
+`/dev/null` as their stdin, write their output to stderr, and run under `timeout`, which
+the source host must provide (GNU coreutils or BSD). External sources have no hooks.
+
 ### External sources
 
 An external source has no paths: another program (a cron job, another host) writes
@@ -327,17 +357,17 @@ and saved to the job every 30 seconds. Lock timeouts are recognized by Borg's
 `msgid` `LockTimeout` (plain text as a fallback).
 
 Each run records its `stages` (`{ name, startedAt, finishedAt, exitCode }`):
-`connect` (pull mode, until the source host's Borg reaches the repository),
-`create`, `prune`, `compact`, `index`, or `initialize`; an index refresh of an
-external source has only `index`. The main page shows the percentage while a backup
-runs.
+`connect` (pull mode, until the source host's Borg reaches the repository or starts
+the before hook), `before-hook`, `create`, `after-hook`, `prune`, `compact`, `index`,
+`initialize` or `check`; an index refresh of an external source has only `index`.
+The main page shows the percentage while a backup runs.
 
 ## Remote/pull mode
 
 Pull mode replaces `borgpull.sh` and the remote `borg.sh` invocation with
 server-managed Borg commands. The source host needs:
 
-- Borg 1.x and `socat` in the remote account's PATH;
+- Borg 1.x and `socat` in the remote account's PATH (and `timeout` for hooks);
 - SSH key authentication from the server and permission to read the source paths;
 - an SSH daemon that permits remote Unix-domain socket forwarding;
 - sufficient remote Borg cache/config space and any required repository key.

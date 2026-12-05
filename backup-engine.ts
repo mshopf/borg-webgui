@@ -6,6 +6,7 @@ import type { ChildProcess } from 'node:child_process';
 import type { Writable } from 'node:stream';
 import { once } from 'node:events';
 import { DEFAULT_RETENTION } from './management-schema';
+import type { Hook } from './management-schema';
 import type { DestinationPlan, RepositoryPlan } from './destinations';
 import { backupStatisticsSchema } from './state-store';
 import type { BackupStatistics } from './state-store';
@@ -13,6 +14,7 @@ import type { ExecutionContext, RunRef, StageName } from './backup-runtime';
 import { BackupLog, BORG_TERMINATION_GRACE_MS, OutputTail, command, credentialEnvironment, privateRunDirectory, shellQuote, sleep, terminate } from './backup-process';
 import { RepositoryLocks, describeHolders, externalLockHolder, isLockTimeout } from './repository-lock';
 import { BorgLogFormatter } from './borg-log';
+import type { StageMarker } from './borg-log';
 import type { LockMode } from './repository-lock';
 import { effectiveExclusions } from './exclusion-templates';
 import { treeFile, indexMatchesRepository, recordIndexRepository } from './backup-index';
@@ -74,8 +76,20 @@ export async function serveRepository (socketPath: string, repository: string, o
     } };
 }
 
-/** The SSH identity comes from the source's credential, the passphrase from the repository's. */
-export function pullInvocation (plan: DestinationPlan, run: { id: string; archive: string }, localSocket: string, lockWait = DEFAULT_LOCK_WAIT_SECONDS): { args: string[]; input: string } {
+/** Variables every hook gets; hooks never see repository secrets. */
+function hookVariables (plan: DestinationPlan, archive: string): Record<string, string> {
+    return { BORG_WEBGUI_SOURCE: plan.sourceId, BORG_WEBGUI_DESTINATION: plan.id, BORG_WEBGUI_ARCHIVE: archive };
+}
+/** GNU and BSD `timeout` exit with 124 when the time limit ended the command, 137 when it had to be killed. */
+const TIMEOUT_EXITS = [124, 137];
+
+/**
+ * The SSH identity comes from the source's credential, the passphrase from the repository's. Hooks run in
+ * the same remote shell, before and after `borg create`, with `timeout` and without the passphrase; their
+ * stdin is /dev/null (it carries this script) and their output goes to stderr. Stage markers on stderr
+ * tell the server when each starts and ends.
+ */
+export function pullInvocation (plan: DestinationPlan, run: { id: string; archive: string }, localSocket: string, lockWait = DEFAULT_LOCK_WAIT_SECONDS, minuteMs = 60000): { args: string[]; input: string } {
     if (plan.origin.type !== 'ssh-pull') throw Error ('Not a pull source: ' + plan.sourceId);
     const remote = plan.origin;
     const identity = plan.originCredential?.sshIdentityFile;
@@ -86,14 +100,23 @@ export function pullInvocation (plan: DestinationPlan, run: { id: string; archiv
         '-o', 'ServerAliveInterval=30', '-o', 'ServerAliveCountMax=3', '-o', 'IPQoS=af11',
         '-p', String (remote.port), ...(identity ? ['-i', identity] : []),
         '-R', remoteSocket + ':' + localSocket, '--', remote.user + '@' + remote.host, 'sh -s'];
+    const { before, after } = plan.hooks;
+    const hook = (which: 'before' | 'after', value: Hook, variables: string) => 'rc=0; BORG_WEBGUI_HOOK=' + which + variables + ' timeout -k 10 ' +
+        String (value.timeoutMinutes * minuteMs / 1000) + ' sh -c ' + shellQuote (value.command) + ' </dev/null 1>&2 || rc=$?';
+    const create = 'borg ' + createArguments (plan, run.archive, 'ssh://borg@localhost' + plan.repository.location, [], lockWait).map (shellQuote).join (' ');
     // Deliver credentials and the quoted command via stdin, never process arguments.
     const input = ['set +x', 'set -eu', 'umask 077',
         'trap ' + shellQuote ('rm -f -- ' + shellQuote (remoteSocket)) + ' EXIT HUP INT TERM',
-        'unset BORG_PASSCOMMAND BORG_PASSPHRASE_FD',
+        'unset BORG_PASSCOMMAND BORG_PASSPHRASE_FD BORG_PASSPHRASE',
         'export LC_ALL=C',
+        ...(before || after ? [
+            'export ' + Object.entries (hookVariables (plan, run.archive)).map (([key, value]) => key + '=' + shellQuote (value)).join (' '),
+            'mark () { printf \'{"type":"borg_webgui_stage","run":"%s","name":"%s","event":"%s","exitCode":%s}\\n\' ' + shellQuote (run.id) + ' "$1" "$2" "${3:-null}" >&2; }'] : []),
+        ...(before ? ['mark before-hook start', hook ('before', before, ''), 'mark before-hook end "$rc"', '[ "$rc" -eq 0 ] || exit "$rc"'] : []),
         'export BORG_RSH=' + shellQuote (rsh),
         ...(passphrase !== undefined ? ['export BORG_PASSPHRASE=' + shellQuote (passphrase)] : []),
-        'borg ' + createArguments (plan, run.archive, 'ssh://borg@localhost' + plan.repository.location, [], lockWait).map (shellQuote).join (' '),
+        ...(after ? ['created=0', create + ' || created=$?', 'unset BORG_PASSPHRASE', 'mark after-hook start "$created"',
+            hook ('after', after, ' BORG_WEBGUI_CREATE_EXIT="$created"'), 'mark after-hook end "$rc"', 'exit "$created"'] : [create]),
         ''].join ('\n');
     return { args, input };
 }
@@ -136,6 +159,14 @@ export interface ExecutorOptions {
     lockWaitSeconds?: () => number;
     /** Delays before retrying after Borg reported a lock held outside this server. */
     retryDelaysMs?: readonly number[];
+    /** Length of a minute of a hook's time limit; tests shorten it. */
+    minuteMs?: number;
+}
+/** How a hook ended. */
+interface HookResult { code: number; timedOut: boolean }
+function hookProblem (which: 'before' | 'after', result: HookResult, hook: Hook): string {
+    const limit = String (hook.timeoutMinutes) + (hook.timeoutMinutes === 1 ? ' minute' : ' minutes');
+    return which + ' hook ' + (result.timedOut ? 'timed out after ' + limit : 'failed with exit code ' + String (result.code));
 }
 const DEFAULT_RETRY_DELAYS_MS = [60000, 120000, 300000, 600000];
 /** What a job does: back up or index a destination, or initialize, check or compact a repository. */
@@ -161,6 +192,7 @@ function time (milliseconds: number): string {
 export function createBackupExecutor (onIndexed: (plan: DestinationPlan) => Promise<void> = async () => {}, options: ExecutorOptions = {}) {
     const locks = options.locks ?? new RepositoryLocks ();
     const retryDelays = options.retryDelaysMs ?? DEFAULT_RETRY_DELAYS_MS;
+    const minuteMs = options.minuteMs ?? 60000;
     return async (plan: ExecutionPlan, run: RunRef, signal: AbortSignal, context: ExecutionContext = {}): Promise<number> => {
         const lockWait = options.lockWaitSeconds?.() ?? DEFAULT_LOCK_WAIT_SECONDS;
         const repository = planRepository (plan);
@@ -179,12 +211,15 @@ export function createBackupExecutor (onIndexed: (plan: DestinationPlan) => Prom
             extraEnv?: NodeJS.ProcessEnv;
             /** Stderr is Borg's --log-json output: write it readably and report progress. */
             borgLog?: boolean;
+            /** Stage markers of the remote script (pull mode). */
+            onMarker?: (marker: StageMarker) => void;
         }
-        const stage = async (label: string, bin: string, args: string[], { name, input, onStdout, extraEnv, borgLog }: StageOptions = {}) => {
+        const stage = async (label: string, bin: string, args: string[], { name, input, onStdout, extraEnv, borgLog, onMarker }: StageOptions = {}) => {
             signal.throwIfAborted ();
             log.write ('\n' + new Date ().toISOString () + ' ' + label + '\n');
             const stderr = new OutputTail ();
-            const formatter = borgLog ? new BorgLogFormatter (text => { log.write (text); }, context.progress) : undefined;
+            const formatter = borgLog ? new BorgLogFormatter (text => { log.write (text); }, context.progress, undefined,
+                onMarker && { run: run.id, handle: onMarker }) : undefined;
             if (name) mark (name);
             let code: number | null = null;
             try {
@@ -196,6 +231,48 @@ export function createBackupExecutor (onIndexed: (plan: DestinationPlan) => Prom
             }
             log.write (label + ' exit code: ' + code + '\n');
             return { code, output: stderr.text, lockTimeout: formatter?.lockTimeout ?? false };
+        };
+        /**
+         * A hook on this server: `sh -c` in a private directory, without repository secrets, output in the log.
+         * The after hook also runs when the job was cancelled, as it undoes what the before hook did.
+         */
+        const runHook = async (which: 'before' | 'after', hook: Hook, env: NodeJS.ProcessEnv, cwd: string): Promise<HookResult> => {
+            const name = which === 'before' ? 'before-hook' : 'after-hook';
+            const title = which === 'before' ? 'Before hook' : 'After hook';
+            log.write ('\n' + new Date ().toISOString () + ' ' + title + ' (time limit ' + String (hook.timeoutMinutes) + ' minutes)\n');
+            const limit = AbortSignal.timeout (hook.timeoutMinutes * minuteMs);
+            mark (name);
+            let code: number | null = null;
+            try {
+                code = await command ('sh', ['-c', hook.command], log.stream, { env: { ...env, BORG_WEBGUI_HOOK: which }, cwd, input: '',
+                    signal: which === 'before' ? AbortSignal.any ([signal, limit]) : limit });
+            } finally { mark (name, code); }
+            log.write (title + (limit.aborted ? ' timed out' : ' exit code: ' + String (code)) + '\n');
+            return { code, timedOut: limit.aborted };
+        };
+        /** The result of the after hook of the latest attempt to create the archive. */
+        let afterHook: HookResult | undefined;
+        const withLocalHooks = async (destination: DestinationPlan, archive: string, create: () => Promise<{ code: number; output: string; lockTimeout: boolean }>) => {
+            const { before, after } = destination.hooks;
+            afterHook = undefined;
+            if (!before && !after) return create ();
+            const directory = await privateRunDirectory (run.id);
+            try {
+                const env: NodeJS.ProcessEnv = { ...process.env, LC_ALL: 'C', ...hookVariables (destination, archive) };
+                for (const key of ['BORG_PASSPHRASE', 'BORG_PASSCOMMAND', 'BORG_PASSPHRASE_FD']) delete env[key];
+                if (before) {
+                    const result = await runHook ('before', before, env, directory);
+                    if (result.code !== 0) throw Error ('The ' + hookProblem ('before', result, before) + '; nothing was backed up');
+                }
+                let created: number | undefined;
+                try {
+                    const result = await create ();
+                    created = result.code;
+                    return result;
+                } finally {
+                    if (after) afterHook = await runHook ('after', after, { ...env, BORG_WEBGUI_CREATE_EXIT: String (created ?? 2) }, directory);
+                }
+            } finally { await fs.rm (directory, { recursive: true, force: true }); }
         };
         /**
          * Waits in this server's repository lock (reported to the UI as "waiting"), runs one stage, and
@@ -289,37 +366,58 @@ export function createBackupExecutor (onIndexed: (plan: DestinationPlan) => Prom
             if (destination.origin.type === 'ssh-pull') {
                 // The local `borg serve` takes the repository lock, so wait before connecting to the source host.
                 createCode = await withRepository ('exclusive', 'create archive', async () => {
-                    stdout.length = 0; stdoutBytes = 0;
+                    stdout.length = 0; stdoutBytes = 0; afterHook = undefined;
                     const directory = await privateRunDirectory (run.id);
                     try {
                         const socketPath = path.join (directory, 'repo.sock');
                         // AF_UNIX addresses have a small OS-specific size limit.
                         if (Buffer.byteLength (socketPath) > 100) throw Error ('Run directory path is too long for a Unix socket');
-                        // Connecting lasts until the remote Borg opens the forwarded repository socket.
-                        let connected = false;
+                        // Connecting lasts until the remote script starts a hook or its Borg opens the forwarded repository socket.
+                        let current: StageName | undefined = 'connect';
+                        const enter = (name: StageName, previousExit: number | null) => {
+                            if (current) mark (current, previousExit);
+                            current = name; mark (name);
+                        };
+                        let before: HookResult | undefined;
                         const server = await serveRepository (socketPath, repository.location, log.stream, () => {
-                            if (connected) return;
-                            connected = true;
-                            mark ('connect', 0); mark ('create');
+                            if (current === 'connect') enter ('create', 0);
+                            else if (current === undefined) { current = 'create'; mark ('create'); }
                         });
+                        const onMarker = (marker: StageMarker) => {
+                            // The after hook starts when Borg ended: its marker carries Borg's exit code.
+                            if (marker.event === 'start') { enter (marker.name, marker.name === 'after-hook' ? marker.exitCode : 0); return; }
+                            if (current === marker.name) { mark (marker.name, marker.exitCode); current = undefined; }
+                            const result = { code: marker.exitCode ?? 2, timedOut: TIMEOUT_EXITS.includes (marker.exitCode ?? 0) };
+                            if (marker.name === 'before-hook') before = result; else afterHook = result;
+                        };
                         let code: number | null = null;
                         mark ('connect');
                         try {
-                            const invocation = pullInvocation (destination, { id: run.id, archive }, socketPath, lockWait);
-                            const result = await stage ('Remote Borg create', 'ssh', invocation.args, { input: invocation.input, onStdout, borgLog: true });
+                            const invocation = pullInvocation (destination, { id: run.id, archive }, socketPath, lockWait, minuteMs);
+                            const result = await stage ('Remote Borg create', 'ssh', invocation.args, { input: invocation.input, onStdout, borgLog: true, onMarker });
                             code = result.code;
+                            const hook = destination.hooks.before;
+                            if (before && before.code !== 0 && hook) throw Error ('The ' + hookProblem ('before', before, hook) + '; nothing was backed up');
                             return result;
                         } finally {
-                            mark (connected ? 'create' : 'connect', code);
+                            if (current) mark (current, code);
                             await server.close ();
                         }
                     } finally { await fs.rm (directory, { recursive: true, force: true }); }
                 });
             } else {
-                createCode = await withRepository ('exclusive', 'create archive', () => {
+                createCode = await withRepository ('exclusive', 'create archive', () => withLocalHooks (destination, archive, () => {
                     stdout.length = 0; stdoutBytes = 0;
                     return stage ('Borg create', 'borg', createArguments (destination, archive, repository.location, context.repositories ?? [], lockWait), { name: 'create', onStdout, borgLog: true });
-                });
+                }));
+            }
+            // A failed after hook may have left a snapshot or mount behind: the run ends with a warning.
+            const after = destination.hooks.after;
+            if (afterHook && afterHook.code !== 0 && after) {
+                const problem = hookProblem ('after', afterHook, after);
+                log.write ('Warning: the ' + problem + '\n');
+                if (createCode <= 1) context.note?.('Backup operation finished, but the ' + problem);
+                createCode = Math.max (createCode, 1);
             }
             if (createCode > 1) { log.write ('Create failed; skipping prune, compact, and indexing\n'); return createCode; }
             const { statistics, repositoryId, repositoryBytes } = createReport (stdout);

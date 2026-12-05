@@ -1,5 +1,5 @@
 import path from 'node:path';
-import type { BackupSchedule, Credential, ManagementDocument, Origin, Retention, Source } from './management-schema';
+import type { BackupSchedule, Credential, Hook, ManagementDocument, Origin, Retention, Source } from './management-schema';
 
 /** A credential as a job uses it; `passphrase` is only filled in when the job is queued. */
 export interface CredentialPlan { id: string; name: string; sshIdentityFile?: string; passphrase?: string }
@@ -33,6 +33,8 @@ export interface DestinationPlan {
     exclusions: string[];
     oneFileSystem: boolean;
     excludeCaches: boolean;
+    /** Commands before and after `borg create`, on the source host. */
+    hooks: { before: Hook | null; after: Hook | null };
     /** Absent for external sources. */
     retention?: Retention;
     compression?: string;
@@ -73,7 +75,7 @@ export function destinationPlans (document: ManagementDocument): DestinationPlan
                 timeoutMinutes: destination.timeoutMinutes, index: destination.index, sourceId: source.id, sourceName: source.name,
                 origin: source.origin, paths: source.paths, templates: source.exclude.templates,
                 exclusions: [...source.exclude.patterns, ...destination.extraPatterns],
-                oneFileSystem: source.options.oneFileSystem, excludeCaches: source.options.excludeCaches,
+                oneFileSystem: source.options.oneFileSystem, excludeCaches: source.options.excludeCaches, hooks: source.hooks,
                 restoreDirectory: source.restore.directory,
                 restoreRoot: path.resolve (source.restore.directory, source.origin.type === 'external' ? '' : destination.id),
                 extractArgs: source.restore.extractArgs, repository

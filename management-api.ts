@@ -92,7 +92,9 @@ export function managementRouter ({ store, service, access, state, onChanged }: 
             const busy = removed.find (destination => service.busy (destination));
             if (busy !== undefined) failure ('Cancel or finish the active run of ' + busy + ' before removing it', 409);
             draft.sources = previous ? draft.sources.map (item => item.id === id ? source : item) : [...draft.sources, source];
-            detail = { created: !previous, destinations: after, added: after.filter (destination => !before.includes (destination)), removed };
+            // Hooks are commands run as root: every change is recorded, without the commands.
+            detail = { created: !previous, destinations: after, added: after.filter (destination => !before.includes (destination)), removed,
+                hooksChanged: JSON.stringify (previous?.hooks ?? { before: null, after: null }) !== JSON.stringify (source.hooks) };
         });
         audit (req, 'source.save', id, detail);
         await onChanged ();

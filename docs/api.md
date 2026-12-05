@@ -168,7 +168,7 @@ compactions, and restores are jobs:
   "slot": "…",                                // the scheduled time it belongs to
   "statistics": { "originalBytes", "compressedBytes", "deduplicatedBytes", "files" },
   "progress": { "files", "originalBytes", "compressedBytes", "deduplicatedBytes", "path", "updatedAt", "expectedFiles", "percent" },  // while a backup runs
-  "stages": [{ "name": "create", "startedAt": "…", "finishedAt": "…", "exitCode": 0 }],
+  "stages": [{ "name": "create", "startedAt": "…", "finishedAt": "…", "exitCode": 0 }],   // connect, before-hook, create, after-hook, prune, compact, index, initialize, check
   "details": { "verifyData": true },          // checks: whether data was verified
   "restore": { "handle": "3fa94c1e", "archive": "2026-12-01-030000", "paths": 2, "firstPath": "etc/hosts", "directory": "/restore/…" },  // restores
   "canOperate": true                          // the user may cancel it (while active) and read its log
@@ -252,7 +252,8 @@ changes the users that had access to it). Unknown objects in `DELETE` are `404`.
   "paths": ["/srv/projects", "/home"],        // absolute; at least one, none for external sources
   "exclude": { "templates": ["linux", "caches", "trash", "webgui"], "patterns": ["*/.snapshots"] },
   "options": { "oneFileSystem": true, "excludeCaches": true },
-  "hooks": { "before": null },                // reserved; only null is accepted
+  "hooks": { "before": { "command": "lvcreate -s -n snap -L 5G vg/home && mount /dev/vg/snap /mnt/snap", "timeoutMinutes": 10 },
+             "after": { "command": "umount /mnt/snap; lvremove -f vg/snap", "timeoutMinutes": 10 } },   // each null (default) or { command, timeoutMinutes 1–1440, default 10 }
   "restore": { "directory": "./restore", "keepDays": 0, "extractArgs": [] },
   "destinations": [{
     "id": "fileserver-local", "name": "Local array", "repository": "local-array",
@@ -274,7 +275,8 @@ archives); every repository and credential named exists; two destinations of one
 source use different repositories; destinations of external sources have no
 `retention` and `compression` (managed ones always get them); `extractArgs` only
 contains `--sparse`, `--numeric-ids` and `--strip-components N`; `indexFile` is named
-`DESTINATION-data-tree.bin`. A destination's ID is its archive prefix: to change it,
+`DESTINATION-data-tree.bin`; external sources have no hooks; a hook's command is one line
+without control characters. A destination's ID is its archive prefix: to change it,
 add a new destination. Removing a destination with an active job is `409`. Deleting a
 source removes its destinations and every user's access entry for it; archives, restore
 indexes and logs stay.
@@ -431,7 +433,7 @@ and, for local sources, every absolute repository location (`pp:`).
 
 | Action | Detail |
 | --- | --- |
-| `source.save`, `source.delete` | created, destinations, added, removed |
+| `source.save`, `source.delete` | created, destinations, added, removed, whether the hooks changed (never their commands) |
 | `repository.save`, `repository.delete` | created, location, credential, whether the Borg ID was cleared |
 | `credential.save`, `credential.delete` | created, whether the passphrase changed or is set, SSH key file |
 | `user.save`, `user.delete` | created, admin, enabled, access entries added/removed, whether the password changed |

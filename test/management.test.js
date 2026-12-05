@@ -35,7 +35,9 @@ test ('version 2 defaults are filled in and unsafe or inconsistent documents are
     const [source] = document.sources;
     assert.deepEqual (source.exclude, { templates: ['linux', 'caches', 'trash', 'webgui'], patterns: [] });
     assert.deepEqual (source.restore, { directory: './restore', keepDays: 0, extractArgs: [] });
-    assert.deepEqual (source.hooks, { before: null });
+    assert.deepEqual (source.hooks, { before: null, after: null });
+    assert.deepEqual (managementSchema.parse ({ ...valid (), sources: [{ ...valid ().sources[0], hooks: { after: { command: 'umount /mnt/snap' } } }] }).sources[0].hooks,
+        { before: null, after: { command: 'umount /mnt/snap', timeoutMinutes: 10 } });
     const [destination] = source.destinations;
     assert.equal (destination.enabled, false);
     assert.deepEqual (destination.schedule.times, ['03:00']);
@@ -53,7 +55,10 @@ test ('version 2 defaults are filled in and unsafe or inconsistent documents are
         [doc => { doc.sources[0].exclude = { patterns: ['foo\n+pp:bar'] }; }, /Control characters/],
         [doc => { doc.sources[0].destinations[0].schedule = { times: ['24:00'] }; }, /Invalid string/],
         [doc => { doc.sources[0].destinations[0].retention = { daily: 0, weekly: 0, monthly: 0, yearly: 0 }; }, /Keep at least one generation/],
-        [doc => { doc.sources[0].hooks = { before: ['/bin/true'] }; }, /expected null/],
+        [doc => { doc.sources[0].hooks = { before: ['/bin/true'] }; }, /expected object/],
+        [doc => { doc.sources[0].hooks = { before: { command: 'snap\nrm -rf /' } }; }, /Control characters/],
+        [doc => { doc.sources[0].hooks = { after: { command: 'true', timeoutMinutes: 0 } }; }, /Too small/],
+        [doc => { doc.sources[0].origin = { type: 'external' }; doc.sources[0].paths = []; doc.sources[0].hooks = { before: { command: 'true' } }; }, /External source files has no hooks/],
         [doc => { doc.sources.push ({ ...doc.sources[0], id: 'other', destinations: [] }); doc.sources.push ({ ...doc.sources[0], id: 'other', destinations: [] }); }, /Duplicate source ID: other/],
         [doc => { doc.sources.push ({ ...doc.sources[0], id: 'other' }); }, /Duplicate destination ID: files-local/],
         // A prune glob "files-*" would match the other destination's archives.

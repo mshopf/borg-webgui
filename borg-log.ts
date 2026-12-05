@@ -26,6 +26,11 @@ const borgLine = z.discriminatedUnion ('type', [
     z.object ({ type: z.literal ('file_status'), status: z.string (), path: z.string () })
 ]);
 
+/** A stage boundary printed by the remote script of an SSH pull (hooks around `borg create`); `run` must match. */
+const markerLine = z.strictObject ({ type: z.literal ('borg_webgui_stage'), run: z.string (), name: z.enum (['before-hook', 'after-hook']),
+    event: z.enum (['start', 'end']), exitCode: z.number ().int ().nullable () });
+export type StageMarker = z.infer<typeof markerLine>;
+
 /** Decimal units, as Borg prints them: "38.4 GB". */
 export function formatBytes (bytes: number): string {
     const units = ['B', 'kB', 'MB', 'GB', 'TB', 'PB'];
@@ -55,7 +60,8 @@ export class BorgLogFormatter {
     private summarized?: number;
     private unsummarized = false;
     private percentAt = new Map<string, number> ();
-    constructor (private write: (text: string) => void, private onProgress: (progress: CreateProgress) => void = () => {}, private summaryMs = 60000) {}
+    constructor (private write: (text: string) => void, private onProgress: (progress: CreateProgress) => void = () => {}, private summaryMs = 60000,
+        private marker?: { run: string; handle: (marker: StageMarker) => void }) {}
 
     readonly push = (chunk: Buffer): void => {
         this.carry += this.decoder.write (chunk);
@@ -72,6 +78,10 @@ export class BorgLogFormatter {
     }
 
     private line (text: string): void {
+        if (this.marker && text.startsWith ('{"type":"borg_webgui_stage"')) {
+            const marker = markerLine.safeParse (this.json (text));
+            if (marker.success && marker.data.run === this.marker.run) { this.marker.handle (marker.data); return; }
+        }
         const parsed = text.startsWith ('{') ? borgLine.safeParse (this.json (text)) : undefined;
         if (!parsed?.success) { this.write (text + '\n'); return; }
         const line = parsed.data;

@@ -29,7 +29,7 @@ export interface ServiceOptions {
 
 /** The job an executor works on; `archive` only for backups. */
 export interface RunRef { id: string; archive?: string }
-export type StageName = 'connect' | 'create' | 'prune' | 'compact' | 'index' | 'initialize' | 'check';
+export type StageName = 'connect' | 'before-hook' | 'create' | 'after-hook' | 'prune' | 'compact' | 'index' | 'initialize' | 'check';
 /** A stage started (no `finished`) or ended. */
 export interface StageReport { name: StageName; at: string; finished?: true; exitCode?: number }
 /** Live state the executor reports while a run is active; "waiting" means it waits for its repository. */
@@ -49,6 +49,8 @@ export interface ExecutionContext {
     recordBorgId?: (id: string) => void;
     /** Borg reported the repository's deduplicated size after a create. */
     recordSize?: (bytes: number) => void;
+    /** The message of a successful run (or one with warnings), e.g. that its after hook failed. */
+    note?: (message: string) => void;
 }
 export type BackupExecutor = (plan: ExecutionPlan, run: RunRef, signal: AbortSignal, context: ExecutionContext) => Promise<number>;
 export interface EnqueueOptions {
@@ -210,6 +212,7 @@ export class BackupService {
         const lane = this.laneOf (kind);
         const work = (this.lanes.get (lane) ?? Promise.resolve ()).catch (() => {}).then (async () => {
             let statistics: BackupStatistics | undefined;
+            let note: string | undefined;
             const timeout = new AbortController ();
             let timer: ReturnType<typeof setTimeout> | undefined;
             const finish = (state: JobState, message: string, exitCode?: number) => {
@@ -239,14 +242,15 @@ export class BackupService {
                     progress: value => { this.progressed (job, value, expectedFiles); },
                     stage: report => { this.recordStage (job.id, report); },
                     recordBorgId: borgId => { if (destination) this.recordBorgId (destination, borgId); },
-                    recordSize: bytes => { this.recordSize (repository.id, repository.location, bytes); }
+                    recordSize: bytes => { this.recordSize (repository.id, repository.location, bytes); },
+                    note: message => { note = message; }
                 });
                 const [succeeded, warned, failed] = OUTCOME[kind];
                 if (timeout.signal.aborted) finish ('cancelled', 'Timed out after ' + String (timeoutMinutes) + ' minutes', code);
                 else if (signal.aborted) finish ('cancelled', 'Cancelled', code);
                 // A check that found problems failed, even though Borg calls it a warning.
-                else if (code === 0) finish ('done', succeeded, code);
-                else if (code === 1 && kind !== 'check') finish ('warning', warned, code);
+                else if (code === 0) finish ('done', note ?? succeeded, code);
+                else if (code === 1 && kind !== 'check') finish ('warning', note ?? warned, code);
                 else finish ('error', code === 1 ? warned : failed, code);
             } catch (error) {
                 const message = error instanceof Error ? error.message : 'Job failed';

@@ -59,6 +59,11 @@ export const originSchema = z.discriminatedUnion ('type', [
     // Archives are written by another program; the server only keeps their restore index.
     z.strictObject ({ type: z.literal ('external') })
 ]);
+/** A shell command (`sh -c`) run as the service account (root), with a time limit. */
+export const hookSchema = z.strictObject ({
+    command: line,
+    timeoutMinutes: z.number ().int ().min (1).max (1440).default (10)
+});
 export const destinationSchema = z.strictObject ({
     /** Archive prefix (`ID-YYYY-MM-DD-hhmmss`), restore tree name and job target. */
     id: idSchema,
@@ -90,8 +95,9 @@ export const sourceSchema = z.strictObject ({
         oneFileSystem: z.boolean ().default (true),
         excludeCaches: z.boolean ().default (true)
     }).default (() => ({ oneFileSystem: true, excludeCaches: true })),
-    // Reserved for pre-backup hooks; they are not run yet, so nothing but null is accepted.
-    hooks: z.strictObject ({ before: z.null ().default (null) }).default (() => ({ before: null })),
+    /** Commands around `borg create`, on the host that is backed up; null: none. */
+    hooks: z.strictObject ({ before: hookSchema.nullable ().default (null), after: hookSchema.nullable ().default (null) })
+        .default (() => ({ before: null, after: null })),
     restore: z.strictObject ({
         directory: line.default ('./restore'),
         keepDays: z.number ().int ().min (0).max (3650).default (0),
@@ -185,6 +191,7 @@ export const managementSchema = z.strictObject ({
             issue ('Unknown credential ' + source.origin.credential + ' in source ' + source.id);
         }
         if (external && source.paths.length) issue ('External source ' + source.id + ' has no paths');
+        if (external && (source.hooks.before !== null || source.hooks.after !== null)) issue ('External source ' + source.id + ' has no hooks');
         if (!external && !source.paths.length) issue ('Source ' + source.id + ' needs at least one path');
         const used = new Set<string> ();
         for (const destination of source.destinations) {
@@ -213,6 +220,7 @@ export const managementSchema = z.strictObject ({
 export type BackupSchedule = z.infer<typeof scheduleSchema>;
 export type Retention = z.infer<typeof retentionSchema>;
 export type Origin = z.infer<typeof originSchema>;
+export type Hook = z.infer<typeof hookSchema>;
 export type Source = z.infer<typeof sourceSchema>;
 export type Destination = z.infer<typeof destinationSchema>;
 export type Repository = z.infer<typeof repositorySchema>;
