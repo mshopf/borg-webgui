@@ -191,8 +191,8 @@ large folders (**Load more entries**).
 
 The right column is the archive timeline. The ruler at the top has one tick per backup,
 oldest on the left; shading marks where backups are daily, weekly or monthly. Each
-row shows when its entry existed: a file's versions alternate between two shades,
-folders are grey. A line marks the **pinned backup**: click the ruler or a bar, use the
+row shows when its entry existed: a file's versions alternate between two shades (a
+file that returns unchanged after a gap keeps its shade), folders are grey. A line marks the **pinned backup**: click the ruler or a bar, use the
 arrow keys on the focused ruler, or **◀ ▶**. Entries that are not in the pinned backup
 are dimmed and tagged "Not in this backup"; entries removed later are tagged "Deleted
 after DATE". **Hide missing entries** hides the dimmed ones. In one-backup mode the
@@ -216,7 +216,7 @@ browser instead; the selection stays. When the repository is busy or the selecti
 larger than downloads may be, the tray says so and offers **Restore**.
 
 > [!IMPORTANT]
-> Humans consider dates, when they worked on a file, not when a backup is done. As backups are typically done during the night, often past midnight, all backups performed between 12am and 6am are considered to contain the state of the previous date and displayed accordingly. Tooltips and the pinned backup show the true backup times and dates.
+> Humans consider dates, when they worked on a file, not when a backup is done. As backups are typically done during the night, often past midnight, all backups performed between 12am and 6am (local time in the browser) are considered to contain the state of the previous date and displayed accordingly. Tooltips and the pinned backup show the true backup times and dates.
 
 The restored entries appear within the source's restore directory in `DESTINATION/DATE-TIME/USER-REQUEST`, for example `fileserver-local/2024-05-02-031500/alice-3fa94c1e/` (external sources, such as migrated legacy trees, leave out the `DESTINATION` level). Every restore request gets its own folder, so two restores from the same backup never overwrite each other. The restore job shows the full path. Sources with **Remove restores after** remove these folders that many days later (see [cleanup](#downloads-and-cleanup-of-restore-folders)).
 

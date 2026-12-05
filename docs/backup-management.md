@@ -64,8 +64,8 @@ backup listings, and logs require authentication and are filtered by permissions
 ### Sign-in and sessions
 
 The web UI (`/`) shows its sign-in view whenever the server has no session for the
-browser and continues where it was afterwards; `/?next=PATH` returns to `PATH` after
-signing in. **Sign out** is in the user menu at the top right.
+browser and continues where it was afterwards; `/?next=PATH` returns to `PATH` (a path on
+this server) after signing in. **Sign out** is in the user menu at the top right.
 A sign-in creates a session: the browser receives the cookie `borg_session`
 (`HttpOnly`, `SameSite=Strict`, `Path=/`, and `Secure` when served over HTTPS), and
 `var/state.db` stores only a SHA-256 hash of it with the user, times, client address

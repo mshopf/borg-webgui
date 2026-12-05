@@ -81,9 +81,14 @@ test ('a session that ends while the page is open leads back to the sign-in view
 
 test ('only local next targets are followed after signing in', async () => {
     const { nextTarget } = await import ('../public/app/app.js');
-    assert.equal (nextTarget ('?next=' + encodeURIComponent ('/admin-backups.html?x=1')), '/admin-backups.html?x=1');
-    for (const next of ['//evil.example/', '/\\evil.example', 'https://evil.example/', '/', '/?next=/', '']) assert.equal (nextTarget ('?next=' + encodeURIComponent (next)), undefined, next);
-    assert.equal (nextTarget (''), undefined);
+    const origin = 'https://backup01.example';
+    const target = next => nextTarget ('?next=' + encodeURIComponent (next), origin);
+    assert.equal (target ('/admin-backups.html?x=1'), '/admin-backups.html?x=1');
+    assert.equal (target ('https://backup01.example/jobs/x#y'), '/jobs/x#y');
+    // Browsers drop tabs and line breaks and read "\\" as "/": these lead to another host.
+    for (const next of ['//evil.example/', '/\\evil.example', '/\t/evil.example', '/\n/evil.example', 'https://evil.example/', 'javascript:alert(1)', '/', '/?next=/', '/#/jobs', ''])
+        assert.equal (target (next), undefined, next);
+    assert.equal (nextTarget ('', origin), undefined);
 });
 
 test ('the store loads a snapshot on every (re)connect and applies events that arrive meanwhile afterwards', async t => {
