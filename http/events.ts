@@ -109,15 +109,16 @@ export function eventRoutes ({ access, events, service, state, store, heartbeatM
                 if ((session !== undefined && event.session === session) || (event.user === userId && (session === undefined || session !== event.keep))) stream.close ();
                 return;
             }
-            // Permissions are those of now, not of when the stream opened.
+            // Permissions are those of now, not of when the stream opened; an expired session or a new password ends the stream.
             const user = store.user (userId);
-            if (!user?.enabled) { stream.close (); return; }
+            if (!user || !access.stillValid (req)) { stream.close (); return; }
             const message = shape (event, user);
             if (message) stream.send (...message);
         });
     });
     router.get ('/jobs/:id/log/stream', (req, res) => {
         const user = access.principal (req);
+        const userId = user.id;
         const run = state.job (req.params.id);
         // Jobs the user may not see do not exist for them.
         if (!run || !access.mayView (user, run)) return res.status (404).json ({ error: 'Unknown job' });
@@ -132,6 +133,9 @@ export function eventRoutes ({ access, events, service, state, store, heartbeatM
             // Checked before reading: a finished run has closed its log, so this read gets all of it.
             const job = state.job (run.id);
             const finished = !job || !activeJob (job);
+            // Access is checked again before every piece: a downgraded user stops reading at once.
+            const current = store.user (userId);
+            if (!current || !access.stillValid (req) || !access.mayOperate (current, job ?? run)) { stream.close (); return; }
             const size = await fileSize (filename);
             if (position === undefined) {
                 const start = Math.max (0, (size ?? 0) - TAIL_BYTES);

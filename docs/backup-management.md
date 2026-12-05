@@ -72,7 +72,11 @@ A sign-in creates a session: the browser receives the cookie `borg_session`
 and user agent. A session ends after `session_idle_minutes` without a request
 (default 480) and at the latest `session_max_days` after sign-in (default 7); the
 cookie itself lasts until the browser is closed. Disabling or deleting a user ends
-all of their sessions; a new password ends the user's other sessions.
+all of their sessions; a new password ends the user's other sessions. Each session is
+bound to a fingerprint of the password hash it was started with, so a changed password
+ends old sessions even if the server stopped before deleting them; sessions from
+before this binding existed end once, after the upgrade. Open event and log streams
+check the session, the account and the access level again before they send anything.
 
 Scripts keep using HTTP Basic authentication on every request
 (`curl -u user:password https://host/api/status`). A successful Basic verification is
@@ -83,10 +87,14 @@ never shows its own Basic-auth dialog.
 Failed sign-ins, by form or Basic authentication, are counted per user name and per
 client address in memory. From the fifth failure on, the next attempt must wait
 1, 2, 4, … seconds (at most a minute); earlier attempts get `429` with
-`Retry-After` without checking the password. `login_lockout_failures` failures
-(default 10) lock the user for `login_lockout_minutes` (default 15), also for the
-correct password and for scripts. Counters are forgotten after a restart or when
-no failure happened for the lockout period.
+`Retry-After` without checking the password. Attempts still being checked count as
+failures, so parallel requests cannot get past the delay. `login_lockout_failures`
+failures (default 10) lock the user for `login_lockout_minutes` (default 15), also for
+the correct password and for scripts. Counters are forgotten after a restart or when
+no failure happened for the lockout period. At most four passwords are checked at
+once (Argon2 takes 64 MiB each) and 32 more wait; further sign-ins get `429`. A
+password changed or an account disabled while its password is being checked wins:
+the attempt fails.
 
 | API | Purpose |
 | --- | --- |

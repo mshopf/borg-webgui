@@ -20,7 +20,7 @@ contract for the UI: what each route takes, returns and requires.
   each `path: problem`), `401`, `403` (not permitted), `404` (unknown, or not visible to
   this user), `409` (conflict: stale revision, object in use, job already active or no
   longer active, repository busy), `413` (a download larger than allowed), `415`, `429`
-  (sign-in throttled; `Retry-After`), `503` (stopping).
+  (sign-in throttled or too many sign-ins at once; `Retry-After`), `503` (stopping).
 - **Times** are ISO 8601 strings in UTC (`2026-12-04T03:00:00.000Z`). Archive names are
   `DESTINATION-YYYY-MM-DD-hhmmss` (UTC); browsing and restoring use the
   `YYYY-MM-DD-hhmmss` part.
@@ -236,7 +236,8 @@ which job it waits for in `message`.
 
 `GET /api/events` (`Accept: text/event-stream`) sends what changes, each event filtered
 with the user's current levels. A comment line every 25 seconds keeps it open; it ends
-when the session ends or the user is disabled. Reload the REST data after every
+when the session ends, the password changes or the user is disabled (checked before
+every event). A followed job log ends as soon as the user may no longer read it. Reload the REST data after every
 (re)connect, then apply events.
 
 | Event | Data | Sent to |
@@ -367,7 +368,8 @@ source host. Deleting a credential in use is `409`.
   "password": "…" }                                     // write only, 12–1024 characters; required for new users
 ```
 
-Disabling a user ends its sessions; a new password ends its other sessions. The last
+Disabling a user ends its sessions; a new password ends its other sessions (sessions
+are bound to the password hash, so this holds even after a crash). The last
 enabled administrator cannot be removed or disabled (`409`).
 
 **Settings**

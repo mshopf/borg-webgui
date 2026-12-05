@@ -162,7 +162,8 @@ A sign-in lasts until the browser is closed, at most `session_idle_minutes` with
 request and `session_max_days` in total. From the fifth failed attempt on, further
 attempts are delayed; `login_lockout_failures` failures lock the user for
 `login_lockout_minutes`. Disabling or deleting a user ends their sessions; a new
-password ends the user's other sessions. Scripts use HTTP Basic authentication instead
+password ends the user's other sessions. Sessions are bound to the password they were
+started with: after upgrading to this version, everyone signs in once more. Scripts use HTTP Basic authentication instead
 (see [API for scripts](#api-for-scripts)).
 
 ## Overview

@@ -8,15 +8,18 @@ import { permits } from './management-schema';
 import { mayAccessRestore } from './restore';
 import { REPOSITORY_KINDS } from './state-store';
 import type { Job } from './state-store';
-import { LoginThrottle } from './login-throttle';
+import { LoginThrottle, VerifierBusy, VerifierGate } from './login-throttle';
 import type { EventBus } from './events';
 import type { Session } from './state-store';
 
 const VERIFIED_TTL_MS = 5 * 60 * 1000;
 const VERIFIED_MAX = 1000;
 const DAY_MS = 24 * 3600000;
-/** `last_seen` is written at most this often per session. */
+/** `last_seen` is written at most this often per session (and at least twice per idle time). */
 const TOUCH_INTERVAL_MS = 60000;
+/** Argon2 verifications that run at once, and how many more may wait. */
+const VERIFY_CONCURRENCY = 4;
+const VERIFY_QUEUE = 32;
 const PRUNE_INTERVAL_MS = 3600000;
 export const SESSION_COOKIE = 'borg_session';
 
@@ -32,17 +35,24 @@ export interface AccessOptions {
     clock?: () => Date;
     /** Hears of ended sessions, so open event streams close. */
     events?: EventBus;
+    /** Bound of concurrent Argon2 verifications; tests make it small. */
+    verifier?: { concurrency: number; queue: number };
 }
 const DEFAULT_SETTINGS: SessionSettings = { idleMinutes: 480, maxDays: 7, lockoutFailures: 10, lockoutMinutes: 15 };
 
-/** How a request was authenticated: by a session cookie (with that session's hash) or by HTTP Basic. */
-export interface Principal { user: ManagedUser; session?: string }
+/**
+ * How a request was authenticated: by a session cookie (with that session's hash) or by HTTP Basic;
+ * `credential` fingerprints the password hash it was authenticated with.
+ */
+export interface Principal { user: ManagedUser; session?: string; credential: string }
 export type SignInResult = { user: ManagedUser } | { status: 401 | 429; error: string; retryAfter?: number };
 
 /** Session-authenticated requests: the browser attaches the cookie on its own, so their writes need the UI header. */
 const cookieRequests = new WeakSet<Request> ();
 
 function sessionHash (token: string): string { return createHash ('sha256').update (token).digest ('hex'); }
+/** Binds sessions to the password they were started with: a new password hash ends them, even if deleting them failed. */
+export function credentialTag (passwordHash: string): string { return createHash ('sha256').update (passwordHash).digest ('hex').slice (0, 16); }
 function cookie (req: Request, name: string): string | undefined {
     for (const part of (req.headers.cookie ?? '').split (';')) {
         const index = part.indexOf ('=');
@@ -68,12 +78,17 @@ export class AccessControl {
     private verified = new Map<string, { passwordHash: string; expires: number }> ();
     private verifiedKey = randomBytes (32);
     private throttle = new LoginThrottle (() => ({ failures: this.settings ().lockoutFailures, minutes: this.settings ().lockoutMinutes }));
+    private gate: VerifierGate;
     /** Verified instead of a real hash for unknown or disabled users, so they take as long as wrong passwords. */
     private decoy?: Promise<string>;
     private prunedAt = 0;
-    constructor (private store: ManagementStore, private state: StateStore, private options: AccessOptions = {}) {}
+    constructor (private store: ManagementStore, private state: StateStore, private options: AccessOptions = {}) {
+        this.gate = new VerifierGate (options.verifier?.concurrency ?? VERIFY_CONCURRENCY, options.verifier?.queue ?? VERIFY_QUEUE);
+    }
 
     private settings (): SessionSettings { return this.options.settings?.() ?? DEFAULT_SETTINGS; }
+    /** A short idle time needs more frequent `last_seen` writes, or active sessions would expire. */
+    private touchInterval (): number { return Math.min (TOUCH_INTERVAL_MS, this.settings ().idleMinutes * 30000); }
     private now (): Date { return this.options.clock?.() ?? new Date (); }
     /**
      * Basic authentication sends the password with every request. Re-running Argon2 (64 MiB, tens of
@@ -85,7 +100,8 @@ export class AccessControl {
         const cached = this.verified.get (digest);
         if (cached && cached.passwordHash === user.passwordHash && cached.expires > Date.now ()) return true;
         let verified = false;
-        try { verified = await argon2.verify (user.passwordHash, password); } catch { /* Invalid hashes fail closed. */ }
+        try { verified = await this.gate.run (() => argon2.verify (user.passwordHash, password)); }
+        catch (error) { if (error instanceof VerifierBusy) throw error; /* Invalid hashes fail closed. */ }
         this.verified.delete (digest);
         if (verified) {
             const oldest = this.verified.size >= VERIFIED_MAX ? this.verified.keys ().next ().value : undefined;
@@ -95,28 +111,40 @@ export class AccessControl {
         return verified;
     }
     /**
-     * Checks a sign-in (form or Basic). Throttled attempts are rejected before Argon2 runs; failures and
-     * lockouts are audited under the attempted name, never with the password.
+     * Checks a sign-in (form or Basic). Throttled attempts, and attempts beyond the Argon2 queue, are
+     * rejected before Argon2 runs; failures and lockouts are audited under the attempted name, never with
+     * the password.
      */
     private async checkPassword (name: string, password: string, from: string, method: 'password' | 'basic'): Promise<SignInResult> {
         // User IDs have at most 64 characters; longer names cannot match and must not fill memory or the audit log.
         const attempted = name.slice (0, 65);
         const now = this.now ().getTime ();
-        const wait = this.throttle.wait (attempted, from, now);
+        const wait = this.throttle.begin (attempted, from, now);
         if (wait > 0) return { status: 429, error: 'Too many failed sign-ins; try again later', retryAfter: Math.ceil (wait / 1000) };
-        const user = this.store.user (name);
-        if (user?.enabled === true && await this.verify (user, password)) {
-            this.throttle.success (attempted, from);
-            return { user };
-        }
-        if (user?.enabled !== true) {
-            this.decoy ??= argon2.hash (randomBytes (16));
-            await argon2.verify (await this.decoy, password).catch (() => false);
-        }
-        const lockedUntil = this.throttle.failure (attempted, from, now);
-        this.state.audit (attempted, 'session.failed', attempted, { address: from, method });
-        if (lockedUntil !== undefined) this.state.audit (attempted, 'session.lockout', attempted, { address: from, until: new Date (lockedUntil).toISOString () });
-        return { status: 401, error: 'Invalid user name or password' };
+        try {
+            const user = this.store.user (name);
+            let verified = false;
+            try {
+                if (user?.enabled === true) verified = await this.verify (user, password);
+                else {
+                    const decoy = this.decoy ??= argon2.hash (randomBytes (16));
+                    await this.gate.run (async () => argon2.verify (await decoy, password).catch (() => false));
+                }
+            } catch (error) {
+                if (error instanceof VerifierBusy) return { status: 429, error: error.message, retryAfter: 1 };
+                throw error;
+            }
+            // The account may have changed while Argon2 ran: a new password or a disabled account wins.
+            const current = verified ? this.store.user (name) : undefined;
+            if (current?.enabled === true && current.passwordHash === user?.passwordHash) {
+                this.throttle.success (attempted, from);
+                return { user: current };
+            }
+            const lockedUntil = this.throttle.failure (attempted, from, now);
+            this.state.audit (attempted, 'session.failed', attempted, { address: from, method });
+            if (lockedUntil !== undefined) this.state.audit (attempted, 'session.lockout', attempted, { address: from, until: new Date (lockedUntil).toISOString () });
+            return { status: 401, error: 'Invalid user name or password' };
+        } finally { this.throttle.end (attempted, from); }
     }
     /** The principal of a valid session cookie; an ended or invalid session is removed and its cookie cleared. */
     private sessionPrincipal (req: Request, res: Response): Principal | undefined {
@@ -126,13 +154,13 @@ export class AccessControl {
         const session = this.state.session (idHash);
         const now = this.now ().getTime ();
         const user = session && this.current (session, now) ? this.store.user (session.user) : undefined;
-        if (!session || !user?.enabled) {
+        if (!session || !user?.enabled || session.credential !== credentialTag (user.passwordHash)) {
             if (session) this.state.deleteSession (idHash);
             this.clearCookie (req, res);
             return undefined;
         }
-        if (now - Date.parse (session.lastSeen) >= TOUCH_INTERVAL_MS) this.state.touchSession (idHash, new Date (now));
-        return { user, session: idHash };
+        if (now - Date.parse (session.lastSeen) >= this.touchInterval ()) this.state.touchSession (idHash, new Date (now));
+        return { user, session: idHash, credential: session.credential };
     }
     private current (session: Session, now: number): boolean {
         const { idleMinutes, maxDays } = this.settings ();
@@ -151,7 +179,7 @@ export class AccessControl {
         const credentials = basicCredentials (req);
         if (credentials) {
             const result = await this.checkPassword (credentials.user, credentials.password, address (req), 'basic');
-            if ('user' in result) { this.principals.set (req, { user: result.user }); next (); return; }
+            if ('user' in result) { this.principals.set (req, { user: result.user, credential: credentialTag (result.user.passwordHash) }); next (); return; }
             if (result.status === 429) {
                 res.setHeader ('Retry-After', String (result.retryAfter));
                 res.status (429).json ({ error: result.error }); return;
@@ -169,7 +197,7 @@ export class AccessControl {
         const now = this.now ();
         this.state.createSession ({ idHash: sessionHash (token), user: result.user.id, created: now.toISOString (), lastSeen: now.toISOString (),
             expires: new Date (now.getTime () + this.settings ().maxDays * DAY_MS).toISOString (), address: from,
-            userAgent: (req.headers['user-agent'] ?? '').slice (0, 512) });
+            userAgent: (req.headers['user-agent'] ?? '').slice (0, 512), credential: credentialTag (result.user.passwordHash) });
         res.cookie (SESSION_COOKIE, token, { httpOnly: true, sameSite: 'strict', path: '/', secure: req.secure });
         this.state.audit (result.user.id, 'session.login', result.user.id, { address: from });
         if (now.getTime () - this.prunedAt >= PRUNE_INTERVAL_MS) {
@@ -188,19 +216,28 @@ export class AccessControl {
         }
         this.clearCookie (req, res);
     }
-    /** Ends the sessions of `user`; when that user made the request `keep`, its own session continues. */
+    /**
+     * Ends the sessions of `user`; when that user made the request `keep`, its own session continues,
+     * bound to the password the user has now.
+     */
     endSessions (user: string, keep?: Request): void {
         const current = keep ? this.principals.get (keep) : undefined;
         const kept = current?.user.id === user ? current.session : undefined;
         this.state.deleteUserSessions (user, kept);
+        const account = this.store.user (user);
+        if (kept !== undefined && account) this.state.bindSession (kept, credentialTag (account.passwordHash));
         this.options.events?.emit ({ type: 'revoked', user, keep: kept });
     }
     /** The session hash of a cookie-authenticated request. */
     session (req: Request): string | undefined { return this.principals.get (req)?.session; }
-    /** Whether an authenticated request still holds: its user is enabled and its session (if any) current. Long-lived streams check it. */
+    /**
+     * Whether an authenticated request still holds: its user is enabled with the same password and its
+     * session (if any) current. Long-lived streams check it before sending.
+     */
     stillValid (req: Request): boolean {
         const principal = this.principals.get (req);
-        if (!principal || this.store.user (principal.user.id)?.enabled !== true) return false;
+        const user = principal && this.store.user (principal.user.id);
+        if (!principal || user?.enabled !== true || credentialTag (user.passwordHash) !== principal.credential) return false;
         if (principal.session === undefined) return true;
         const session = this.state.session (principal.session);
         return session !== undefined && this.current (session, this.now ().getTime ());
