@@ -57,7 +57,10 @@ test ('Borg 1 writes independent archives and durable statistics for manual and 
         await reopened.tick (due);
         await reopened.idle ();
         const runs = reopened.runs ();
+        // The repository's deduplicated size comes from `borg create --json`.
+        const size = reopenedState.repositoryStatus ('primary', path.join (root, 'daily')).sizeBytes;
         reopenedState.close ();
+        assert.ok (size > 0, 'repository size recorded');
         assert.equal (runs.length, 4);
         for (const [id, repo, expectedFile] of [['primary', 'daily', 'first.txt'], ['offsite', 'source-a/sibling-repository/offsite', 'first.txt'], ['secondary', 'secondary', 'second.txt']]) {
             const run = runs.find (entry => entry.destinationId === id);
@@ -127,4 +130,92 @@ test ('Borg 1 lock timeouts from an outside program are recognized, attributed a
         process.env = previous;
         await fs.rm (root, { recursive: true, force: true });
     }
+});
+
+test ('Borg 1 checks repositories (a damaged segment is a failed check) and exports repository keys', {
+    skip: hasBorg1 ? false : 'Borg 1 is required for the real repository test', timeout: 60000
+}, async () => {
+    const { randomUUID } = require ('node:crypto');
+    const { exportKey } = require ('../dist/maintenance');
+    const root = await fs.mkdtemp (path.join (os.tmpdir (), 'borg-real-check-'));
+    const cwd = process.cwd ();
+    const previous = process.env;
+    process.chdir (root);
+    process.env = { ...previous, BORG_BASE_DIR: root, BORG_CACHE_DIR: path.join (root, 'cache') };
+    try {
+        await fs.mkdir ('source');
+        await fs.writeFile ('source/file.txt', 'content\n'.repeat (1000));
+        const location = path.join (root, 'repo');
+        const credential = { id: 'key', name: 'Key', passphrase: 'real-check-secret' };
+        await borg ('borg', ['init', '--encryption=repokey-blake2', location], { env: { ...process.env, BORG_PASSPHRASE: credential.passphrase } });
+        await borg ('borg', ['create', location + '::check-2026-12-01-030000', 'source'], { env: { ...process.env, BORG_PASSPHRASE: credential.passphrase } });
+        const repository = { id: 'repo', name: 'Repository', location, compact: false, credential };
+        const execute = createBackupExecutor ();
+        const check = async () => execute ({ kind: 'check', repository, verifyData: true }, { id: randomUUID () }, new AbortController ().signal);
+        assert.equal (await check (), 0);
+        const exported = await exportKey (repository);
+        assert.match (exported.key, /^BORG_KEY [0-9a-f]{64}\n/);
+        // Without a passphrase a repokey can be exported, but it stays encrypted.
+        assert.ok ('key' in await exportKey ({ ...repository, credential: undefined }));
+        await borg ('borg', ['init', '--encryption=none', path.join (root, 'plain')]);
+        assert.match ((await exportKey ({ ...repository, location: path.join (root, 'plain') })).error, /not available for unencrypted repositories/);
+        // Damage the newest data segment: Borg reports problems with exit code 1.
+        const segments = (await fs.readdir (path.join (location, 'data/0'))).map (Number).sort ((a, b) => a - b);
+        const handle = await fs.open (path.join (location, 'data/0', String (segments.at (-2))), 'r+');
+        await handle.write (Buffer.from ('garbage'), 0, 7, 100);
+        await handle.close ();
+        const id = randomUUID ();
+        assert.equal (await execute ({ kind: 'check', repository, verifyData: false }, { id }, new AbortController ().signal), 1);
+        assert.match (await fs.readFile ('log/backups/' + id + '.log', 'utf8'), /errors found/);
+    } finally {
+        process.chdir (cwd);
+        process.env = previous;
+        await fs.rm (root, { recursive: true, force: true });
+    }
+});
+
+test ('Borg 1 exports a selection as a tar file with the restore patterns', {
+    skip: hasBorg1 ? false : 'Borg 1 is required for the real repository test', timeout: 60000
+}, async t => {
+    const express = require ('express');
+    const { planOf } = require ('./v2');
+    const { Downloads } = require ('../dist/download');
+    const { RepositoryLocks } = require ('../dist/repository-lock');
+    const root = await fs.mkdtemp (path.join (os.tmpdir (), 'borg-real-tar-'));
+    const cwd = process.cwd ();
+    const previous = process.env;
+    process.chdir (root);
+    process.env = { ...previous, BORG_BASE_DIR: root, BORG_CACHE_DIR: path.join (root, 'cache') };
+    t.after (async () => { process.chdir (cwd); process.env = previous; await fs.rm (root, { recursive: true, force: true }); });
+    for (const file of ['srv/www/index.html', 'srv/www/css/site.css', 'srv/other/secret.txt', 'etc/hosts', 'etc/passwd']) {
+        await fs.mkdir (path.dirname (file), { recursive: true });
+        await fs.writeFile (file, 'content of ' + file + '\n');
+    }
+    const location = path.join (root, 'repo');
+    const credential = { id: 'key', name: 'Key', passphrase: 'real-tar-secret' };
+    const env = { ...process.env, BORG_PASSPHRASE: credential.passphrase };
+    await borg ('borg', ['init', '--encryption=repokey-blake2', location], { env });
+    await borg ('borg', ['create', location + '::web-2026-12-01-030000', 'srv', 'etc'], { env });
+    const state = await StateStore.open (path.join (root, 'var'));
+    t.after (() => { state.close (); });
+    const downloads = new Downloads (state, new RepositoryLocks ());
+    const plan = planOf ({ id: 'web', name: 'Web', mode: 'local', repository: location, sources: ['/srv'] }, credential);
+    const app = express ();
+    app.get ('/tar', (_req, res, next) => { downloads.serve (res, { plan, archive: '2026-12-01-030000', list: ['srv/www/', 'etc/hosts'], user: 'alice' }).catch (next); });
+    const server = app.listen (0);
+    await new Promise (resolve => { server.once ('listening', resolve); });
+    t.after (() => new Promise (resolve => { server.close (resolve); }));
+    const response = await fetch ('http://127.0.0.1:' + server.address ().port + '/tar');
+    assert.equal (response.status, 200);
+    await fs.writeFile ('download.tar', Buffer.from (await response.arrayBuffer ()));
+    const listing = spawnSync ('tar', ['-tf', 'download.tar'], { encoding: 'utf8' });
+    assert.equal (listing.status, 0, listing.stderr);
+    assert.deepEqual (listing.stdout.trim ().split ('\n').map (entry => entry.replace (/\/$/, '')).sort (),
+        ['etc', 'etc/hosts', 'srv', 'srv/www', 'srv/www/css', 'srv/www/css/site.css', 'srv/www/index.html']);
+    await fs.mkdir ('extracted');
+    assert.equal (spawnSync ('tar', ['-xf', 'download.tar', '-C', 'extracted']).status, 0);
+    assert.equal (await fs.readFile ('extracted/srv/www/css/site.css', 'utf8'), 'content of srv/www/css/site.css\n');
+    for (let i = 0; i < 100 && state.jobs ({ kinds: ['download'], limit: 1 })[0]?.state !== 'done'; i++) await new Promise (resolve => { setTimeout (resolve, 10); });
+    const [job] = state.jobs ({ kinds: ['download'], limit: 1 });
+    assert.deepEqual ([job.state, job.details.bytes], ['done', (await fs.stat ('download.tar')).size]);
 });

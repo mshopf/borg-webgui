@@ -6,6 +6,7 @@ import type { StateStore } from './state-store';
 import type { AccessLevel, ManagedUser } from './management-schema';
 import { permits } from './management-schema';
 import { mayAccessRestore } from './restore';
+import { REPOSITORY_KINDS } from './state-store';
 import type { Job } from './state-store';
 import { LoginThrottle } from './login-throttle';
 import type { EventBus } from './events';
@@ -222,6 +223,12 @@ export class AccessControl {
         if (!permits (user, this.sourceOf (destinationId), level)) throw Object.assign (Error ('Access denied'), { status: 403 });
         return user;
     }
+    /** Sources the user has `level` on; null: all of them (administrators, `*`). */
+    sourcesFor (user: ManagedUser, level: Exclude<AccessLevel, 'none'>): string[] | null {
+        if (!user.enabled) return [];
+        if (permits (user, undefined, level)) return null;
+        return this.store.snapshot ().sources.filter (source => permits (user, source.id, level)).map (source => source.id);
+    }
     /** Destinations whose jobs the user may see at `level`; null: all of them (administrators, `*`). */
     destinationsFor (user: ManagedUser, level: Exclude<AccessLevel, 'none'>): string[] | null {
         if (!user.enabled) return [];
@@ -230,10 +237,11 @@ export class AccessControl {
     }
     /** The source of a job: recorded with it, or that of its destination. */
     jobSource (job: Job): string | undefined { return job.sourceId ?? this.sourceOf (job.target); }
-    /** Backups and index refreshes: browse; restores: the requester or restore; initializations: administrators. */
+    /** Backups and index refreshes: browse; restores and downloads: the requester or restore; cleanups: restore; repository jobs: administrators. */
     mayView (user: ManagedUser, job: Job): boolean {
-        if (job.kind === 'restore') return mayAccessRestore (user, job, this.jobSource (job));
-        if (job.kind === 'initialize') return user.enabled && user.admin;
+        if (job.kind === 'restore' || job.kind === 'download') return mayAccessRestore (user, job, this.jobSource (job));
+        if (job.kind === 'cleanup') return permits (user, this.jobSource (job), 'restore');
+        if (REPOSITORY_KINDS.includes (job.kind)) return user.enabled && user.admin;
         return permits (user, this.jobSource (job), 'browse');
     }
     /** Cancelling and reading the log: operate for backups and index refreshes, as `mayView` otherwise. */

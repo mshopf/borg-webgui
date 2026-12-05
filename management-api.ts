@@ -6,9 +6,11 @@ import { expectRevision } from './management-store';
 import type { BackupService } from './backup-runtime';
 import type { AccessControl } from './access-control';
 import type { StateStore } from './state-store';
-import { credentialSchema, idSchema, publicCredential, publicUser, repositorySchema, sourceSchema, userIdSchema, userSchema } from './management-schema';
-import type { ManagedUser, ManagementDocument } from './management-schema';
+import { credentialSchema, idSchema, publicCredential, publicUser, repositorySchema, settingsSchema, sourceSchema, userIdSchema, userSchema } from './management-schema';
+import type { ManagedUser, ManagementDocument, Settings } from './management-schema';
 import { exclusionTemplates, effectiveExclusions } from './exclusion-templates';
+import { repositoryPlan, withSecrets } from './destinations';
+import { exportKey } from './maintenance';
 
 /** The revision the client read; null creates the object. */
 const revision = z.number ().int ().min (1).nullable ();
@@ -22,6 +24,16 @@ const credentialInput = z.strictObject ({
     id: idSchema, name: z.string (), revision: z.unknown ().optional (), sshIdentityFile: z.string ().optional (), hasPassphrase: z.unknown ().optional (),
     passphrase: z.string ().min (1).max (4096).refine (value => !value.includes ('\0'), 'NUL is not allowed').optional (),
     clearPassphrase: z.boolean ().optional ()
+});
+/** Bearer tokens travel in an HTTP header: visible ASCII only. */
+const token = z.string ().min (16).max (4096).regex (/^[\x21-\x7e]+$/, 'Use at least 16 visible ASCII characters');
+const settingsInput = z.strictObject ({
+    revision: z.unknown ().optional (),
+    notifications: z.strictObject ({
+        email: z.unknown ().optional (), webhook: z.unknown ().optional (), staleHours: z.unknown ().optional (), warnings: z.unknown ().optional (),
+        hasWebhookToken: z.unknown ().optional (), webhookToken: token.optional (), clearWebhookToken: z.boolean ().optional ()
+    }).default ({}),
+    metrics: z.strictObject ({ enabled: z.unknown ().optional (), hasToken: z.unknown ().optional (), token: token.optional (), clearToken: z.boolean ().optional () }).default ({})
 });
 const count = z.string ().regex (/^\d+$/).transform (Number).pipe (z.number ().int ().min (1).max (500));
 /** History pages: the newest `limit` entries (default 100) before the ISO time `before`. */
@@ -52,10 +64,14 @@ export function managementRouter ({ store, service, access, state, onChanged }: 
         state.audit (access.principal (req).id, action, target, detail);
     };
     router.use ((req, _res, next) => { access.requireAdmin (req); next (); });
+    /** Tokens are never returned, only whether they are set. */
+    const publicSettings = (settings: Settings) => ({ ...settings, notifications: { ...settings.notifications, hasWebhookToken: store.hasSecret ('webhook-token') },
+        metrics: { ...settings.metrics, hasToken: store.hasSecret ('metrics-token') } });
     const configuration = (document: ManagementDocument) => ({
         sources: document.sources, repositories: document.repositories,
         credentials: document.credentials.map (credential => publicCredential (credential, store.hasPassphrase (credential.id))),
-        users: document.users.map (publicUser), templates: exclusionTemplates, serverTimezone: Intl.DateTimeFormat ().resolvedOptions ().timeZone
+        users: document.users.map (publicUser), settings: publicSettings (document.settings),
+        templates: exclusionTemplates, serverTimezone: Intl.DateTimeFormat ().resolvedOptions ().timeZone
     });
     router.get ('/config', (_req, res) => {
         res.setHeader ('Cache-Control', 'no-store');
@@ -76,7 +92,9 @@ export function managementRouter ({ store, service, access, state, onChanged }: 
             const busy = removed.find (destination => service.busy (destination));
             if (busy !== undefined) failure ('Cancel or finish the active run of ' + busy + ' before removing it', 409);
             draft.sources = previous ? draft.sources.map (item => item.id === id ? source : item) : [...draft.sources, source];
-            detail = { created: !previous, destinations: after, added: after.filter (destination => !before.includes (destination)), removed };
+            // Hooks are commands run as root: every change is recorded, without the commands.
+            detail = { created: !previous, destinations: after, added: after.filter (destination => !before.includes (destination)), removed,
+                hooksChanged: JSON.stringify (previous?.hooks ?? { before: null, after: null }) !== JSON.stringify (source.hooks) };
         });
         audit (req, 'source.save', id, detail);
         await onChanged ();
@@ -115,9 +133,11 @@ export function managementRouter ({ store, service, access, state, onChanged }: 
             // The Borg ID is recorded from Borg: it can be kept or cleared, never set.
             if (borgId !== undefined && borgId !== null && borgId !== previous?.borgId) failure ('borgId is recorded from Borg; send it unchanged or null to clear it', 400);
             if (previous?.borgId !== undefined && borgId !== null && !moved) repository.borgId = previous.borgId;
+            // Another location is another repository, whose key was not exported.
+            if (moved) repository.keyExportedAt = null;
             if (moved || repository.credential !== previous?.credential) {
                 const users = draft.sources.flatMap (source => source.destinations).filter (destination => destination.repository === id && service.busy (destination.id));
-                if (users.length || service.initializing (id)) failure ('Cancel or finish the active runs of this repository before changing its location or credential', 409);
+                if (users.length || service.repositoryBusy (id)) failure ('Cancel or finish the active runs of this repository before changing its location or credential', 409);
             }
             draft.repositories = previous ? draft.repositories.map (item => item.id === id ? repository : item) : [...draft.repositories, repository];
             detail = { created: !previous, location: repository.location, credential: repository.credential ?? null, borgIdCleared: previous?.borgId !== undefined && repository.borgId === undefined };
@@ -135,7 +155,7 @@ export function managementRouter ({ store, service, access, state, onChanged }: 
             expectRevision (draft.repositories, id, input.revision, 'Repository');
             const users = draft.sources.flatMap (source => source.destinations).filter (destination => destination.repository === id).map (destination => destination.id);
             if (users.length) failure ('Repository ' + id + ' is used by ' + users.join (', '), 409);
-            if (service.initializing (id)) failure ('Cancel or finish the initialization of this repository first', 409);
+            if (service.repositoryBusy (id)) failure ('Cancel or finish the active jobs of this repository first', 409);
             draft.repositories = draft.repositories.filter (repository => repository.id !== id);
         });
         audit (req, 'repository.delete', id);
@@ -147,6 +167,35 @@ export function managementRouter ({ store, service, access, state, onChanged }: 
         const job = service.enqueue (id, 'initialize', { requestedBy: access.principal (req).id });
         audit (req, 'initialize.run', id, { job: job.id });
         return res.status (202).json ({ ...job, canOperate: true });
+    });
+    router.post ('/repositories/:id/check', (req, res) => {
+        const id = idSchema.parse (req.params.id);
+        const input = z.strictObject ({ verifyData: z.boolean ().optional () }).parse (req.body);
+        const job = service.enqueue (id, 'check', { requestedBy: access.principal (req).id, ...input.verifyData === undefined ? {} : { verifyData: input.verifyData } });
+        audit (req, 'check.run', id, { job: job.id, verifyData: job.details?.verifyData ?? false });
+        return res.status (202).json ({ ...job, canOperate: true });
+    });
+    /** The repository key as a file; afterwards the repository records when it was exported. */
+    router.post ('/repositories/:id/key-export', async (req, res) => {
+        const id = idSchema.parse (req.params.id);
+        z.strictObject ({}).parse (req.body);
+        const found = repositoryPlan (store.snapshot (), id);
+        if (!found) failure ('Unknown repository', 404);
+        const repository = withSecrets ({ repository: found }, credential => store.passphrase (credential)).repository ?? found;
+        const result = await exportKey (repository);
+        if ('error' in result) {
+            audit (req, 'repository.key-export', id, { location: repository.location, exported: false, error: result.error });
+            failure ('Borg cannot export the key: ' + result.error, 409);
+        }
+        const exportedAt = new Date ().toISOString ();
+        await store.update (draft => {
+            const current = draft.repositories.find (item => item.id === id);
+            if (current?.location === repository.location) current.keyExportedAt = exportedAt;
+        });
+        audit (req, 'repository.key-export', id, { location: repository.location, exported: true });
+        res.setHeader ('Cache-Control', 'no-store');
+        res.setHeader ('Content-Disposition', 'attachment; filename="' + id + '.key"');
+        return res.type ('text/plain; charset=utf-8').send (result.key);
     });
 
     router.put ('/credentials/:id', async (req, res) => {
@@ -222,6 +271,31 @@ export function managementRouter ({ store, service, access, state, onChanged }: 
         audit (req, 'user.delete', id);
         access.endSessions (id);
         return res.json ({ deleted: true, changes });
+    });
+
+    /** Notifications and metrics. Tokens behave like passphrases: kept unless set or cleared. */
+    router.put ('/settings', async (req, res) => {
+        const input = z.strictObject ({ revision: z.number ().int ().min (1), settings: settingsInput }).parse (req.body);
+        const { notifications, metrics } = input.settings;
+        const settings = settingsSchema.parse ({ notifications: { email: notifications.email, webhook: notifications.webhook, staleHours: notifications.staleHours, warnings: notifications.warnings },
+            metrics: { enabled: metrics.enabled } });
+        if ((notifications.webhookToken !== undefined && notifications.clearWebhookToken) || (metrics.token !== undefined && metrics.clearToken)) {
+            failure ('Set a token or clear it, not both', 400);
+        }
+        const { document, changes } = await store.update ((draft, _secrets, tokens) => {
+            if (draft.settings.revision !== input.revision) failure ('Settings were changed meanwhile; reload before saving', 409);
+            draft.settings = { ...settings, revision: draft.settings.revision };
+            for (const [name, value, clear] of [['webhook-token', notifications.webhookToken, notifications.clearWebhookToken], ['metrics-token', metrics.token, metrics.clearToken]] as const) {
+                if (value !== undefined) tokens.set (name, value);
+                else if (clear && store.hasSecret (name)) tokens.set (name, null);
+            }
+        });
+        const { webhook } = settings.notifications;
+        // The webhook URL may contain a secret of its receiver: only its host is recorded.
+        audit (req, 'settings.save', 'settings', { email: settings.notifications.email.length, webhookHost: webhook === null ? null : new URL (webhook).host,
+            webhookTokenChanged: notifications.webhookToken !== undefined || notifications.clearWebhookToken === true, staleHours: settings.notifications.staleHours,
+            warnings: settings.notifications.warnings, metrics: settings.metrics.enabled, metricsTokenChanged: metrics.token !== undefined || metrics.clearToken === true });
+        return res.json ({ revision: document.settings.revision, settings: publicSettings (document.settings), changes });
     });
 
     /** The patterns `borg create` would exclude for an unsaved source, optionally with one destination's own patterns. */

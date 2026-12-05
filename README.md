@@ -65,7 +65,9 @@ Use `npm run setup -- admin` to create the first administrator and sign in at `/
 
 A **source** is what is backed up: local paths, paths on another host pulled over SSH, or archives written elsewhere (an *external* source, of which the server only keeps the restore index). Each source has one or more **destinations**, each with its own **repository**, schedule, retention and compression. Users get an access level per source: browse, restore or operate. Pages update live from a server event stream instead of polling. Jobs, missed or skipped schedule slots and an audit log of administrative actions and restore requests are kept in `var/state.db`; keep it with the server's persistent data.
 
-See the [backup-management guide](docs/backup-management.md) for local and SSH pull backups, external sources, retention, scheduling, exclusions, access levels, migration and operational details, and the [API reference](docs/api.md) for scripts and the UI.
+Sources can run hook commands before and after `borg create` (for example to take and remove a snapshot); repositories can be checked and compacted on a schedule; problems are reported by email or webhook, and `/metrics` serves Prometheus metrics.
+
+See the [backup-management guide](docs/backup-management.md) for local and SSH pull backups, external sources, hooks, repository maintenance, notifications, metrics, retention, scheduling, exclusions, access levels, migration and operational details, and the [API reference](docs/api.md) for scripts and the UI.
 
 ## Configuration
 
@@ -86,12 +88,20 @@ See the [backup-management guide](docs/backup-management.md) for local and SSH p
 - `login_lockout_failures`, `login_lockout_minutes`:\
   Failed sign-ins of one user that lock it (default 10), and for how long (default 15 minutes)
 - `stale_hours`:\
-  An enabled destination without a successful run for this many hours is shown as needing attention (default 36)
+  An enabled destination without a successful run for this many hours is shown as needing attention (default 36); the notification settings can override it
+- `maintenance_time`:\
+  Time of day (`HH:MM`, server timezone) at which scheduled repository checks and weekly compactions start (default `05:00`)
+- `low_disk_percent`:\
+  A local repository whose file system has less free space (percent) is shown as needing attention (default 10; 0 = never)
+- `sendmail_path`:\
+  The MTA's sendmail program for notification emails (default `/usr/sbin/sendmail`)
+- `download_max_bytes`:\
+  Largest selection (by the browser's size estimate) that may be downloaded as a `.tar` file instead of restored; `0` disables downloads (default: no limit)
 - `client_config`: Information sent to client for UI behavior
   - `max_restore_entries_trivial`: User has to explicitly confirm restoration when more files are to be restored
   - `max_restore_size_trivial`: User has to explicitly confirm restoration when larger data is to be restored
 
-Everything else — sources, repositories, credentials and users — is edited through the administration API (`/api/admin`, see [docs/api.md](docs/api.md)) and stored in `etc/management.json`.
+Everything else — sources, repositories, credentials, users, notifications (email, webhook) and the Prometheus endpoint `/metrics` — is edited through the administration API (`/api/admin`, see [docs/api.md](docs/api.md)) and stored in `etc/management.json`.
 
 ### Upgrading from `config.js`
 
@@ -102,7 +112,7 @@ npm run setup -- migrate              # refuses when config.js contains hooks
 npm run setup -- migrate --drop-hooks # leaves the hooks out
 ```
 
-This writes `etc/server.json`, imports the users of `auth` (the account `admin`, or else the first one, becomes administrator; the others may browse and restore everything) and then migrates `etc/management.json`. JavaScript hooks (`hook_preroutes`, `hook_postroutes`, `hook_poststartup`) are no longer supported. `config.js` stays where it is and can be deleted afterwards.
+This writes `etc/server.json`, imports the users of `auth` (the account `admin`, or else the first one, becomes administrator; the others may browse and restore everything) and then migrates `etc/management.json`. JavaScript hooks (`hook_preroutes`, `hook_postroutes`, `hook_poststartup`) are no longer supported (sources have shell-command hooks around `borg create` instead). `config.js` stays where it is and can be deleted afterwards.
 
 The legacy restore trees (`data`, with `borg_repo`) become *external sources*: one per tree, named after the tree, with its restore directory and `borg_args` as extract arguments (only `--sparse`, `--numeric-ids` and `--strip-components N` are allowed; anything else stops the migration with a message). Their index files stay where they are. The external backup log (`borg_backup_log`) is no longer shown. The server does this at every start for keys it still finds in `server.json`, keeps the original as `etc/server.v1.json` and removes the keys; see the [migration notes](docs/backup-management.md#migration-to-configuration-version-2).
 
@@ -192,7 +202,7 @@ If too many entries are selected (e.g. all but one in a large directory), chance
 
 After selecting the wanted items, one should select the backup date that should be used for restoration and start the process. Back on the entry page the restoration process will show up in the event log, where the requester (and administrators or other users allowed to restore from that backup) can cancel it while it is queued or running.
 
-When the process is finished, the restored entries will show up within the source's restore directory in `DESTINATION/DATE-TIME/USER-REQUEST`, for example `fileserver-local/2024-05-02-031500/alice-3fa94c1e/` (external sources, such as migrated legacy trees, leave out the `DESTINATION` level, as before). Every restore request gets its own folder, so two restores from the same backup never overwrite each other. The entry in the event log shows the full path. It is up to the administrator to [remove leftover restoration directories](#Cleanup-restore-directories).
+A selection can also be downloaded as a `.tar` file instead (when the repository is not busy and the server allows it). When the process is finished, the restored entries will show up within the source's restore directory in `DESTINATION/DATE-TIME/USER-REQUEST`, for example `fileserver-local/2024-05-02-031500/alice-3fa94c1e/` (external sources, such as migrated legacy trees, leave out the `DESTINATION` level, as before). Every restore request gets its own folder, so two restores from the same backup never overwrite each other. The entry in the event log shows the full path. It is up to the administrator to [remove leftover restoration directories](#Cleanup-restore-directories).
 
 
 # Bugs, Testing, Limitations, Contributions
@@ -277,7 +287,7 @@ nohup node --enable-source-maps ./server.js &
 
 ## Cleanup restore directories
 
-Example script for cleaning up restore directory `/local/_RESTORE` of an external source after 14 days; for backed-up sources the archive folders are one level deeper (`/local/_RESTORE/*/[1-9]*`)
+Sources with `restore.keepDays` have their old restore folders removed by the server (see the [backup-management guide](docs/backup-management.md#restores-downloads-and-cleanup)). For other restore directories, an example script for cleaning up restore directory `/local/_RESTORE` of an external source after 14 days; for backed-up sources the archive folders are one level deeper (`/local/_RESTORE/*/[1-9]*`)
 ```Shell
 #!/bin/sh
 tmp=`mktemp /tmp/borg_XXXXXXXXXXXX`

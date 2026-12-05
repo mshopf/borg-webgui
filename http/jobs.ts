@@ -2,7 +2,7 @@ import express from 'express';
 import { promises as fs } from 'node:fs';
 import { z } from 'zod';
 import { idSchema } from '../management-schema';
-import { activeJob, jobKinds } from '../state-store';
+import { REPOSITORY_KINDS, activeJob, jobKinds } from '../state-store';
 import { jobLogFile } from './events';
 import type { AccessControl } from '../access-control';
 import type { BackupService } from '../backup-runtime';
@@ -13,8 +13,9 @@ import type { Job, JobKind, StateStore } from '../state-store';
 
 const count = z.string ().regex (/^\d+$/).transform (Number).pipe (z.number ().int ().min (1).max (500));
 const kindList = z.string ().max (100).transform (value => value.split (',')).pipe (z.array (z.enum (jobKinds)).min (1));
-/** `kind=backup,index`, `destination=ID`; the newest `limit` (default 100) jobs queued before `before`. */
-const jobQuery = z.strictObject ({ kind: kindList.optional (), destination: idSchema.optional (), before: z.iso.datetime ().optional (), limit: count.default (100) });
+/** `kind=backup,index`, `destination=ID` or `repository=ID`; the newest `limit` (default 100) jobs queued before `before`. */
+const jobQuery = z.strictObject ({ kind: kindList.optional (), destination: idSchema.optional (), repository: idSchema.optional (), before: z.iso.datetime ().optional (), limit: count.default (100) })
+    .refine (query => query.destination === undefined || query.repository === undefined, 'Filter by destination or by repository');
 
 export interface JobDependencies {
     access: AccessControl;
@@ -38,14 +39,20 @@ export function jobRoutes ({ access, restores, service, state }: JobDependencies
     };
     router.get ('/jobs', (req, res) => {
         const user = access.principal (req);
-        const { kind, destination, before, limit } = jobQuery.parse (req.query);
-        const kinds = kind ?? [...jobKinds];
+        const { kind, destination: destinationId, repository, before, limit } = jobQuery.parse (req.query);
+        // Destination, repository and (cleanup) source IDs are all job targets, of different kinds.
+        const destination = destinationId ?? repository;
+        const scoped = (item: JobKind) => repository !== undefined ? REPOSITORY_KINDS.includes (item)
+            : destinationId === undefined || (!REPOSITORY_KINDS.includes (item) && item !== 'cleanup');
+        const kinds = (kind ?? [...jobKinds]).filter (scoped);
         const only = (targets: string[] | null) => destination === undefined ? targets : targets === null || targets.includes (destination) ? [destination] : [];
         // Each kind has its own rule; the newest `limit` of their union form the page.
         const classes: { kinds: JobKind[]; targets: string[] | null; requestedBy?: string }[] = user.admin
             ? [{ kinds, targets: only (null) }]
             : [{ kinds: kinds.filter (item => item === 'backup' || item === 'index'), targets: only (access.destinationsFor (user, 'browse')) },
-                { kinds: kinds.filter (item => item === 'restore'), targets: only (access.destinationsFor (user, 'restore')), requestedBy: user.id }];
+                { kinds: kinds.filter (item => item === 'restore' || item === 'download'), targets: only (access.destinationsFor (user, 'restore')), requestedBy: user.id },
+                // Cleanups belong to a source, not a destination.
+                ...destination === undefined ? [{ kinds: kinds.filter (item => item === 'cleanup'), targets: access.sourcesFor (user, 'restore') }] : []];
         const found = new Map<string, Job> ();
         for (const query of classes) {
             if (!query.kinds.length) continue;
@@ -73,7 +80,7 @@ export function jobRoutes ({ access, restores, service, state }: JobDependencies
         const { user, job } = visible (req);
         z.strictObject ({}).parse (req.body);
         if (!access.mayOperate (user, job)) return res.status (403).json ({ error: 'Access denied' });
-        if (job.kind === 'restore') {
+        if (job.kind === 'restore' || job.kind === 'download') {
             if (!restores.cancel (job.id)) return res.status (409).json ({ error: 'Job is not active' });
         } else service.cancel (job.id);
         state.audit (user.id, job.kind + '.cancel', job.target, job.handle === undefined ? { job: job.id } : { job: job.id, handle: job.handle });

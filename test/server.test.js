@@ -83,6 +83,8 @@ if (fs.existsSync(hold) && args.at(-1).includes(fs.readFileSync(hold, 'utf8'))) 
     const overview = await (await request ('/api/overview')).json ();
     assert.deepEqual (overview.sources.map (source => [source.id, source.origin.type, source.destinations[0].archives, source.destinations[0].kind]), [['api', 'external', 1, 'index']]);
     assert.deepEqual (overview.repositories.map (repository => [repository.id, repository.location]), [['api', '/test/repository']]);
+    // Metrics are off until enabled in the settings.
+    assert.equal ((await request ('/metrics')).status, 404);
 
     // The web UI signs in once and then uses the session cookie.
     const ui = { 'X-Requested-With': 'borg-webgui' };

@@ -59,6 +59,11 @@ export const originSchema = z.discriminatedUnion ('type', [
     // Archives are written by another program; the server only keeps their restore index.
     z.strictObject ({ type: z.literal ('external') })
 ]);
+/** A shell command (`sh -c`) run as the service account (root), with a time limit. */
+export const hookSchema = z.strictObject ({
+    command: line,
+    timeoutMinutes: z.number ().int ().min (1).max (1440).default (10)
+});
 export const destinationSchema = z.strictObject ({
     /** Archive prefix (`ID-YYYY-MM-DD-hhmmss`), restore tree name and job target. */
     id: idSchema,
@@ -90,8 +95,9 @@ export const sourceSchema = z.strictObject ({
         oneFileSystem: z.boolean ().default (true),
         excludeCaches: z.boolean ().default (true)
     }).default (() => ({ oneFileSystem: true, excludeCaches: true })),
-    // Reserved for pre-backup hooks; they are not run yet, so nothing but null is accepted.
-    hooks: z.strictObject ({ before: z.null ().default (null) }).default (() => ({ before: null })),
+    /** Commands around `borg create`, on the host that is backed up; null: none. */
+    hooks: z.strictObject ({ before: hookSchema.nullable ().default (null), after: hookSchema.nullable ().default (null) })
+        .default (() => ({ before: null, after: null })),
     restore: z.strictObject ({
         directory: line.default ('./restore'),
         keepDays: z.number ().int ().min (0).max (3650).default (0),
@@ -114,7 +120,9 @@ export const repositorySchema = z.strictObject ({
     /** Borg's repository ID, recorded from the first successful backup. */
     borgId: z.string ().regex (/^[0-9a-f]{64}$/).optional (),
     maintenance: z.strictObject ({
-        compact: z.enum (['never', 'after-prune']).default ('never'),
+        /** After every prune, or weekly at the maintenance time on Sundays. */
+        compact: z.enum (['never', 'after-prune', 'weekly']).default ('never'),
+        /** Scheduled `borg check` at the maintenance time when this many days passed since the last one; 0 = off. */
         checkEveryDays: z.number ().int ().min (0).max (3650).default (0),
         verifyData: z.boolean ().default (false)
     }).default (() => ({ compact: 'never' as const, checkEveryDays: 0, verifyData: false })),
@@ -137,7 +145,24 @@ export const userSchema = z.strictObject ({
     access: z.record (z.string ().regex (/^(?:\*|[a-zA-Z0-9][a-zA-Z0-9._%-]{0,63})$/), z.enum (accessLevels)).default ({})
         .refine (value => Object.keys (value).length <= 1000, 'Too many access entries')
 });
-export const settingsSchema = z.strictObject ({});
+/** One address; no display names, so a recipient cannot add headers or other recipients. */
+export const emailAddressSchema = z.string ().max (254).regex (/^[^\s@<>()[\],;:"\\]+@[^\s@<>()[\],;:"\\]+$/, 'Invalid email address');
+export const notificationSettingsSchema = z.strictObject ({
+    /** Recipients of notification emails, sent with the local sendmail. */
+    email: z.array (emailAddressSchema).max (50).default ([]),
+    /** Receives every notification as a JSON POST; its bearer token is kept in `etc/secrets/webhook-token`. */
+    webhook: z.url ({ protocol: /^https?$/ }).max (2048).nullable ().default (null),
+    /** A destination without a successful run for this long is stale; null: `stale_hours` of server.json. */
+    staleHours: z.number ().int ().min (1).max (8760).nullable ().default (null),
+    /** Also notify when a run finishes with warnings. */
+    warnings: z.boolean ().default (false)
+});
+export const settingsSchema = z.strictObject ({
+    revision,
+    notifications: notificationSettingsSchema.default (() => notificationSettingsSchema.parse ({})),
+    /** `/metrics`; its bearer token is kept in `etc/secrets/metrics-token`. */
+    metrics: z.strictObject ({ enabled: z.boolean ().default (false) }).default (() => ({ enabled: false }))
+});
 
 export const managementSchema = z.strictObject ({
     version: z.literal (2),
@@ -145,7 +170,7 @@ export const managementSchema = z.strictObject ({
     repositories: z.array (repositorySchema).max (1000).default ([]),
     credentials: z.array (credentialSchema).max (1000).default ([]),
     users: z.array (userSchema).max (1000).default ([]),
-    settings: settingsSchema.default ({})
+    settings: settingsSchema.default (() => settingsSchema.parse ({}))
 }).superRefine ((value, ctx) => {
     const issue = (message: string) => { ctx.addIssue ({ code: 'custom', message }); };
     for (const key of ['sources', 'repositories', 'credentials', 'users'] as const) {
@@ -166,6 +191,7 @@ export const managementSchema = z.strictObject ({
             issue ('Unknown credential ' + source.origin.credential + ' in source ' + source.id);
         }
         if (external && source.paths.length) issue ('External source ' + source.id + ' has no paths');
+        if (external && (source.hooks.before !== null || source.hooks.after !== null)) issue ('External source ' + source.id + ' has no hooks');
         if (!external && !source.paths.length) issue ('Source ' + source.id + ' needs at least one path');
         const used = new Set<string> ();
         for (const destination of source.destinations) {
@@ -194,13 +220,17 @@ export const managementSchema = z.strictObject ({
 export type BackupSchedule = z.infer<typeof scheduleSchema>;
 export type Retention = z.infer<typeof retentionSchema>;
 export type Origin = z.infer<typeof originSchema>;
+export type Hook = z.infer<typeof hookSchema>;
 export type Source = z.infer<typeof sourceSchema>;
 export type Destination = z.infer<typeof destinationSchema>;
 export type Repository = z.infer<typeof repositorySchema>;
 export type Credential = z.infer<typeof credentialSchema>;
 export type ManagedUser = z.infer<typeof userSchema>;
 export type ManagementDocument = z.infer<typeof managementSchema>;
-export type Collection = 'sources' | 'repositories' | 'credentials' | 'users';
+export type Settings = z.infer<typeof settingsSchema>;
+export type Collection = 'sources' | 'repositories' | 'credentials' | 'users' | 'settings';
+/** Secrets of the settings, kept next to the credentials' passphrases. */
+export type SettingSecret = 'webhook-token' | 'metrics-token';
 
 const rank: Record<AccessLevel, number> = { none: 0, browse: 1, restore: 2, operate: 3 };
 /** The user's level for a source: the higher of its own entry and `*`. Unknown sources only get `*`. */

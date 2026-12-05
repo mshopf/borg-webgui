@@ -3,7 +3,7 @@ import { promises as fs } from 'node:fs';
 import path from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { managementSchema, destinationSources } from './management-schema';
-import type { Collection, ManagedUser, ManagementDocument, Source } from './management-schema';
+import type { Collection, ManagedUser, ManagementDocument, SettingSecret, Source } from './management-schema';
 import { migrateDocument } from './management-migrate';
 import type { LegacySettings } from './management-migrate';
 import { recordIndexRepository, treeFile } from './backup-index';
@@ -13,8 +13,10 @@ export function configurationDirectory (): string {
 }
 /** A saved object: its new revision, or null when it was removed. */
 export interface ConfigChange { collection: Collection; id: string; revision: number | null }
-/** Passphrases to write (string) or delete (null) together with a change. */
+/** Passphrases (by credential ID) to write (string) or delete (null) together with a change. */
 export type SecretChanges = Map<string, string | null>;
+/** Secrets of the settings to write or delete together with a change. */
+export type SettingSecretChanges = Map<SettingSecret, string | null>;
 export interface StoreOptions {
     /** Password hashes of config.js users, imported when management.json is created. */
     legacyUsers?: Record<string, { pwd: string }>;
@@ -56,10 +58,20 @@ export function expectRevision<T extends { id: string; revision: number }> (item
     if (current.revision !== revision) throw status (label + ' ' + id + ' was changed meanwhile; reload before saving', 409);
     return current;
 }
-/** Gives new and changed objects their next revision; returns what changed. */
-function assignRevisions (previous: ManagementDocument, next: ManagementDocument, touchedCredentials: ReadonlySet<string>): ConfigChange[] {
+/** JSON with sorted keys: parsing a saved object again may order its keys differently (defaults added by a transform). */
+function canonical (value: unknown): string {
+    return JSON.stringify (value, (_key, item: unknown) => typeof item === 'object' && item !== null && !Array.isArray (item)
+        ? Object.fromEntries (Object.entries (item).sort (([a], [b]) => a < b ? -1 : a > b ? 1 : 0)) : item);
+}
+/** Gives new and changed objects their next revision; returns what changed. Changed secrets change their object. */
+function assignRevisions (previous: ManagementDocument, next: ManagementDocument, touchedCredentials: ReadonlySet<string>, touchedSettings: boolean): ConfigChange[] {
     const changes: ConfigChange[] = [];
-    const strip = (item: { revision: number }) => JSON.stringify ({ ...item, revision: 0 });
+    const strip = (item: { revision: number }) => canonical ({ ...item, revision: 0 });
+    if (strip (previous.settings) === strip (next.settings) && !touchedSettings) next.settings.revision = previous.settings.revision;
+    else {
+        next.settings.revision = previous.settings.revision + 1;
+        changes.push ({ collection: 'settings', id: 'settings', revision: next.settings.revision });
+    }
     for (const collection of ['sources', 'repositories', 'credentials', 'users'] as const) {
         const before: readonly { id: string; revision: number }[] = previous[collection];
         const after: { id: string; revision: number }[] = next[collection];
@@ -150,31 +162,39 @@ export class ManagementStore {
         return this.sources.get (destinationId);
     }
     private secretFile (credentialId: string): string { return path.join (this.secretsDirectory, 'credential-' + credentialId); }
-    /** Read when a job is queued, so a job keeps the passphrase it started with. */
-    passphrase (credentialId: string): string | undefined {
-        try { return readFileSync (this.secretFile (credentialId), 'utf8'); }
+    private read (filename: string): string | undefined {
+        try { return readFileSync (filename, 'utf8'); }
         catch (error) { if (missing (error)) return undefined; throw error; }
     }
+    /** Read when a job is queued, so a job keeps the passphrase it started with. */
+    passphrase (credentialId: string): string | undefined { return this.read (this.secretFile (credentialId)); }
     hasPassphrase (credentialId: string): boolean { return existsSync (this.secretFile (credentialId)); }
+    /** A token of the settings: `etc/secrets/webhook-token` or `etc/secrets/metrics-token`. */
+    secret (name: SettingSecret): string | undefined { return this.read (path.join (this.secretsDirectory, name)); }
+    hasSecret (name: SettingSecret): boolean { return existsSync (path.join (this.secretsDirectory, name)); }
 
     /**
      * Applies `mutate` to a copy, validates it, assigns revisions to changed objects and saves. Passphrases
-     * set in `secrets` are written after the document (the commit point); null removes one.
+     * set in `secrets` and tokens set in `settingSecrets` are written after the document (the commit point);
+     * null removes one.
      */
-    async update (mutate: (draft: ManagementDocument, secrets: SecretChanges) => void): Promise<{ document: ManagementDocument; changes: ConfigChange[] }> {
+    async update (mutate: (draft: ManagementDocument, secrets: SecretChanges, settingSecrets: SettingSecretChanges) => void): Promise<{ document: ManagementDocument; changes: ConfigChange[] }> {
         const operation = this.pending.catch (() => {}).then (async () => {
             const draft = this.snapshot ();
             const secrets: SecretChanges = new Map ();
-            mutate (draft, secrets);
+            const settingSecrets: SettingSecretChanges = new Map ();
+            mutate (draft, secrets, settingSecrets);
             const validated = managementSchema.parse (draft);
-            const changes = assignRevisions (this.document, validated, new Set (secrets.keys ()));
+            const changes = assignRevisions (this.document, validated, new Set (secrets.keys ()), settingSecrets.size > 0);
             if (!changes.length) return { document: this.snapshot (), changes };
             if (this.document.users.some (user => user.enabled && user.admin) && !validated.users.some (user => user.enabled && user.admin)) throw status ('Keep at least one enabled administrator', 409);
+            const files: [string, string | null][] = [...[...secrets].map (([id, value]): [string, string | null] => [this.secretFile (id), value]),
+                ...[...settingSecrets].map (([name, value]): [string, string | null] => [path.join (this.secretsDirectory, name), value])];
             const written: string[] = [];
             try {
-                for (const [id, value] of secrets) {
+                for (const [filename, value] of files) {
                     if (value === null) continue;
-                    const temporary = this.secretFile (id) + '.' + randomUUID () + '.tmp';
+                    const temporary = filename + '.' + randomUUID () + '.tmp';
                     written.push (temporary);
                     const handle = await fs.open (temporary, 'wx', 0o600);
                     try { await handle.writeFile (value); await handle.sync (); }
@@ -184,9 +204,9 @@ export class ManagementStore {
                 this.document = validated;
                 this.sources = undefined;
                 let index = 0;
-                for (const [id, value] of secrets) {
-                    if (value === null) await fs.rm (this.secretFile (id), { force: true });
-                    else await fs.rename (written[index++] ?? '', this.secretFile (id));
+                for (const [filename, value] of files) {
+                    if (value === null) await fs.rm (filename, { force: true });
+                    else await fs.rename (written[index++] ?? '', filename);
                 }
             } finally { for (const temporary of written) await fs.rm (temporary, { force: true }); }
             for (const listener of this.listeners) {
