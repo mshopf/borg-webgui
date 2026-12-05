@@ -52,7 +52,7 @@ async function open (t, hash, api = () => undefined, user = admin) {
 test ('sources: the list for administrators, nothing for others', async t => {
     const page = await open (t, '#/sources');
     const { document } = page;
-    assert.deepEqual (texts (document, '.bar nav a'), ['Overview', 'Restore', 'Sources', 'Repositories', 'Jobs']);
+    assert.deepEqual (texts (document, '.bar nav a'), ['Overview', 'Restore', 'Sources', 'Repositories', 'Jobs', 'Access']);
     assert.equal (document.querySelector ('.bar nav a[aria-current]').textContent, 'Sources');
     const cells = [...document.querySelectorAll ('tbody tr')[0].cells].map (cell => cell.textContent);
     assert.deepEqual (cells, ['File server fileserver', 'Local', '/srv/projects, /home', 'Local array', 'Edit']);

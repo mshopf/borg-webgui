@@ -231,3 +231,10 @@ test ('configuration drafts: IDs, changed fields, schedules, retention and its p
     assert.equal (model.retentionPreview ({ ...schedule, frequency: 'monthly', monthdays: [1] }, { enabled: true, daily: 3, weekly: 0, monthly: 0, yearly: 0 }, now).oldest, 64);
     assert.deepEqual ([model.span (5), model.span (30), model.span (400), model.span (3700)], ['5 days', '4 weeks', '13 months', '10 years']);
 });
+
+test ('audit entries in words', async () => {
+    const model = await load ('config-model');
+    assert.deepEqual (['source.save', 'restore.cancel', 'index.run', 'session.failed', 'something.new', 'constructor.save'].map (model.auditAction),
+        ['Saved source', 'Cancelled restore', 'Started index refresh', 'Sign-in failed', 'something.new', 'constructor.save']);
+    assert.equal (model.auditDetail ({ created: true, admin: false, destinations: ['a', 'b'], removed: [], job: 'j1', extra: { n: 1 } }), 'created; destinations: a, b; job: j1; extra: {"n":1}');
+});

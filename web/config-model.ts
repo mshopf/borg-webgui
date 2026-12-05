@@ -220,3 +220,31 @@ export function span (days: number): string {
     if (days < 730) return unit (Math.round (days / 30.44), 'month');
     return unit (Math.round (days / 365.25), 'year');
 }
+
+export interface AuditEntry { id: number; at: string; user: string; action: string; target: string; detail: Record<string, unknown> }
+const auditObjects: Record<string, string> = { source: 'source', repository: 'repository', credential: 'credential', user: 'user', backup: 'backup',
+    index: 'index refresh', initialize: 'initialization', restore: 'restore' };
+const auditVerbs: Record<string, string> = { save: 'Saved', delete: 'Deleted', run: 'Started', cancel: 'Cancelled', request: 'Requested' };
+const auditSpecial: Record<string, string> = { 'session.login': 'Signed in', 'session.logout': 'Signed out', 'session.failed': 'Sign-in failed',
+    'session.lockout': 'Locked out', 'config.migrate': 'Migrated the configuration' };
+/** "Saved source", "Cancelled restore", "Signed in"; unknown actions as they are. */
+export function auditAction (action: string): string {
+    if (Object.hasOwn (auditSpecial, action)) return auditSpecial[action] ?? action;
+    const [object = '', verb = ''] = action.split ('.');
+    const what = Object.hasOwn (auditObjects, object) ? auditObjects[object] : undefined;
+    const done = Object.hasOwn (auditVerbs, verb) ? auditVerbs[verb] : undefined;
+    return what && done ? done + ' ' + what : action;
+}
+/** "created; access added: web: restore; password changed": the recorded details in words. */
+export function auditDetail (detail: Record<string, unknown>): string {
+    const words = (key: string) => key.replace (/([A-Z])/g, ' $1').toLowerCase ();
+    const parts: string[] = [];
+    for (const [key, value] of Object.entries (detail)) {
+        if (value === false || value === null || value === undefined || (Array.isArray (value) && !value.length)) continue;
+        if (value === true) parts.push (words (key));
+        else if (Array.isArray (value)) parts.push (words (key) + ': ' + value.map (String).join (', '));
+        else if (typeof value === 'string' || typeof value === 'number') parts.push (words (key) + ': ' + String (value));
+        else parts.push (words (key) + ': ' + JSON.stringify (value));
+    }
+    return parts.join ('; ');
+}

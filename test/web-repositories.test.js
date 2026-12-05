@@ -59,7 +59,7 @@ test ('repositories: list, a new repository, Borg ID, Initialize and delete', as
         return undefined;
     });
     const { document, input, control, panel } = page;
-    assert.deepEqual (texts (document, '.bar nav a'), ['Overview', 'Restore', 'Sources', 'Repositories', 'Jobs']);
+    assert.deepEqual (texts (document, '.bar nav a'), ['Overview', 'Restore', 'Sources', 'Repositories', 'Jobs', 'Access']);
     const rows = [...panel (0).querySelectorAll ('tbody tr')].map (row => [...row.cells].map (cell => cell.textContent));
     assert.deepEqual (rows, [
         ['Local arraylocal', '/backup/borg', 'Local array key Passphrase', 'File server to Local array', '5d175d17', 'In use', 'Edit'],

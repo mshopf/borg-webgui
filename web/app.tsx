@@ -7,6 +7,7 @@ import { JobsView } from './jobs.js';
 import { OverviewView } from './overview.js';
 import { RestoreView } from './restore.js';
 import { SignIn } from './signin.js';
+import { AccessView } from './access-view.js';
 import { RepositoriesView } from './repositories.js';
 import { SourcesView, SourceView } from './sources.js';
 import { LiveStore } from './store.js';
@@ -102,6 +103,7 @@ function View ({ route }: { route: Route }) {
     case 'sources': return user.admin ? <SourcesView /> : <AdminOnly />;
     case 'source': return user.admin ? <SourceView key={route.id} id={route.id} /> : <AdminOnly />;
     case 'repositories': return user.admin ? <RepositoriesView /> : <AdminOnly />;
+    case 'access': return user.admin ? <AccessView /> : <AdminOnly />;
     case 'home': return null;
     }
 }
@@ -121,6 +123,7 @@ function TopBar ({ host, route }: { host: string; route: Route }) {
     if (user.admin) items.push ({ label: 'Sources', href: formatRoute ({ view: 'sources' }), current: route.view === 'sources' || route.view === 'source' });
     if (user.admin) items.push ({ label: 'Repositories', href: formatRoute ({ view: 'repositories' }), current: route.view === 'repositories' });
     items.push ({ label: 'Jobs', href: formatRoute ({ view: 'jobs' }), current: route.view === 'jobs' });
+    if (user.admin) items.push ({ label: 'Access', href: formatRoute ({ view: 'access' }), current: route.view === 'access' });
     return (
         <header class="bar">
             <a class="brand" href="#/"><img src="borg.png" alt="" />{host}</a>

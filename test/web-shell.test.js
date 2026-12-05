@@ -70,7 +70,7 @@ test ('a session that ends while the page is open leads back to the sign-in view
     await page.mount (App, {});
     page.EventSource.instances[0].open ();
     await settle ();
-    assert.deepEqual (texts (page.document, '.bar nav a'), ['Overview', 'Restore', 'Sources', 'Repositories', 'Jobs']);
+    assert.deepEqual (texts (page.document, '.bar nav a'), ['Overview', 'Restore', 'Sources', 'Repositories', 'Jobs', 'Access']);
     assert.equal (page.document.querySelector ('.signin'), null);
     // The server refuses the stream after the session ended: the session check finds out.
     signedIn = false;
