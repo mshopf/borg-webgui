@@ -70,7 +70,7 @@ test ('a session that ends while the page is open leads back to the sign-in view
     await page.mount (App, {});
     page.EventSource.instances[0].open ();
     await settle ();
-    assert.deepEqual (texts (page.document, '.bar nav a'), ['Overview', 'Restore', 'Jobs']);
+    assert.deepEqual (texts (page.document, '.bar nav a'), ['Overview', 'Restore', 'Sources', 'Jobs']);
     assert.equal (page.document.querySelector ('.signin'), null);
     // The server refuses the stream after the session ended: the session check finds out.
     signedIn = false;
@@ -192,7 +192,7 @@ test ('jobs: grouped list, filters, details with stages, live progress and log, 
     document.querySelector ('.filters input[type=checkbox]').click (); await settle ();
     // Without an ID the first job is shown: the running one, with its stages, progress and live log.
     assert.equal (document.querySelector ('.dh h2').textContent, 'Web to Local array');
-    assert.deepEqual (texts (document, '.step').map (text => text.replace (/\d+ (s|min|h)( \d+ min)?$/, '').trim ()), ['1Create archive']);
+    assert.deepEqual (texts (document, '.step').map (text => text.replace (/\d+ (s|min|h|d)( \d+ (min|h))?$/, '').trim ()), ['1Create archive']);
     assert.match (document.querySelector ('.stats').textContent, /About 72%, estimated from the previous backup: 1,680,000 files\./);
     assert.match (document.querySelector ('.kv').textContent, /Files1,214,331Read38\.4 GBCompressed21 GBNew after deduplication2\.1 GB/);
     // The newest stream: changing the filter showed another job in between.

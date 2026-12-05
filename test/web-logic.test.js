@@ -195,3 +195,39 @@ test ('overview wording: missed runs in a row, result lines, times of day and th
         { name: 'B', destinations: [{ name: 'z', nextRun: '2026-12-05T01:00:00Z' }] }] };
     assert.equal (model.nextUp (overview).destination.name, 'z');
 });
+
+test ('configuration drafts: IDs, changed fields, schedules, retention and its preview', async () => {
+    const model = await load ('config-model');
+    assert.equal (model.slug ('File server (Müller)'), 'file-server-muller');
+    const source = { ...model.newSource (), id: 'mail' };
+    const repositories = [{ id: 'local', name: 'Local array', location: '/b' }, { id: 'off', name: 'Offsite', location: 'ssh://x' }];
+    const first = model.newDestination (source, repositories, 'Europe/Berlin');
+    assert.deepEqual ([first.id, first.repository, first.enabled, first.schedule.timezone, first.compression, first.retention.daily], ['mail-local', 'local', false, 'Europe/Berlin', 'lz4', 14]);
+    assert.equal (model.newDestination ({ ...source, destinations: [first] }, repositories, 'UTC').repository, 'off');
+    // External sources keep no retention, compression or paths; managed ones get the defaults back.
+    const external = model.withOrigin ({ ...source, paths: ['/srv'], destinations: [first] }, { type: 'external' });
+    assert.deepEqual ([external.paths, 'retention' in external.destinations[0], 'compression' in external.destinations[0]], [[], false, false]);
+    assert.equal (model.withOrigin (external, { type: 'local' }).destinations[0].compression, 'lz4');
+    assert.equal (model.changedFields ({ a: 1, b: [1, 2], c: { d: 1 } }, { a: 1, b: [1, 2], c: { d: 1 } }), 0);
+    assert.equal (model.changedFields ({ a: 1, list: [{ id: 'x', n: 1, m: 1 }] }, { a: 2, list: [{ id: 'x', n: 2, m: 2 }] }), 3);
+    assert.equal (model.changedFields ({ revision: 1, a: 1 }, { revision: 2, a: 1 }), 0);
+    const schedule = { frequency: 'weekly', timezone: 'UTC', times: ['15:00', '03:00'], weekdays: [7], monthdays: [1], catchUpHours: 0 };
+    assert.equal (model.scheduleText (schedule), 'Sundays at 03:00, 15:00');
+    assert.equal (model.scheduleText ({ ...schedule, weekdays: [1, 2, 3, 4, 5] }), 'Weekdays at 03:00, 15:00');
+    assert.equal (model.scheduleText ({ ...schedule, weekdays: [1, 3] }), 'Mon, Wed at 03:00, 15:00');
+    assert.equal (model.scheduleText ({ ...schedule, frequency: 'monthly', monthdays: [15, 1] }), 'Monthly on 1, 15 at 03:00, 15:00');
+    assert.equal (model.scheduleText (schedule, false), 'Manual only');
+    assert.equal (model.keepsText ({ enabled: true, daily: 14, weekly: 0, monthly: 24, yearly: 10 }), '14 d, 24 m, 10 y');
+    assert.equal (model.keepsText ({ enabled: false, daily: 14, weekly: 0, monthly: 0, yearly: 0 }), 'All archives');
+    // Borg's rules on a daily schedule: each rule continues where the earlier ones stopped.
+    const daily = { ...schedule, frequency: 'daily' };
+    const now = new Date (2026, 11, 4, 12);
+    const preview = model.retentionPreview (daily, { enabled: true, daily: 3, weekly: 2, monthly: 2, yearly: 1 }, now);
+    // Friday 4 Dec: today and the two days before; Monday 30 Nov is November's newest archive (monthly);
+    // Sundays 29 and 22 Nov end the two weeks before; 31 Oct for October; 31 Dec 2025 for 2025.
+    assert.deepEqual (preview.ticks.map (tick => [tick.age, tick.rule]),
+        [[0, 'daily'], [1, 'daily'], [2, 'daily'], [4, 'monthly'], [5, 'weekly'], [12, 'weekly'], [34, 'monthly'], [338, 'yearly']]);
+    assert.equal (model.retentionPreview (daily, { enabled: true, daily: 14, weekly: 8, monthly: 24, yearly: 10 }, now).ticks.length, 56);
+    assert.equal (model.retentionPreview ({ ...schedule, frequency: 'monthly', monthdays: [1] }, { enabled: true, daily: 3, weekly: 0, monthly: 0, yearly: 0 }, now).oldest, 64);
+    assert.deepEqual ([model.span (5), model.span (30), model.span (400), model.span (3700)], ['5 days', '4 weeks', '13 months', '10 years']);
+});

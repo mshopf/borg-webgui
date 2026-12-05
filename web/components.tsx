@@ -2,6 +2,7 @@
 import { createContext } from 'preact';
 import { useContext, useEffect, useState } from 'preact/hooks';
 import type { ComponentChildren } from 'preact';
+import type { AdminConfig } from './config-model.js';
 import type { LiveStore } from './store.js';
 import type { Tone } from './jobs-model.js';
 import type { User } from './types.js';
@@ -23,6 +24,12 @@ export function useStore (): LiveStore {
     const [, setVersion] = useState (store.version);
     useEffect (() => store.subscribe (() => { setVersion (store.version); }), [store]);
     return store;
+}
+/** The configuration for the administration views, loaded when a view first needs it. */
+export function useConfig (): { config?: AdminConfig; error?: string } {
+    const store = useStore ();
+    useEffect (() => { if (!store.config) void store.loadConfig (); }, [store]);
+    return { config: store.config, error: store.config ? undefined : store.configError };
 }
 /** The current time, refreshed every `ms` milliseconds (running durations). */
 export function useNow (ms = 15000): number {
@@ -81,5 +88,51 @@ export function RunStrip ({ days, label }: { days: readonly { kind: string; titl
         <span class="strip" role="img" aria-label={label}>
             {days.map ((cell, index) => <i key={index} class={cell.kind} title={cell.title || undefined} />)}
         </span>
+    );
+}
+
+/** A labelled form field; `hint` goes below the control. */
+export function Field ({ label, hint, children, wide }: { label: string; hint?: ComponentChildren; children: ComponentChildren; wide?: boolean }) {
+    return (
+        <label class={wide ? 'f wide' : 'f'}>
+            <span>{label}</span>
+            {children}
+            {hint && <small class="hint">{hint}</small>}
+        </label>
+    );
+}
+
+/** One value per line; the text stays as typed while it means the same lines. */
+export function LinesInput ({ value, onChange, label, rows = 3, placeholder }: { value: readonly string[]; onChange: (lines: string[]) => void; label?: string; rows?: number; placeholder?: string }) {
+    const [text, setText] = useState (value.join ('\n'));
+    const parsed = (input: string) => input.split ('\n').map (line => line.trim ()).filter (line => line !== '');
+    useEffect (() => {
+        if (parsed (text).join ('\n') !== value.join ('\n')) setText (value.join ('\n'));
+    }, [value]);
+    return (
+        <textarea class="input area" rows={Math.max (rows, Math.min (12, value.length + 1))} aria-label={label} placeholder={placeholder} spellcheck={false} value={text}
+            onInput={event => { const input = event.currentTarget.value; setText (input); onChange (parsed (input)); }} />
+    );
+}
+
+/** A whole number; empty or invalid input keeps the last valid value. */
+export function NumberInput ({ value, onChange, min, max, label, width = 56 }: { value: number; onChange: (value: number) => void; min: number; max: number; label: string; width?: number }) {
+    return (
+        <input class="input int" type="number" inputMode="numeric" min={min} max={max} step={1} aria-label={label} style={{ width: String (width) + 'px' }} value={String (value)}
+            onInput={event => {
+                const number = Number (event.currentTarget.value);
+                if (event.currentTarget.value !== '' && Number.isInteger (number) && number >= min && number <= max) onChange (number);
+            }} />
+    );
+}
+
+/** Several controls under one label. */
+export function Group ({ label, hint, children }: { label: string; hint?: ComponentChildren; children: ComponentChildren }) {
+    return (
+        <div class="f" role="group" aria-label={label}>
+            <span aria-hidden="true">{label}</span>
+            {children}
+            {hint && <small class="hint">{hint}</small>}
+        </div>
     );
 }

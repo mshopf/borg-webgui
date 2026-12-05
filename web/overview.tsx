@@ -43,6 +43,7 @@ export function OverviewView () {
                         {next && ' Next: ' + destinationLabel (next.source, next.destination) + ' at ' + time (new Date (next.at)) + ' (in ' + duration (Math.max (0, next.at - now)) + ').'}
                     </p>
                 </div>
+                {user.admin && <div class="acts"><a class="btn" href={formatRoute ({ view: 'source', id: 'new' })}>Add source</a></div>}
             </div>
             <div class="stack">
                 {error && <Notice>{error}</Notice>}
@@ -61,7 +62,7 @@ export function OverviewView () {
                                 </tbody>
                             </table>
                         </div>
-                    ) : <Empty>{user.admin ? 'No sources yet.' : 'No sources are available to you.'}</Empty>}
+                    ) : <Empty>{user.admin ? <>No sources yet. <a href={formatRoute ({ view: 'source', id: 'new' })}>Add a source</a> to start backing up.</> : 'No sources are available to you.'}</Empty>}
                 </section>
                 {(overview.restores.length > 0 || overview.repositories) && (
                     <div class="two">
@@ -96,6 +97,7 @@ function AttentionItem ({ item, overview, now, busy, onRun }: { item: Attention;
 function SourceRows ({ source, now, busy, onRun, onCancel }: {
     source: OverviewSource; now: number; busy?: string; onRun: (id: string) => Promise<void>; onCancel: (job: Job) => Promise<void>;
 }) {
+    const { user } = useSession ();
     return (
         <>
             <tr class="src">
@@ -105,6 +107,7 @@ function SourceRows ({ source, now, busy, onRun, onCancel }: {
                         <span class="tag">{ORIGIN_LABELS[source.origin.type]}</span>
                         {source.origin.host && <span class="mono muted">{source.origin.host}</span>}
                         {source.origin.type === 'external' && <span class="faint">Written by another host; this server keeps the restore index.</span>}
+                        {user.admin && <a class="end" href={formatRoute ({ view: 'source', id: source.id })}>Edit source</a>}
                     </div>
                 </td>
             </tr>

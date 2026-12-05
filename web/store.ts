@@ -3,6 +3,7 @@
 import { json } from './api.js';
 import { mayOperate } from './access.js';
 import { liveUpdates } from './events.js';
+import type { AdminConfig } from './config-model.js';
 import type { EventMap } from './events.js';
 import type { Job, Overview, Status, User } from './types.js';
 
@@ -19,6 +20,9 @@ export class LiveStore {
     overview?: Overview;
     /** Why the last snapshot failed, while there is none. */
     error?: string;
+    /** The configuration (administrators), once a view asked for it; kept current from then on. */
+    config?: AdminConfig;
+    configError?: string;
     /** Jobs of every kind by ID. */
     readonly jobs = new Map<string, Job> ();
     /** More jobs exist before the oldest loaded one. */
@@ -30,6 +34,7 @@ export class LiveStore {
     private stopEvents?: () => void;
     private olderLoaded = false;
     private overviewTimer?: number;
+    private configWanted = false;
 
     constructor (public user: User) {}
 
@@ -51,6 +56,7 @@ export class LiveStore {
     }
 
     async reload (): Promise<void> {
+        if (this.configWanted) void this.loadConfig ();
         try {
             const [status, overview, jobs] = await Promise.all ([json<Status> ('/api/status'), json<Overview> ('/api/overview'),
                 json<Job[]> ('/api/jobs?limit=' + String (JOB_PAGE))]);
@@ -68,6 +74,26 @@ export class LiveStore {
             this.error = error instanceof Error ? error.message : 'Cannot load the status.';
             throw error;
         } finally { this.changed (); }
+    }
+    /** Loads the configuration now and again after every change of it. */
+    async loadConfig (): Promise<void> {
+        this.configWanted = true;
+        try {
+            this.config = await json<AdminConfig> ('/api/admin/config');
+            this.configError = undefined;
+        } catch (error) {
+            this.configError = error instanceof Error ? error.message : 'Cannot load the configuration.';
+        } finally { this.changed (); }
+    }
+    /** Puts a saved object into the configuration at once; the event of the change reloads it later. */
+    saved<K extends 'sources' | 'repositories' | 'credentials' | 'users'> (collection: K, object: AdminConfig[K][number] | { id: string }, removed = false): void {
+        const config = this.config;
+        if (!config) return;
+        const list = config[collection] as { id: string }[];
+        const others = list.filter (item => item.id !== object.id);
+        const next = removed ? others : list.some (item => item.id === object.id) ? list.map (item => item.id === object.id ? object : item) : [...list, object];
+        this.config = { ...config, [collection]: next };
+        this.changed ();
     }
     /** The next page of older jobs. */
     async loadOlderJobs (): Promise<void> {
