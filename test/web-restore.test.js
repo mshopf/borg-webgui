@@ -258,3 +258,43 @@ test ('downloads: no tar download where the server does not allow it', async t =
     assert.ok (button (page.document, 'Restore'));
     assert.equal (button (page.document, 'Download as .tar'), undefined);
 });
+
+test ('a changed archive table loads the backups again and keeps the backup and the selection', async t => {
+    const server = { revision: 'r1', names: archives };
+    const page = await webDom (t, 'http://localhost/#/restore/test?mode=one&archive=2024-01-02-120000', url => {
+        if (url === '/api/session') return admin;
+        if (url === '/api/status') return status ();
+        if (url === '/api/overview') return overview;
+        if (url.startsWith ('/api/jobs?')) return [];
+        if (url === '/api/archives/test') return reply (server.names, 200, { 'X-Index-Revision': server.revision });
+        const query = new URL (url, 'http://localhost').searchParams;
+        if (query.get ('revision') !== server.revision) return reply ({ error: 'The backups of this destination changed; load them again' }, 409);
+        if (query.get ('cursor') === '7') return { c: { later: { s: 2 } }, next: null };
+        if (query.has ('archive')) return { c: { file: { s: 1 }, other: { s: 1 } }, next: 7 };
+        return { c: {} };
+    });
+    const { App } = await import ('../public/app/app.js');
+    await page.mount (App, { host: 'backup01' });
+    page.EventSource.instances[0].open ();
+    await settle ();
+    const { document, requests, window } = page;
+    assert.ok (requests.some (request => request.url === '/api/data/test/?archive=2&cursor=0&revision=r1'));
+    const row = name => [...document.querySelectorAll ('.tbody .row')].find (element => element.querySelector ('.label')?.textContent === name);
+    row ('file').querySelector ('input[type=checkbox]').click ();
+    await settle ();
+    // A prune and a new backup: the same number of backups, but the pinned one is number 1 now.
+    server.revision = 'r2';
+    server.names = [null, '2024-01-02-120000', '2024-01-03-120000'];
+    button (document, 'Load more entries').click ();
+    await settle ();
+    assert.equal (requests.filter (request => request.url === '/api/archives/test').length, 2);
+    assert.ok (requests.some (request => request.url === '/api/data/test/?archive=1&cursor=0&revision=r2'));
+    assert.match (window.location.hash, /archive=2024-01-02-120000/);
+    assert.equal (row ('file').querySelector ('input[type=checkbox]').checked, true);
+    assert.match (document.querySelector ('.tree .notice').textContent, /The backups changed meanwhile/);
+    assert.equal (document.querySelector ('.tree [role=alert]'), null);
+    button (document, 'Load more entries').click ();
+    await settle ();
+    assert.ok (requests.some (request => request.url === '/api/data/test/?archive=1&cursor=7&revision=r2'));
+    assert.ok (row ('later'));
+});

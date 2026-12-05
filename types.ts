@@ -41,6 +41,8 @@ export interface TreeEntry {
     db: DBuffer;
     offset: number;
     archives: (string | null)[];
+    /** Identifies the archive table: archive numbers in histories, pages and cursors refer to it. */
+    revision: string;
     cache: Map<string, DiskNode>;
 }
 export interface BrowseEntry {

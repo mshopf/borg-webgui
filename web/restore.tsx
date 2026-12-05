@@ -5,12 +5,13 @@ import { ApiError, errorText, json, pathUrl, request, saveFile } from './api.js'
 import { parseArchives, workingDay } from './archives.js';
 import { bytes, count, date } from './format.js';
 import { restoreTarget, stateLabel, tone } from './jobs-model.js';
-import { RestoreModel } from './restore-model.js';
+import { IndexChanged, RestoreModel } from './restore-model.js';
 import { byName, entryPath } from './selection.js';
 import { Check, Empty, Notice, Seg, StatusLabel, useNow, useStore } from './components.js';
 import { Ruler, VersionBars } from './timeline.js';
 import { formatRoute, navigate } from './route.js';
 import { inLatestVersion, lastArchive, present, versions } from './versions.js';
+import type { Loader } from './restore-model.js';
 import type { Entry } from './selection.js';
 import type { RestoreMode, Route } from './route.js';
 import type { ArchivePage, ClientConfig, Job, Overview, Status, TreeNode } from './types.js';
@@ -56,15 +57,27 @@ export function RestoreView ({ route }: { route: RestoreRoute }) {
     return <Browser key={route.destination} route={route} destination={route.destination} source={source} sources={sources} config={status.config} />;
 }
 
-function loader (destination: string) {
+/** Requests of the restore browser; each names the revision of the archive table its archive numbers refer to. */
+function loader (destination: string): Loader {
     const base = '/api/data/' + encodeURIComponent (destination) + '/';
-    const notFound = (error: unknown) => {
+    const query = (parameters: Record<string, string | number | undefined>) => {
+        const search = new URLSearchParams ();
+        for (const [key, value] of Object.entries (parameters)) if (value !== undefined) search.set (key, String (value));
+        const text = search.toString ();
+        return text ? '?' + text : '';
+    };
+    const failed = (revision: string | undefined) => (error: unknown): null => {
         if (error instanceof ApiError && error.status === 404) return null;
+        if (error instanceof ApiError && error.status === 409) throw new IndexChanged (revision);
         throw error;
     };
     return {
-        union: (path: string) => json<TreeNode> (base + pathUrl (path)).catch (notFound),
-        page: (path: string, archive: number, cursor: number) => json<ArchivePage> (base + pathUrl (path) + '?archive=' + String (archive) + '&cursor=' + String (cursor)).catch (notFound)
+        archives: async () => {
+            const response = await request ('/api/archives/' + encodeURIComponent (destination));
+            return { names: await response.json () as (string | null)[], revision: response.headers.get ('X-Index-Revision') ?? undefined };
+        },
+        union: (path, revision) => json<TreeNode> (base + pathUrl (path) + query ({ revision })).catch (failed (revision)),
+        page: (path, archive, cursor, revision) => json<ArchivePage> (base + pathUrl (path) + query ({ archive, cursor, revision })).catch (failed (revision))
     };
 }
 
@@ -103,9 +116,10 @@ function Browser ({ route, destination, source, sources, config }: {
     // Load the backups once, then build the tree the route asks for.
     useEffect (() => {
         let cancelled = false;
-        json<(string | null)[]> ('/api/archives/' + encodeURIComponent (destination)).then (names => {
+        const load = loader (destination);
+        load.archives ().then (({ names, revision }) => {
             if (cancelled) return;
-            const created = new RestoreModel (parseArchives (names), loader (destination));
+            const created = new RestoreModel (parseArchives (names), load, revision);
             created.onChange (() => { setVersion (version => version + 1); });
             void created.rebuild (route.mode, created.indexByName (route.archive) ?? created.pin, route.path);
             setModel (created);
@@ -265,6 +279,7 @@ function Tree ({ model, route, hideMissing, pin, onPin, destination, config }: {
             </div>
             <div class="tbody" ref={body} aria-busy={model.busy}>
                 {model.error && <Notice action={<button type="button" class="btn s" onClick={() => { model.error = undefined; void model.rebuild (model.mode, model.pin); }}>Reload</button>}>{model.error}</Notice>}
+                {model.notice && <Notice tone="info">{model.notice}</Notice>}
                 {!base && !model.busy && model.missing && <Empty>This folder is not in {model.mode === 'one' ? 'this backup' : 'any backup'}. <a href={formatRoute ({ ...route, path: '' })}>Show the top folder</a></Empty>}
                 {!base && model.busy && <Empty>Loading…</Empty>}
                 <div style={{ height: String (first * ROW_HEIGHT) + 'px' }} />

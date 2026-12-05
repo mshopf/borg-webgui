@@ -130,8 +130,8 @@ repository's credential has a passphrase and its key was never exported.
 | Route | Level | Result |
 | --- | --- | --- |
 | `GET /api/archives/:destination` | browse | `[null, "2026-11-30-030000", …]`: archive names of the restore index; position = archive number |
-| `GET /api/data/:destination/PATH` | browse | union view of all archives: `{ a, s, t, l, C, S, c: { NAME: node } }` |
-| `GET /api/data/:destination/PATH?archive=N&cursor=C` | browse | one archive, 200 entries per page: `{ c: { NAME: node }, next }` (`next` is the next cursor or null) |
+| `GET /api/data/:destination/PATH?revision=R` | browse | union view of all archives: `{ a, s, t, l, C, S, c: { NAME: node } }` |
+| `GET /api/data/:destination/PATH?archive=N&cursor=C&revision=R` | browse | one archive, 200 entries per page: `{ c: { NAME: node }, next }` (`next` is the next cursor or null) |
 | `POST /api/restore/:destination` | restore | body `{ archive, list }` → the restore handle (a JSON string) |
 | `POST /api/restore/:destination/tar` | restore | body `{ archive, list, estimatedBytes? }` → the selection as `DESTINATION-ARCHIVE.tar` (`application/x-tar`, streamed) |
 
@@ -139,6 +139,11 @@ A destination without a restore index answers `404`. Directory names in `c` star
 `/`; nodes have `s` size, `t` time, `l` link target, `C`/`S` file count and size of a
 directory, `a` the archive numbers (negative: unchanged since), and `c: null` for an
 unloaded directory. `archive` and `cursor` are nonnegative integers given once.
+
+Pruning renumbers the archives, so archive numbers, histories and cursors belong to one
+revision of the archive table. These responses carry it in the `X-Index-Revision`
+header; a listing request with `revision` (optional) answers `409` when the index has a
+different one meanwhile: load the archive names again and start over.
 
 `list` contains paths without a leading slash (`etc/hosts`, `home/alice/` for a whole
 directory); no line breaks. The restore uses the destination's repository and

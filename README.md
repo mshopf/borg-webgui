@@ -203,6 +203,8 @@ entries that are not loaded. A partly ticked folder (a dash) has some ticked ent
 below it. In one-backup mode, ticking every loaded entry of a large folder ticks the
 folder only once its last page is loaded. Switching between the two modes, or to
 another backup, keeps the ticked entries that exist there and says how many do not.
+When the backups change while the page is open (a prune, a new backup), the browser loads
+them again and keeps the pinned backup and the ticked entries where they still exist.
 
 The tray at the bottom summarises the selection with upper bounds for the number of
 files and their size. In all-versions mode, **from** lists the backups that hold all

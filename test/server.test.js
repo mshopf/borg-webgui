@@ -78,6 +78,15 @@ if (fs.existsSync(hold) && args.at(-1).includes(fs.readFileSync(hold, 'utf8'))) 
         assert.equal ((await request ('/api/data/api/?' + query)).status, 400);
     }
     assert.equal ((await request ('/api/data/api/missing?archive=1')).status, 404);
+    // Archive numbers and cursors belong to one revision of the archive table; requests naming another are refused.
+    const revision = (await request ('/api/archives/api')).headers.get ('x-index-revision');
+    assert.match (revision, /^[0-9a-f]{16}$/);
+    const current = await request ('/api/data/api/?archive=1&cursor=0&revision=' + revision);
+    assert.deepEqual ([current.status, current.headers.get ('x-index-revision')], [200, revision]);
+    assert.equal ((await request ('/api/data/api/dir/?revision=' + revision)).status, 200);
+    assert.equal ((await request ('/api/data/api/?archive=1&cursor=0&revision=0123456789abcdef')).status, 409);
+    assert.equal ((await request ('/api/data/api/?archive=7&revision=0123456789abcdef')).status, 409);
+    assert.equal ((await request ('/api/data/api/?revision=0123456789abcdef')).status, 409);
     // The single-page UI, its scripts and fonts are served without authentication; the pages it replaced redirect to it.
     const shell = await fetch (url + '/');
     assert.match (await shell.text (), /<div id="app"><\/div>/);

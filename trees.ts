@@ -1,10 +1,19 @@
 import fs from 'node:fs';
+import { createHash } from 'node:crypto';
 import { promises as fs_p } from 'node:fs';
 import DBuffer from './dbuffer';
 import { withTree } from './archive-browse';
 import { indexMatchesRepository, treeFile } from './backup-index';
 import type { DestinationPlan } from './destinations';
 import type { TreeEntry } from './types';
+
+/**
+ * The revision of a tree's archive table. Pruning renumbers the archives, and a prune plus a new backup
+ * keeps their count, so the names themselves identify it.
+ */
+export function indexRevision (archives: readonly (string | null)[]): string {
+    return createHash ('sha256').update (JSON.stringify (archives)).digest ('hex').slice (0, 16);
+}
 
 /**
  * Open restore trees by destination ID: the indexes of destinations with `index`, built from their
@@ -75,7 +84,7 @@ export class RestoreTrees {
         if (previous) await previous.db.close ();
 
         console.error ('Done reading ' + name + ': ' + JSON.stringify (archives));
-        this.trees[name] = { file, archives, db, offset, cache: new Map () };
+        this.trees[name] = { file, archives, revision: indexRevision (archives), db, offset, cache: new Map () };
         return name;
     }
 
