@@ -99,7 +99,8 @@ test ('the store loads a snapshot on every (re)connect and applies events that a
     page.window.clearTimeout = () => {};
     page.window.setInterval = (_callback, ms) => { intervals.push (ms); return intervals.length; };
     const { LiveStore } = await import ('../public/app/store.js');
-    const store = new LiveStore ({ id: 'op', revision: 1, enabled: true, admin: false, access: { web: 'operate' } });
+    const operator = { id: 'op', revision: 1, enabled: true, admin: false, access: { web: 'operate' } };
+    const store = new LiveStore (operator);
     store.start ();
     const source = page.EventSource.instances[0];
     assert.equal (source.url, '/api/events');
@@ -107,14 +108,14 @@ test ('the store loads a snapshot on every (re)connect and applies events that a
     // No polling: only a slow safety refresh.
     assert.deepEqual (intervals, [300000]);
     source.open (); await settle ();
-    assert.deepEqual (page.requests.map (request => request.url), ['/api/status', '/api/overview', '/api/jobs?limit=100']);
+    assert.deepEqual (page.requests.map (request => request.url), ['/api/session', '/api/status', '/api/overview', '/api/jobs?limit=100']);
     const run = { id: 'r1', kind: 'backup', destinationId: 'web-local', sourceId: 'web', destinationName: 'Local', origin: 'manual', state: 'running', message: 'Running',
         queuedAt: '2026-12-04T03:00:00Z', archive: 'web-1', canOperate: true };
     // Arrives while the snapshot loads: applied after it, not overwritten by it.
     const { canOperate: _, ...event } = run;
     source.emit ('job', { kind: 'backup', job: { ...event, state: 'done', message: 'Backup operation finished' } });
     const answer = values => { const pending = respond; respond = []; pending.forEach ((resolve, index) => { resolve (values[index]); }); };
-    answer ([emptyStatus, { ...emptyOverview, sources: [webSource ()] }, [run]]);
+    answer ([operator, emptyStatus, { ...emptyOverview, sources: [webSource ()] }, [run]]);
     await settle ();
     assert.equal (store.jobs.get ('r1').state, 'done');
     assert.equal (store.jobs.get ('r1').canOperate, true);
@@ -141,20 +142,18 @@ test ('the store loads a snapshot on every (re)connect and applies events that a
     source.fail (false);
     source.open (); await settle ();
     assert.equal (page.requests.filter (request => request.url === '/api/status').length, 2);
-    answer ([emptyStatus, emptyOverview, []]);
+    answer ([operator, emptyStatus, emptyOverview, []]);
     await settle ();
     source.emit ('config', { changes: [{ collection: 'sources', id: 'web', revision: 4 }] });
     assert.equal (page.requests.filter (request => request.url === '/api/status').length, 3);
-    answer ([emptyStatus, emptyOverview, []]);
+    answer ([operator, emptyStatus, emptyOverview, []]);
     await settle ();
-    // A change of the own account reloads the session first.
+    // A change of the own account: the snapshot brings the session too.
     source.emit ('config', { changes: [{ collection: 'users', id: 'op', revision: 2 }] });
-    assert.equal (page.requests.at (-1).url, '/api/session');
-    answer ([{ id: 'op', revision: 2, enabled: true, admin: false, access: { web: 'browse' } }]);
+    assert.equal (page.requests.at (-4).url, '/api/session');
+    answer ([{ id: 'op', revision: 2, enabled: true, admin: false, access: { web: 'browse' } }, emptyStatus, emptyOverview, []]);
     await settle ();
     assert.equal (store.user.access.web, 'browse');
-    answer ([emptyStatus, emptyOverview, []]);
-    await settle ();
     // A refused stream (signed out): the session check leads to the sign-in view; reconnect later.
     const before = timers.length;
     source.fail ();
@@ -164,6 +163,71 @@ test ('the store loads a snapshot on every (re)connect and applies events that a
     assert.equal (page.EventSource.instances.length, 2);
     store.stop ();
     assert.equal (page.EventSource.instances[1].readyState, page.EventSource.CLOSED);
+});
+
+test ('snapshots: only the newest answer counts; events that arrived meanwhile are applied again after it', async t => {
+    let respond = [];
+    const page = await webDom (t, 'http://localhost/', () => new Promise (resolve => { respond.push (value => { resolve (reply (structuredClone (value))); }); }));
+    page.window.setTimeout = () => 0;
+    page.window.setInterval = () => 0;
+    const { LiveStore } = await import ('../public/app/store.js');
+    const operator = { id: 'op', revision: 1, enabled: true, admin: false, access: { web: 'operate' } };
+    const store = new LiveStore (operator);
+    store.start ();
+    const source = page.EventSource.instances[0];
+    const take = () => { const pending = respond; respond = []; return values => { pending.forEach ((resolve, index) => { resolve (values[index]); }); }; };
+    const run = { id: 'r1', kind: 'backup', destinationId: 'web-local', sourceId: 'web', origin: 'manual', state: 'running', message: 'Running', queuedAt: '2026-12-04T03:00:00Z', canOperate: true };
+    source.open (); await settle ();
+    take () ([operator, emptyStatus, emptyOverview, [run]]); await settle ();
+    // Two configuration changes: two snapshots in flight; then the job finishes.
+    source.emit ('config', { changes: [{ collection: 'sources', id: 'web', revision: 4 }] });
+    const first = take ();
+    source.emit ('config', { changes: [{ collection: 'sources', id: 'web', revision: 5 }] });
+    const second = take ();
+    const { canOperate: _, ...event } = run;
+    source.emit ('job', { kind: 'backup', job: { ...event, state: 'done', message: 'Backup operation finished' } });
+    assert.equal (store.jobs.get ('r1').state, 'done');
+    // The newer snapshot was taken before the job finished: the event counts again after it.
+    second ([operator, emptyStatus, emptyOverview, [run]]); await settle ();
+    assert.equal (store.jobs.get ('r1').state, 'done');
+    // The older snapshot arrives last and is dropped.
+    first ([operator, emptyStatus, { ...emptyOverview, sources: [webSource ()] }, [run]]); await settle ();
+    assert.equal (store.jobs.get ('r1').state, 'done');
+    assert.deepEqual (store.overview.sources, []);
+    store.stop ();
+});
+
+test ('a reconnect checks the session: changed rights drop the configuration and change the navigation', async t => {
+    let user = admin;
+    const configuration = { sources: [], repositories: [], credentials: [], users: [admin], templates: [], serverTimezone: 'UTC' };
+    const page = await webDom (t, 'http://localhost/#/sources', url => {
+        if (url === '/api/session') return user;
+        if (url === '/api/status') return emptyStatus;
+        if (url === '/api/overview') return emptyOverview;
+        if (url.startsWith ('/api/jobs?')) return [];
+        if (url === '/api/admin/config') return user.admin ? configuration : reply ({ error: 'Access denied' }, 403);
+        throw Error ('Unexpected ' + url);
+    });
+    const { App } = await import ('../public/app/app.js');
+    await page.mount (App, {});
+    const source = page.EventSource.instances[0];
+    source.open (); await settle ();
+    const { document } = page;
+    assert.deepEqual (texts (document, '.bar nav a'), ['Overview', 'Restore', 'Sources', 'Repositories', 'Jobs', 'Access']);
+    assert.equal (document.querySelector ('h1').textContent, 'Sources');
+    // The administrator flag was removed while the stream was down.
+    user = { id: 'admin', revision: 2, enabled: true, admin: false, access: { web: 'browse' } };
+    source.fail (false);
+    source.open (); await settle ();
+    assert.deepEqual (texts (document, '.bar nav a'), ['Overview', 'Restore', 'Jobs']);
+    assert.match (document.querySelector ('main').textContent, /Only administrators can change the configuration/);
+    // Given back: the configuration loads again under the new rights.
+    user = { ...admin, revision: 3 };
+    const loads = page.requests.filter (request => request.url === '/api/admin/config').length;
+    source.fail (false);
+    source.open (); await settle ();
+    assert.equal (document.querySelector ('h1').textContent, 'Sources');
+    assert.ok (page.requests.filter (request => request.url === '/api/admin/config').length > loads);
 });
 
 test ('jobs: grouped list, filters, details with stages, live progress and log, cancel, duration history', async t => {
@@ -242,7 +306,8 @@ test ('jobs: older pages load on demand, restores included', async t => {
         if (url === '/api/session') return admin;
         if (url === '/api/status') return emptyStatus;
         if (url === '/api/overview') return { ...emptyOverview, sources: [webSource ()] };
-        if (url === '/api/jobs?limit=100') return newest;
+        // An old restore still waits: the server adds it to the newest page, but the history continues before the newest page.
+        if (url === '/api/jobs?limit=100') return [restoreJob ({ id: 'stuck', state: 'waiting', queuedAt: '2026-11-01T10:00:00Z', startedAt: undefined, finishedAt: undefined }), ...newest];
         if (url === '/api/jobs?limit=100&before=' + encodeURIComponent ('2026-12-02T00:00:00.000Z')) return [restoreJob ({ queuedAt: '2026-11-30T10:00:00Z', startedAt: '2026-11-30T10:00:01Z' })];
         throw Error ('Unexpected ' + url);
     });
@@ -255,7 +320,12 @@ test ('jobs: older pages load on demand, restores included', async t => {
     await settle ();
     assert.equal (button (document, 'Load older'), undefined);
     button (document, 'Restores').click (); await settle ();
-    assert.deepEqual (texts (document, '.job b'), ['Restore from Web, Local array']);
+    assert.deepEqual (texts (document, '.job b'), ['Restore from Web, Local array', 'Restore from Web, Local array']);
+    // A new snapshot keeps the older page.
+    page.EventSource.instances[0].fail (false);
+    page.EventSource.instances[0].open ();
+    await settle ();
+    assert.equal (document.querySelectorAll ('.job').length, 2);
 });
 
 test ('jobs say why they wait, label missed and catch-up runs, and let operators cancel without admin rights', async t => {
