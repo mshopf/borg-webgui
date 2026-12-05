@@ -223,12 +223,15 @@ selected entries; consecutive backups in which nothing selected changed form one
 choice, and you have to choose one. In one-backup mode the pinned backup is used.
 Large restores (see `client_config`) ask for confirmation. After **Restore**, the tray
 follows the restore job: why it waits, where it wrote the files, and a link to it in
-Jobs.
+Jobs. **Download as .tar** (when the server allows downloads, see
+`download_max_bytes`) saves the selection from the same backup as a tar file in the
+browser instead; the selection stays. When the repository is busy or the selection is
+larger than downloads may be, the tray says so and offers **Restore**.
 
 > [!IMPORTANT]
 > Humans consider dates, when they worked on a file, not when a backup is done. As backups are typically done during the night, often past midnight, all backups performed between 12am and 6am are considered to contain the state of the previous date and displayed accordingly. Tooltips and the pinned backup show the true backup times and dates.
 
-The restored entries appear within the source's restore directory in `DESTINATION/DATE-TIME/USER-REQUEST`, for example `fileserver-local/2024-05-02-031500/alice-3fa94c1e/` (external sources, such as migrated legacy trees, leave out the `DESTINATION` level). Every restore request gets its own folder, so two restores from the same backup never overwrite each other. The restore job shows the full path. It is up to the administrator to [remove leftover restoration directories](#Cleanup-restore-directories).
+The restored entries appear within the source's restore directory in `DESTINATION/DATE-TIME/USER-REQUEST`, for example `fileserver-local/2024-05-02-031500/alice-3fa94c1e/` (external sources, such as migrated legacy trees, leave out the `DESTINATION` level). Every restore request gets its own folder, so two restores from the same backup never overwrite each other. The restore job shows the full path. Sources with **Remove restores after** remove these folders that many days later; otherwise it is up to the administrator to [remove leftover restoration directories](#Cleanup-restore-directories).
 
 Sizes use the latest indexed file metadata and maximum directory totals; they are estimates, not historical sizes. One-backup mode needs the indexed `bOt1` tree format; older `bOt0` files remain readable but are scanned. Upgrade once, without accessing Borg, using:
 

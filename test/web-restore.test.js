@@ -195,3 +195,66 @@ test ('large restores need a confirmation', async t => {
     await settle ();
     assert.deepEqual (requests.find (request => request.url === '/api/restore/test').body, { archive: '2024-01-02-120000', list: ['big/'] });
 });
+
+test ('downloads: the selection as a tar file; a busy repository or a large selection suggests Restore', async t => {
+    let answer;
+    const page = await webDom (t, 'http://localhost/#/restore/test?mode=one', (url, options, body) => {
+        if (url === '/api/session') return admin;
+        if (url === '/api/status') return { ...status (), downloads: { enabled: true, maxBytes: 5e9 } };
+        if (url === '/api/overview') return overview;
+        if (url.startsWith ('/api/jobs?')) return [];
+        if (url === '/api/archives/test') return archives;
+        if (url === '/api/restore/test/tar') return answer (body);
+        if (url === '/api/restore/test') return 'handle03';
+        if (url.includes ('archive=')) return { c: { '/big': { c: null, C: 5000, S: 9e9 }, file: { s: 2048 } }, next: null };
+        return { c: { '/big': { a: [-1, -2], C: 5000, S: 9e9 }, file: { a: [-1, 2], s: 2048 } } };
+    });
+    const { App } = await import ('../public/app/app.js');
+    await page.mount (App, { host: 'backup01' });
+    page.EventSource.instances[0].open ();
+    await settle ();
+    const { document, window, requests } = page;
+    const check = name => [...document.querySelectorAll ('.tbody .row')].find (element => element.querySelector ('.label')?.textContent === name).querySelector ('input[type=checkbox]');
+    const saved = [];
+    window.HTMLAnchorElement.prototype.click = function () { saved.push ({ name: this.download, href: this.href }); };
+    check ('file').click (); await settle ();
+    answer = () => new Response (new Uint8Array (2048), { headers: { 'Content-Type': 'application/x-tar', 'Content-Disposition': 'attachment; filename="test-2024-01-02-120000.tar"' } });
+    button (document, 'Download as .tar').click (); await settle ();
+    assert.deepEqual (requests.find (request => request.url === '/api/restore/test/tar').body, { archive: '2024-01-02-120000', list: ['file'], estimatedBytes: 2048 });
+    assert.equal (saved.length, 1);
+    assert.equal (saved[0].name, 'test-2024-01-02-120000.tar');
+    assert.match (saved[0].href, /^blob:/);
+    // The selection stays, for a restore instead.
+    assert.match (document.querySelector ('.tray').textContent, /Restore file/);
+    // A busy repository: the reason, and Restore right there.
+    answer = () => reply ({ error: 'The repository is in use by backup File server to Local array (create archive); request a restore instead' }, 409);
+    button (document, 'Download as .tar').click (); await settle ();
+    const notice = document.querySelector ('.tray .notice.warn');
+    assert.match (notice.textContent, /^Not downloaded: The repository is in use by backup File server to Local array \(create archive\); request a restore instead/);
+    button (notice, 'Restore').click (); await settle ();
+    assert.deepEqual (requests.find (request => request.url === '/api/restore/test').body, { archive: '2024-01-02-120000', list: ['file'] });
+    assert.match (document.querySelector ('.tray').textContent, /handle03/);
+    assert.equal (saved.length, 1);
+    // Larger than downloads may be: the server's limit, known before asking.
+    check ('big/').click (); await settle ();
+    assert.equal (button (document, 'Download as .tar').disabled, true);
+    assert.equal (button (document, 'Download as .tar').title, 'Downloads may be up to 5 GB; restore instead');
+    check ('big/').click (); check ('file').click (); await settle ();
+    answer = () => reply ({ error: 'The selection is larger than downloads may be (5000000000 bytes); request a restore instead' }, 413);
+    button (document, 'Download as .tar').click (); await settle ();
+    assert.match (document.querySelector ('.tray .notice.warn').textContent, /^Not downloaded: The selection is larger than downloads may be/);
+    // Other failures are errors.
+    answer = () => reply ({ error: 'Downloads are disabled; request a restore instead' }, 403);
+    button (document, 'Download as .tar').click (); await settle ();
+    assert.equal (document.querySelector ('.tray [role=alert]').textContent, 'Not downloaded: Downloads are disabled; request a restore instead');
+});
+
+test ('downloads: no tar download where the server does not allow it', async t => {
+    const page = await open (t, '#/restore/test?mode=one', url => {
+        if (url.includes ('archive=')) return { c: { file: { s: 1 } }, next: null };
+        return { c: { file: { a: [-1, 2], s: 1 } } };
+    });
+    page.check ('file').click (); await settle ();
+    assert.ok (button (page.document, 'Restore'));
+    assert.equal (button (page.document, 'Download as .tar'), undefined);
+});
