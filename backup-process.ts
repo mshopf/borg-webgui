@@ -75,6 +75,7 @@ export function terminate (child: ChildProcess, signal: NodeJS.Signals = 'SIGTER
 export const BORG_TERMINATION_GRACE_MS = 60000;
 export interface CommandOptions {
     env?: NodeJS.ProcessEnv;
+    cwd?: string;
     signal: AbortSignal;
     input?: string;
     onStdout?: (chunk: Buffer) => void;
@@ -98,7 +99,7 @@ export class OutputTail {
 export async function command (bin: string, args: string[], output: Writable, options: CommandOptions): Promise<number> {
     options.signal.throwIfAborted ();
     if (output.destroyed) throw output.errored ?? Error ('Backup log is closed');
-    const child = spawn (bin, args, { env: options.env, stdio: ['pipe', 'pipe', 'pipe'], detached: process.platform !== 'win32' });
+    const child = spawn (bin, args, { env: options.env, cwd: options.cwd, stdio: ['pipe', 'pipe', 'pipe'], detached: process.platform !== 'win32' });
     let killTimer: ReturnType<typeof setTimeout> | undefined;
     let outputFailure: Error | undefined;
     const abort = () => {

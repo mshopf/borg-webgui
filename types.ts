@@ -23,8 +23,16 @@ export interface Config {
     /** Failed sign-ins of one user before it is locked for `login_lockout_minutes`. */
     login_lockout_failures: number;
     login_lockout_minutes: number;
-    /** An enabled destination without a successful run for this long needs attention. */
+    /** An enabled destination without a successful run for this long needs attention, unless the notification settings say otherwise. */
     stale_hours: number;
+    /** HH:MM in the server's timezone: scheduled checks, weekly compaction and restore cleanup start then. */
+    maintenance_time: string;
+    /** A local repository with less free space (percent of its file system) needs attention; 0 = never. */
+    low_disk_percent: number;
+    /** Notification emails are passed to `sendmail -t -oi`. */
+    sendmail_path: string;
+    /** Largest selection (by the client's estimate) that may be downloaded as a tar file; 0 = no downloads; absent = no limit. */
+    download_max_bytes?: number;
     client_config: ClientConfig;
 }
 /** An open restore tree (`ID-data-tree.bin`). */

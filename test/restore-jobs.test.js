@@ -64,7 +64,7 @@ setInterval(() => {}, 1000);
         app.use (logRoutes ({ access, state }));
         app.use ('/api', (req, res, next) => access.authenticate (req, res, next));
         app.use ('/api', protectMutation);
-        app.use ('/api', restoreRoutes ({ access, restores, state, store, trees }));
+        app.use ('/api', restoreRoutes ({ access, config, restores, state, store, trees }));
         app.use ('/api', statusRoutes ({ access, config, service, state, store, trees }));
         app.use ('/api', jobRoutes ({ access, restores, service, state }));
         app.use ((error, _req, res, _next) => { res.status (error.name === 'ZodError' ? 400 : error.status ?? 500).json ({ error: error.message }); });

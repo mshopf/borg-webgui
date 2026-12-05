@@ -5,12 +5,14 @@ import path from 'node:path';
 import { z } from 'zod';
 
 
-export const jobKinds = ['backup', 'index', 'initialize', 'restore'] as const;
+export const jobKinds = ['backup', 'index', 'initialize', 'restore', 'check', 'compact', 'download', 'cleanup'] as const;
 export const jobStates = ['queued', 'waiting', 'running', 'done', 'warning', 'error', 'cancelled', 'interrupted', 'skipped'] as const;
 export const jobOrigins = ['manual', 'scheduled', 'catch-up'] as const;
 export type JobKind = typeof jobKinds[number];
 export type JobState = typeof jobStates[number];
 export type JobOrigin = typeof jobOrigins[number];
+/** Jobs whose target is a repository ID. */
+export const REPOSITORY_KINDS: readonly JobKind[] = ['initialize', 'check', 'compact'];
 /** What happened to a scheduled slot: run, rejected while the previous run was active, missed while stopped, or run late. */
 export type SlotOutcome = 'queued' | 'skipped-busy' | 'missed' | 'caught-up';
 const activeStates: readonly JobState[] = ['queued', 'waiting', 'running'];
@@ -38,6 +40,41 @@ export const restoreParamsSchema = z.strictObject ({
     archive: z.string (), list: z.array (z.string ()).min (1), short: z.string (), directory: z.string ()
 });
 export type RestoreParams = z.infer<typeof restoreParamsSchema>;
+/** What a job did beyond its statistics. */
+export const jobDetailsSchema = z.strictObject ({
+    /** Checks: whether the data was verified. */
+    verifyData: z.boolean ().optional (),
+    /** Downloads: the selection and the bytes sent. */
+    archive: z.string ().optional (), paths: count.optional (), firstPath: z.string ().optional (), bytes: count.optional (),
+    /** Restores: when the cleanup handled their folder (removed it, or found it gone). */
+    cleanedAt: z.string ().optional (),
+    /** Cleanups: the restore folders removed, and how many were already gone. */
+    removed: z.array (z.string ()).optional (), missing: count.optional ()
+});
+export type JobDetails = z.infer<typeof jobDetailsSchema>;
+/** Runtime facts about a repository, bound to its location: size from `borg create --json` and the last check. */
+export const repositoryStatusSchema = z.strictObject ({
+    /** Deduplicated, compressed size of all archives (`cache.stats.unique_csize`). */
+    sizeBytes: count.optional (), sizeAt: z.string ().optional (),
+    lastCheckAt: z.string ().optional (), lastCheckQueuedAt: z.string ().optional (),
+    lastCheckResult: z.enum (['ok', 'failed']).optional (), lastCheckJob: z.string ().optional (),
+    /** When scheduled checks were first seen enabled; the reference for "overdue" before the first check. */
+    checkingSince: z.string ().optional ()
+});
+export type RepositoryStatus = z.infer<typeof repositoryStatusSchema>;
+/** What a notification is about: its kind, subject and texts, kept while the condition lasts. */
+export const notificationDataSchema = z.strictObject ({
+    kind: z.string (), level: z.enum (['error', 'warning']), title: z.string (), recovery: z.string (), detail: z.string (),
+    subject: z.strictObject ({ type: z.enum (['destination', 'repository', 'source']), id: z.string (), name: z.string (), sourceId: z.string ().optional () }),
+    jobId: z.string ().optional ()
+});
+export type NotificationData = z.infer<typeof notificationDataSchema>;
+/**
+ * A condition that notifications report: whether it holds now (`active`) and what was last reported
+ * (`notified`, at `notifiedAt`); a difference is a message still due. `reported`: its begin reached a
+ * channel, so its end is sent, too.
+ */
+export interface NotificationState { key: string; active: boolean; since: string; notified: boolean; notifiedAt?: string; reported: boolean; data: NotificationData }
 
 /** One unit of work: a backup run, an index refresh, a repository initialization or a restore. */
 export interface Job {
@@ -67,6 +104,7 @@ export interface Job {
     /** Last saved progress of a backup's create step. */
     progress?: BackupProgress;
     stages?: JobStage[];
+    details?: JobDetails;
 }
 export interface AuditEntry {
     id: number;
@@ -127,9 +165,12 @@ const jobRowSchema = z.object ({
     state: z.enum (jobStates), queued_at: z.string (), started_at: text, finished_at: text, waiting_since: text, retry_at: text,
     message: z.string (), exit_code: z.number ().int ().nullable ().transform (value => value ?? undefined),
     archive: text, slot: text, handle: text, statistics: json (backupStatisticsSchema), params: json (restoreParamsSchema),
-    progress: json (backupProgressSchema), stages: json (z.array (jobStageSchema))
+    progress: json (backupProgressSchema), stages: json (z.array (jobStageSchema)), details: json (jobDetailsSchema)
 });
 type JobRow = z.infer<typeof jobRowSchema>;
+const notificationRowSchema = z.object ({ key: z.string (), active: z.number (), since: z.string (), notified: z.number (), notified_at: text, reported: z.number (), data: z.string () })
+    .transform (row => defined ({ key: row.key, active: row.active === 1, since: row.since, notified: row.notified === 1, notifiedAt: row.notified_at,
+        reported: row.reported === 1, data: notificationDataSchema.parse (JSON.parse (row.data)) }));
 const auditRowSchema = z.object ({
     id: z.number ().int (), at: z.string (), user: z.string (), action: z.string (), target: z.string (),
     detail: json (z.record (z.string (), z.unknown ()))
@@ -144,7 +185,7 @@ function toJob (row: JobRow): Job {
         destinationName: row.destination_name, origin: row.origin, requestedBy: row.requested_by, state: row.state,
         queuedAt: row.queued_at, startedAt: row.started_at, finishedAt: row.finished_at, waitingSince: row.waiting_since,
         retryAt: row.retry_at, message: row.message, exitCode: row.exit_code, archive: row.archive, slot: row.slot,
-        handle: row.handle, statistics: row.statistics, params: row.params, progress: row.progress, stages: row.stages });
+        handle: row.handle, statistics: row.statistics, params: row.params, progress: row.progress, stages: row.stages, details: row.details });
 }
 function toRow (job: Job): Record<string, SQLInputValue> {
     return { id: job.id, kind: job.kind, target: job.target, source_id: job.sourceId ?? null, source_name: job.sourceName ?? null,
@@ -153,7 +194,8 @@ function toRow (job: Job): Record<string, SQLInputValue> {
         waiting_since: job.waitingSince ?? null, retry_at: job.retryAt ?? null, message: job.message, exit_code: job.exitCode ?? null,
         archive: job.archive ?? null, slot: job.slot ?? null, handle: job.handle ?? null,
         statistics: job.statistics ? JSON.stringify (job.statistics) : null, params: job.params ? JSON.stringify (job.params) : null,
-        progress: job.progress ? JSON.stringify (job.progress) : null, stages: job.stages ? JSON.stringify (job.stages) : null };
+        progress: job.progress ? JSON.stringify (job.progress) : null, stages: job.stages ? JSON.stringify (job.stages) : null,
+        details: job.details ? JSON.stringify (job.details) : null };
 }
 
 const SCHEMA = `
@@ -186,11 +228,15 @@ const MIGRATIONS = [
         address TEXT NOT NULL, user_agent TEXT NOT NULL
     ) STRICT, WITHOUT ROWID;
     CREATE INDEX sessions_user ON sessions (user);`,
-    'ALTER TABLE jobs ADD COLUMN progress TEXT; ALTER TABLE jobs ADD COLUMN stages TEXT'
+    'ALTER TABLE jobs ADD COLUMN progress TEXT; ALTER TABLE jobs ADD COLUMN stages TEXT',
+    `ALTER TABLE jobs ADD COLUMN details TEXT;
+    CREATE TABLE repository_status (repository_id TEXT PRIMARY KEY, location TEXT NOT NULL, status TEXT NOT NULL) STRICT, WITHOUT ROWID;`,
+    `CREATE TABLE notifications (key TEXT PRIMARY KEY, active INTEGER NOT NULL, since TEXT NOT NULL, notified INTEGER NOT NULL, notified_at TEXT,
+        reported INTEGER NOT NULL, data TEXT NOT NULL) STRICT, WITHOUT ROWID;`
 ];
 const SCHEMA_VERSION = 1 + MIGRATIONS.length;
 const JOB_COLUMNS = 'rowid AS seq, id, kind, target, source_id, source_name, destination_name, origin, requested_by, state, queued_at, started_at, ' +
-    'finished_at, waiting_since, retry_at, message, exit_code, archive, slot, handle, statistics, params, progress, stages';
+    'finished_at, waiting_since, retry_at, message, exit_code, archive, slot, handle, statistics, params, progress, stages, details';
 const JOB_FILTER = `kind IN (SELECT value FROM json_each ($kinds))
     AND ($targets IS NULL OR target IN (SELECT value FROM json_each ($targets)) OR requested_by = $user)`;
 
@@ -224,16 +270,16 @@ export class StateStore {
             begin: db.prepare ('BEGIN IMMEDIATE'), commit: db.prepare ('COMMIT'), rollback: db.prepare ('ROLLBACK'),
             getMeta, setMeta: db.prepare ('INSERT INTO meta VALUES (?, ?) ON CONFLICT (key) DO UPDATE SET value = excluded.value'),
             putJob: db.prepare (`INSERT INTO jobs (id, kind, target, source_id, source_name, destination_name, origin, requested_by, state,
-                queued_at, started_at, finished_at, waiting_since, retry_at, message, exit_code, archive, slot, handle, statistics, params, progress, stages)
+                queued_at, started_at, finished_at, waiting_since, retry_at, message, exit_code, archive, slot, handle, statistics, params, progress, stages, details)
                 VALUES ($id, $kind, $target, $source_id, $source_name, $destination_name, $origin, $requested_by, $state,
-                $queued_at, $started_at, $finished_at, $waiting_since, $retry_at, $message, $exit_code, $archive, $slot, $handle, $statistics, $params, $progress, $stages)
+                $queued_at, $started_at, $finished_at, $waiting_since, $retry_at, $message, $exit_code, $archive, $slot, $handle, $statistics, $params, $progress, $stages, $details)
                 ON CONFLICT (id) DO UPDATE SET state = excluded.state, started_at = excluded.started_at, finished_at = excluded.finished_at,
                 waiting_since = excluded.waiting_since, retry_at = excluded.retry_at, message = excluded.message, exit_code = excluded.exit_code,
-                archive = excluded.archive, statistics = excluded.statistics, progress = excluded.progress, stages = excluded.stages`),
+                archive = excluded.archive, statistics = excluded.statistics, progress = excluded.progress, stages = excluded.stages, details = excluded.details`),
             importJob: db.prepare (`INSERT INTO jobs (id, kind, target, source_id, source_name, destination_name, origin, requested_by, state,
-                queued_at, started_at, finished_at, waiting_since, retry_at, message, exit_code, archive, slot, handle, statistics, params, progress, stages)
+                queued_at, started_at, finished_at, waiting_since, retry_at, message, exit_code, archive, slot, handle, statistics, params, progress, stages, details)
                 VALUES ($id, $kind, $target, $source_id, $source_name, $destination_name, $origin, $requested_by, $state,
-                $queued_at, $started_at, $finished_at, $waiting_since, $retry_at, $message, $exit_code, $archive, $slot, $handle, $statistics, $params, $progress, $stages)
+                $queued_at, $started_at, $finished_at, $waiting_since, $retry_at, $message, $exit_code, $archive, $slot, $handle, $statistics, $params, $progress, $stages, $details)
                 ON CONFLICT (id) DO NOTHING`),
             getJob: db.prepare (`SELECT ${JOB_COLUMNS} FROM jobs WHERE id = ?`),
             getByHandle: db.prepare (`SELECT ${JOB_COLUMNS} FROM jobs WHERE handle = ?`),
@@ -249,10 +295,14 @@ export class StateStore {
             since: db.prepare (`SELECT ${JOB_COLUMNS} FROM jobs WHERE kind IN (SELECT value FROM json_each ($kinds)) AND queued_at >= $since
                 ORDER BY queued_at, rowid`),
             lastArchive: db.prepare (`SELECT max (archive) AS archive FROM jobs WHERE target = ? AND kind = 'backup'`),
+            toClean: db.prepare (`SELECT ${JOB_COLUMNS} FROM jobs WHERE kind = 'restore' AND source_id = ? AND finished_at < ?
+                AND state NOT IN ('queued', 'waiting', 'running') AND json_extract (details, '$.cleanedAt') IS NULL ORDER BY finished_at LIMIT 1000`),
             lastFiles: db.prepare (`SELECT json_extract (statistics, '$.files') AS files FROM jobs WHERE target = ? AND kind = 'backup'
                 AND state IN ('done', 'warning') AND json_extract (statistics, '$.files') IS NOT NULL ORDER BY queued_at DESC, rowid DESC LIMIT 1`),
             interrupt: db.prepare (`UPDATE jobs SET state = 'interrupted', finished_at = $now, waiting_since = NULL, retry_at = NULL,
                 message = CASE kind WHEN 'restore' THEN 'Server stopped before this restore finished'
+                    WHEN 'download' THEN 'Server stopped during this download'
+                    WHEN 'cleanup' THEN 'Server stopped before this cleanup finished'
                     ELSE 'Server stopped before this run finished; inspect the repository before retrying' END
                 WHERE state IN ('queued', 'waiting', 'running')`),
             getSlot: db.prepare ('SELECT outcome FROM schedule_slots WHERE destination_id = ? AND slot = ?'),
@@ -270,7 +320,14 @@ export class StateStore {
             touchSession: db.prepare ('UPDATE sessions SET last_seen = ? WHERE id_hash = ?'),
             deleteSession: db.prepare ('DELETE FROM sessions WHERE id_hash = ?'),
             deleteUserSessions: db.prepare ('DELETE FROM sessions WHERE user = ? AND id_hash IS NOT ?'),
-            pruneSessions: db.prepare ('DELETE FROM sessions WHERE expires <= ? OR last_seen <= ?')
+            pruneSessions: db.prepare ('DELETE FROM sessions WHERE expires <= ? OR last_seen <= ?'),
+            getRepositoryStatus: db.prepare ('SELECT location, status FROM repository_status WHERE repository_id = ?'),
+            putRepositoryStatus: db.prepare (`INSERT INTO repository_status VALUES (?, ?, ?)
+                ON CONFLICT (repository_id) DO UPDATE SET location = excluded.location, status = excluded.status`),
+            listNotifications: db.prepare ('SELECT key, active, since, notified, notified_at, reported, data FROM notifications ORDER BY key'),
+            putNotification: db.prepare (`INSERT INTO notifications VALUES (?, ?, ?, ?, ?, ?, ?) ON CONFLICT (key) DO UPDATE SET active = excluded.active,
+                since = excluded.since, notified = excluded.notified, notified_at = excluded.notified_at, reported = excluded.reported, data = excluded.data`),
+            deleteNotification: db.prepare ('DELETE FROM notifications WHERE key = ?')
         };
     }
 
@@ -369,6 +426,10 @@ export class StateStore {
     jobsSince (kinds: readonly JobKind[], since: string): Job[] {
         return this.rows (this.statements.since, { kinds: JSON.stringify (kinds), since }).map (toJob);
     }
+    /** Finished restores of a source whose folders were not removed yet, finished before `before` (at most 1000, oldest first). */
+    restoresToClean (sourceId: string, before: string): Job[] {
+        return this.statements.toClean.all (sourceId, before).map (row => toJob (jobRowSchema.parse (row)));
+    }
     lastArchive (target: string): string | undefined {
         const value = this.statements.lastArchive.get (target)?.archive;
         return typeof value === 'string' ? value : undefined;
@@ -441,6 +502,28 @@ export class StateStore {
     }
     /** Removes sessions past their absolute end or idle since `idleBefore`. */
     pruneSessions (now: Date, idleBefore: Date): void { this.statements.pruneSessions.run (now.toISOString (), idleBefore.toISOString ()); }
+
+    /** What is known about the repository at `location`; facts recorded for another location do not count. */
+    repositoryStatus (id: string, location: string): RepositoryStatus {
+        const row = this.statements.getRepositoryStatus.get (id);
+        if (row?.location !== location || typeof row.status !== 'string') return {};
+        return repositoryStatusSchema.parse (JSON.parse (row.status));
+    }
+    updateRepositoryStatus (id: string, location: string, change: (status: RepositoryStatus) => void): RepositoryStatus {
+        return this.transaction (() => {
+            const status = this.repositoryStatus (id, location);
+            change (status);
+            this.statements.putRepositoryStatus.run (id, location, JSON.stringify (defined (status)));
+            return status;
+        });
+    }
+
+    notificationStates (): NotificationState[] { return this.statements.listNotifications.all ().map (row => notificationRowSchema.parse (row)); }
+    putNotificationState (state: NotificationState): void {
+        this.statements.putNotification.run (state.key, state.active ? 1 : 0, state.since, state.notified ? 1 : 0, state.notifiedAt ?? null, state.reported ? 1 : 0,
+            JSON.stringify (state.data));
+    }
+    deleteNotificationState (key: string): void { this.statements.deleteNotification.run (key); }
 
     private one (statement: StatementSync, key: string): Job | undefined {
         const row = statement.get (key);

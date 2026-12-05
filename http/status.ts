@@ -46,7 +46,9 @@ export function statusRoutes ({ access, config, service, state, store, trees }: 
         restores.push (...state.activeJobs (['restore']).filter (job => !listed.has (job.id) && access.mayView (user, job)));
         restores.sort ((a, b) => a.queuedAt < b.queuedAt ? -1 : a.queuedAt > b.queuedAt ? 1 : 0);
         const nextRuns = service.nextRuns ();
+        const limit = config ().download_max_bytes;
         res.json ({ backups, state: restores.map (job => statusEntry (job, access.mayOperate (user, job))), config: config ().client_config, admin: user.admin,
+            downloads: { enabled: limit !== 0, maxBytes: limit ?? null },
             scheduled: destinationPlans (store.snapshot ()).filter (plan => permits (user, plan.sourceId, 'browse'))
                 .map (plan => ({ id: plan.id, name: plan.name, sourceName: plan.sourceName, enabled: plan.enabled, nextRun: nextRuns[plan.id] ?? null, canRun: permits (user, plan.sourceId, 'operate') })),
             backupRuns: service.runs ({ limit: MAIN_PAGE_RUNS, targets: access.destinationsFor (user, 'browse') }) });
