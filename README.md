@@ -41,8 +41,7 @@ The compiler commands never use that older version.
 
 `npm run lint` checks the TypeScript server for unsafe values, unhandled promises,
 misused async callbacks, explicit `any`, and non-null assertions, and checks common
-JavaScript correctness rules in the CLI, binary reader, client, and tests. The legacy
-`test_data.js` fixture script is excluded.
+JavaScript correctness rules in the CLI, binary reader, client, and tests.
 
 ```Shell
 npm run check        # typecheck, lint, build, and regression tests
@@ -150,7 +149,7 @@ You can combine initial creation (`-c`) with adding (several) backups to the dat
 ```
 node ./tree.js -c -m server-data-tree.bin +BACKUP_1 +BACKUP_2 -BACKUP_3
 ```
-This will add BACKUP_1 and BACKUP_2 and remove the data from BACKUP_3 (not useful while creating a data tree for the first time).
+This will add BACKUP_1 and BACKUP_2 and remove the data from BACKUP_3 (not useful while creating a data tree for the first time). Archives are read with `borg list` from the repository in `BORG_WEBGUI_INDEX_REPO`; an argument ending in `.json` (`+server-2023-12-31-011505.json`) instead reads a saved `borg list --json-lines` listing of that archive.
 Using `/REGEX` will use `borg list` to find available backup names automatically, and add and/or remove backups that are (still) accessible automatically. Note that due to the strict naming requirements, the regex must typically be the same as the base name at the moment.
 
 For larger backup sets, it requires much less RAM when doing this out-of-core, i.e. incrementally. Instead option `-m` use `-i` for a single iteration, `-a` for repeatedly adding/removing all given backup sets. Using that together with `/REGEX` is probably the most commonly used form (see top of chapter). Incrementally changing the data tree is much slower than in-memory, especially if multiple changes have to be applied.
@@ -333,7 +332,7 @@ downloads and notification failures, newest first.
 
 Bug tracking is not set up yet.
 
-`npm test` runs tree, index, server and UI regression tests: every view in jsdom against a fake API and event stream, and one end-to-end test of the compiled UI against the real server. When Borg 1 is installed, it also creates temporary repositories to verify backup archives and run statistics. The legacy scripts `test.sh` and `test_data.js` require old external fixtures and are not part of this test suite.
+`npm test` runs tree, index, server and UI regression tests: every view in jsdom against a fake API and event stream, and one end-to-end test of the compiled UI against the real server. When Borg 1 is installed, it also creates temporary repositories to verify backup archives and run statistics.
 
 [ ] write buffer full\
   (node:414855) MaxListenersExceededWarning: Possible EventEmitter memory leak detected. 11 drain listeners added to [WriteStream]. Use emitter.setMaxListeners() to increase limit

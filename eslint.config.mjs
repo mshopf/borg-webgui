@@ -13,7 +13,7 @@ const typedRules = {
 };
 
 export default tseslint.config (
-    { ignores: ['dist/**', 'node_modules/**', 'config.js', 'private/**', 'data/**', 'log/**', 'test_data.js', 'public/app/**', 'public/vendor/**', 'public/fonts/**'] },
+    { ignores: ['dist/**', 'node_modules/**', 'config.js', 'private/**', 'data/**', 'log/**', 'public/app/**', 'public/vendor/**', 'public/fonts/**'] },
     {
         files: ['**/*.{js,cjs,mjs,ts}'],
         languageOptions: { globals: globals.node },
@@ -27,11 +27,6 @@ export default tseslint.config (
             'no-unexpected-multiline': 'error', 'no-unreachable': 'error',
             'no-unsafe-finally': 'error', 'no-unsafe-optional-chaining': 'error', 'valid-typeof': 'error'
         }
-    },
-    {
-        files: ['public/*.js'],
-        languageOptions: { globals: globals.browser, sourceType: 'script' },
-        rules: { 'no-undef': 'error' }
     },
     {
         files: ['**/*.ts'],

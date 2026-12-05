@@ -5,7 +5,7 @@ import cp from 'node:child_process';
 import { randomBytes, randomUUID } from 'node:crypto';
 import os from 'node:os';
 import path from 'node:path';
-import byline from 'byline';
+import readline from 'node:readline';
 import { normalizeRepository } from './backup-repository';
 import { DEFAULT_LOCK_WAIT_SECONDS } from './backup-engine';
 import { BORG_TERMINATION_GRACE_MS, sleep, terminate } from './backup-process';
@@ -261,20 +261,24 @@ export async function extract (q: RestoreJob, context: RestoreContext, lockWait 
         // pipe stdout and stderr of borg to log
         let lines = 0;
         const tail: string[] = [];
-        const countit = (keepTail: boolean) => async function* (source: AsyncIterable<unknown>) {
-            for await (const chunk of source) {
+        // Lines end with \n, \r\n or \r; empty lines are not entries.
+        const countit = (keepTail: boolean) => async function* (source: AsyncIterable<string>) {
+            for await (const line of source) {
+                if (line === '') continue;
                 lines++;
-                if (typeof chunk !== 'string' && !Buffer.isBuffer (chunk)) throw Error ('Unexpected Borg output');
-                const line = chunk.toString ();
                 if (keepTail) { tail.push (line); if (tail.length > 20) tail.shift (); }
                 yield line + '\n';
             }
         };
-        const stdoutDone = stream_p.pipeline (borg.stdout, new byline.LineStream(), countit (false), log, { end: false });
-        const stderrDone = stream_p.pipeline (borg.stderr, new byline.LineStream(), countit (true), log, { end: false });
+        const linesOf = (input: NodeJS.ReadableStream) => readline.createInterface ({ input, crlfDelay: Infinity });
+        const stdoutDone = stream_p.pipeline (linesOf (borg.stdout), countit (false), log, { end: false });
+        const stderrDone = stream_p.pipeline (linesOf (borg.stderr), countit (true), log, { end: false });
 
         const [ { code, signal: exitSignal } ] = await Promise.all ( [ borg_promise, stdoutDone, stderrDone ] ).catch (async (error: unknown) => {
             terminate (borg);
+            // readline only pauses its input; unread output would keep Borg's 'close' from ever firing.
+            borg.stdout.destroy ();
+            borg.stderr.destroy ();
             await Promise.allSettled ([borg_promise, stdoutDone, stderrDone]);
             throw error;
         });
