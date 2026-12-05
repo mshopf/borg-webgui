@@ -1,4 +1,5 @@
 import { DESTINATION_KINDS } from './backup-runtime';
+import { scheduled } from './destinations';
 import type { DestinationPlan } from './destinations';
 import type { ManagementDocument } from './management-schema';
 import type { Job, JobKind, JobState, StateStore } from './state-store';
@@ -27,7 +28,7 @@ export interface DestinationHealth {
     warning?: Job;
     /** The newest job is a missed or skipped slot. */
     missed?: Job;
-    /** Enabled, and no success for `staleHours` since the last success or since the scheduler first saw it. */
+    /** Runs on schedule, and no success for `staleHours` since the last success or since the scheduler first saw it. */
     stale: boolean;
 }
 export function destinationHealth (plan: DestinationPlan, state: StateStore, now: Date, hours: number): DestinationHealth {
@@ -39,8 +40,8 @@ export function destinationHealth (plan: DestinationPlan, state: StateStore, now
         ? state.jobs ({ kinds: DESTINATION_KINDS, targets: [plan.id], limit: 50 }).reverse ().find (job => FINISHED.includes (job.state) && !userCancelled (job))
         : finished;
     const success = state.latestJob (plan.id, DESTINATION_KINDS, ['done', 'warning']);
-    const reference = success?.finishedAt ?? state.seenSince (plan.id);
-    const health: DestinationHealth = { stale: plan.enabled && reference !== undefined && now.getTime () - Date.parse (reference) > hours * 3600000 };
+    const reference = success?.finishedAt ?? state.destinationSeen (plan.id)?.firstSeen;
+    const health: DestinationHealth = { stale: scheduled (plan) && reference !== undefined && now.getTime () - Date.parse (reference) > hours * 3600000 };
     if (latest) health.latest = latest;
     if (finished) health.finished = finished;
     if (success) health.success = success;

@@ -103,7 +103,7 @@ async function configure (store, notifications) {
 
 test ('notifications report the begin and end of each problem, at most once an hour, and survive a restart', async t => {
     const { store, state, maintenance, notifier, received, mails, hookUrl, setNow, advance, config } = await sandbox (t);
-    state.firstSeen ('web-local', new Date ('2026-12-04T00:00:00Z'));
+    state.observeDestination ('web-local', 'schedule', 'local', new Date ('2026-12-04T00:00:00Z'));
     // Problems that exist before notifications are configured are not reported afterwards.
     state.putJob (job ({ state: 'skipped', message: 'Missed: the server was not running at 03:00 (UTC)', startedAt: undefined }));
     notifier.evaluate ();

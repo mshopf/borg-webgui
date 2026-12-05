@@ -4,7 +4,7 @@ import express from 'express';
 import { z } from 'zod';
 import { OutputTail, command } from './backup-process';
 import { formatBytes } from './borg-log';
-import { destinationPlans } from './destinations';
+import { destinationPlans, scheduled } from './destinations';
 import { destinationHealth, lastFailure, staleHours } from './health';
 import type { AccessControl } from './access-control';
 import type { Maintenance } from './maintenance';
@@ -112,8 +112,8 @@ export class Notifier {
                 recovery: name + ': ' + what + ' finished without warnings again', detail: 'See the log for the warnings', jobId: health.warning.id });
             watch (subject, 'missed', health.missed && { level: 'warning', title: name + ': a scheduled run did not take place', recovery: name + ': runs again',
                 detail: health.missed.message, jobId: health.missed.id });
-            // Disabled destinations are not expected to run.
-            if (plan.enabled) {
+            // Disabled destinations, and external ones without an index, are not expected to run.
+            if (scheduled (plan)) {
                 watch (subject, 'stale', health.stale ? { level: 'warning', title: name + ': no successful ' + what + ' for ' + String (hours) + ' hours',
                     recovery: name + ': successful again', detail: health.success?.finishedAt ? 'Last success ' + health.success.finishedAt : 'No successful run since it was added' } : undefined);
             }

@@ -197,7 +197,7 @@ test ('every route checks the access level of the source', { timeout: 60000 }, a
 
 test ('the overview shows each destination\'s state, 30 days, what needs attention and the latest restores', { timeout: 60000 }, async t => {
     const { call, state, store } = await fixture (t);
-    state.firstSeen ('web-local', new Date ('2026-11-01T00:00:00Z'));
+    state.observeDestination ('web-local', 'schedule', 'web-repo', new Date ('2026-11-01T00:00:00Z'));
     const success = job ({ queuedAt: '2026-12-02T03:00:00.000Z', finishedAt: '2026-12-02T03:10:00.000Z', statistics: { originalBytes: 1000, files: 3 } });
     const failure = job ({ queuedAt: '2026-12-03T03:00:00.000Z', state: 'error', message: 'Backup operation failed; see log', exitCode: 2 });
     const missed = job ({ queuedAt: '2026-12-04T03:00:00.000Z', state: 'skipped', message: 'Missed: the server was not running at 03:00 (UTC)', startedAt: undefined });

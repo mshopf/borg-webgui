@@ -1,5 +1,6 @@
 import path from 'node:path';
 import { z } from 'zod';
+import { Temporal } from '@js-temporal/polyfill';
 import { normalizeRepository } from './backup-repository';
 
 export const idSchema = z.string ().regex (/^[a-zA-Z0-9][a-zA-Z0-9._%-]{0,63}$/);
@@ -9,8 +10,13 @@ const absolutePath = line.refine (value => value.startsWith ('/'), 'Use an absol
 const name = line.max (120);
 /** Set by the store on every saved change of the object (1 when created); input values are ignored. */
 const revision = z.number ().int ().min (1).default (1);
+/** Both the scheduler (Temporal) and the display (Intl) must know the time zone; they differ, e.g. for "−01:00" with a minus sign. */
 const timezone = z.string ().max (100).refine (value => {
-    try { new Intl.DateTimeFormat ('en', { timeZone: value }); return true; } catch { return false; }
+    try {
+        new Intl.DateTimeFormat ('en', { timeZone: value });
+        Temporal.Instant.fromEpochMilliseconds (0).toZonedDateTimeISO (value);
+        return true;
+    } catch { return false; }
 }, 'Unknown timezone');
 
 export const scheduleSchema = z.strictObject ({

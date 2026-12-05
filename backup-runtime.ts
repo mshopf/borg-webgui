@@ -1,8 +1,8 @@
 import path from 'node:path';
 import { promises as fs } from 'node:fs';
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import type { ManagementStore } from './management-store';
-import { destinationPlan, destinationPlans, repositoryPlan, withSecrets } from './destinations';
+import { destinationPlan, destinationPlans, repositoryPlan, scheduled, withSecrets } from './destinations';
 import type { DestinationPlan } from './destinations';
 import { archiveTimestamp, dueOccurrence, nextOccurrence, slotTime } from './backup-schedule';
 import { REPOSITORY_KINDS, activeJob } from './state-store';
@@ -119,6 +119,7 @@ export class BackupService {
     private stopped = false;
     private prunedAt = 0;
     private publishedSchedule = '';
+    private problems = new Set<string> ();
     private live = new Map<string, LiveProgress> ();
     /** Repository IDs being saved; `idle` waits for them. */
     private recordings: Promise<unknown> = Promise.resolve ();
@@ -160,8 +161,20 @@ export class BackupService {
     busy (destinationId: string): boolean { return this.state.hasActive (destinationId, DESTINATION_KINDS); }
     /** An initialization, check or compaction of the repository is queued or running. */
     repositoryBusy (repositoryId: string): boolean { return this.state.hasActive (repositoryId, REPOSITORY_KINDS); }
+    /** The next scheduled run of each destination; null when it does not run on schedule (or its schedule cannot be computed). */
     nextRuns (now = this.now ()): Record<string, string | null> {
-        return Object.fromEntries (destinationPlans (this.store.snapshot ()).map (plan => [plan.id, plan.enabled ? nextOccurrence (plan.schedule, now).toISOString () : null]));
+        return Object.fromEntries (destinationPlans (this.store.snapshot ()).map (plan => {
+            if (!scheduled (plan)) return [plan.id, null];
+            try { return [plan.id, nextOccurrence (plan.schedule, now).toISOString ()]; }
+            catch (error) { this.problem (plan.id, error); return [plan.id, null]; }
+        }));
+    }
+    /** Logs a destination the scheduler cannot handle, once per distinct problem: the others go on. */
+    private problem (destination: string, error: unknown): void {
+        const text = 'Scheduler: destination ' + destination + ': ' + (error instanceof Error ? error.message : String (error));
+        if (this.problems.has (text)) return;
+        this.problems.add (text);
+        console.error (text);
     }
 
     /**
@@ -385,17 +398,17 @@ export class BackupService {
      */
     tick (now = this.now ()): void {
         if (this.stopped) return;
-        const checked = this.state.meta (CHECKED_UNTIL);
+        let checked = this.state.meta (CHECKED_UNTIL);
+        // The clock went back: from now on, downtime is measured from now again.
+        if (checked !== undefined && Date.parse (checked) > now.getTime () + 60000) {
+            console.log ('Scheduler: the clock went back from ' + checked + ' to ' + now.toISOString () + '; checking for missed runs from now on');
+            this.state.setMeta (CHECKED_UNTIL, now.toISOString ());
+            this.state.clampDestinationTimes (now);
+            checked = now.toISOString ();
+        }
         for (const plan of destinationPlans (this.store.snapshot ())) {
-            const firstSeen = this.state.firstSeen (plan.id, now);
-            // An external destination without an index has nothing to run.
-            if (!plan.enabled || (plan.origin.type === 'external' && !plan.index)) continue;
-            const due = dueOccurrence (plan.schedule, now)?.toISOString ();
-            const pending = due !== undefined && this.state.slotOutcome (plan.id, due) === undefined ? due : undefined;
-            if (checked !== undefined) this.recordMissed (plan, now, Math.max (Date.parse (checked), Date.parse (firstSeen)), pending === undefined);
-            if (pending === undefined) continue;
-            if (this.busy (plan.id)) this.recordSkipped (plan, pending, 'skipped-busy', 'Skipped: the previous run was still active', now);
-            else this.enqueue (plan.id, 'backup', { slot: pending, now });
+            try { this.schedule (plan, now, checked); }
+            catch (error) { this.problem (plan.id, error); }
         }
         if (checked === undefined || Date.parse (checked) < now.getTime ()) this.state.setMeta (CHECKED_UNTIL, now.toISOString ());
         this.publishSchedule (now);
@@ -408,6 +421,18 @@ export class BackupService {
                 void fs.rm (path.resolve ('log', handle + '.log'), { force: true }).catch ((error: unknown) => { console.error ('Cannot remove a restore log', error); });
             }
         }
+    }
+    /** One destination's part of a tick: its due slot, and the slots missed since `checked` (and since its schedule is in effect). */
+    private schedule (plan: DestinationPlan, now: Date, checked: string | undefined): void {
+        const seen = this.state.observeDestination (plan.id, createHash ('sha256').update (JSON.stringify (plan.schedule)).digest ('hex'), plan.repository.id, now);
+        if (!scheduled (plan)) return;
+        const due = dueOccurrence (plan.schedule, now)?.toISOString ();
+        const pending = due !== undefined && this.state.slotOutcome (plan.id, due) === undefined ? due : undefined;
+        // Slots of an earlier schedule were never due under this one.
+        if (checked !== undefined) this.recordMissed (plan, now, Math.max (Date.parse (checked), Date.parse (seen.firstSeen), Date.parse (seen.scheduleSince)), pending === undefined);
+        if (pending === undefined) return;
+        if (this.busy (plan.id)) this.recordSkipped (plan, pending, 'skipped-busy', 'Skipped: the previous run was still active', now);
+        else this.enqueue (plan.id, 'backup', { slot: pending, now });
     }
     /** Sends the next run times when they differ from the ones sent last (a slot passed, or the configuration changed). */
     publishSchedule (now = this.now ()): void {

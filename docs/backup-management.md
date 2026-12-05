@@ -478,7 +478,11 @@ Each destination contains a frequency (`daily`, selected weekdays, or selected
 month days), one or more exact 24-hour `HH:MM` times, and an IANA timezone. The
 initial time is `03:00` in the server's timezone. The UI displays the next run in
 the viewer's local timezone. Weekly day numbers are Monday=1 through Sunday=7.
-Month days that do not exist in a particular month are skipped.
+Month days that do not exist in a particular month are skipped. A timezone must be
+known to both the scheduler and the browser; a destination whose schedule cannot be
+computed anyway (a document written by an older version) is logged and skipped, and
+the others run as usual. Disabled destinations, and external destinations without a
+restore index, have no next run and are never stale.
 
 The scheduler checks every ten seconds. It records each slot before queuing the
 run, so a normal process restart in that minute does not repeat it. Repeated DST
@@ -487,8 +491,11 @@ Every slot leaves a record in the run history:
 
 - A slot that was due while the server was not running appears as **Skipped**,
   "Missed: the server was not running at 03:00 (Europe/Berlin)". The server looks
-  back at most seven days and never before it first saw the destination, so an
-  upgrade or a long outage does not produce a flood of records.
+  back at most seven days, never before it first saw the destination and never
+  before its current schedule took effect (`var/state.db` records when the schedule
+  last changed), so an upgrade, a long outage or a schedule edit does not produce a
+  flood of records or invent slots. When the clock goes back, the server logs it and
+  measures downtime from the new time.
 - A slot that is due while the destination's previous run is still queued or
   running appears as **Skipped**, "Skipped: the previous run was still active".
 - With **Catch-up window** (`catchUpHours` in the schedule, 0–48, default 0), the

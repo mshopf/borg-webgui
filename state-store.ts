@@ -127,6 +127,8 @@ export interface Session {
     /** Fingerprint of the user's password hash at sign-in; sessions saved before it existed have none and no longer count. */
     credential?: string;
 }
+/** When the scheduler first saw a destination, and since when its schedule and its repository are in effect. */
+export interface DestinationSeen { firstSeen: string; scheduleSince: string; repositorySince: string }
 export interface JobQuery {
     kinds: readonly JobKind[];
     /** Restrict to these targets (null: all) ... */
@@ -162,6 +164,8 @@ const sessionRowSchema = z.object ({
 function json<T extends z.ZodType> (schema: T) {
     return z.string ().nullable ().transform ((value): unknown => value === null ? undefined : JSON.parse (value)).pipe (schema.optional ());
 }
+const destinationSeenSchema = z.object ({ first_seen: z.string (), schedule_hash: z.string ().nullable (), schedule_since: z.string ().nullable (),
+    repository: z.string ().nullable (), repository_since: z.string ().nullable () });
 const jobRowSchema = z.object ({
     seq: z.number (), id: z.string (), kind: z.enum (jobKinds), target: z.string (),
     source_id: text, source_name: text, destination_name: text, origin: z.enum (jobOrigins), requested_by: text,
@@ -236,7 +240,9 @@ const MIGRATIONS = [
     CREATE TABLE repository_status (repository_id TEXT PRIMARY KEY, location TEXT NOT NULL, status TEXT NOT NULL) STRICT, WITHOUT ROWID;`,
     `CREATE TABLE notifications (key TEXT PRIMARY KEY, active INTEGER NOT NULL, since TEXT NOT NULL, notified INTEGER NOT NULL, notified_at TEXT,
         reported INTEGER NOT NULL, data TEXT NOT NULL) STRICT, WITHOUT ROWID;`,
-    'ALTER TABLE sessions ADD COLUMN credential TEXT'
+    'ALTER TABLE sessions ADD COLUMN credential TEXT',
+    `ALTER TABLE schedule_destinations ADD COLUMN schedule_hash TEXT; ALTER TABLE schedule_destinations ADD COLUMN schedule_since TEXT;
+    ALTER TABLE schedule_destinations ADD COLUMN repository TEXT; ALTER TABLE schedule_destinations ADD COLUMN repository_since TEXT`
 ];
 const SCHEMA_VERSION = 1 + MIGRATIONS.length;
 const JOB_COLUMNS = 'rowid AS seq, id, kind, target, source_id, source_name, destination_name, origin, requested_by, state, queued_at, started_at, ' +
@@ -312,8 +318,12 @@ export class StateStore {
                 WHERE state IN ('queued', 'waiting', 'running')`),
             getSlot: db.prepare ('SELECT outcome FROM schedule_slots WHERE destination_id = ? AND slot = ?'),
             claimSlot: db.prepare ('INSERT INTO schedule_slots VALUES (?, ?, ?, ?) ON CONFLICT DO NOTHING'),
-            seeDestination: db.prepare ('INSERT INTO schedule_destinations VALUES (?, ?) ON CONFLICT DO NOTHING'),
-            firstSeen: db.prepare ('SELECT first_seen FROM schedule_destinations WHERE destination_id = ?'),
+            seeDestination: db.prepare ('INSERT INTO schedule_destinations (destination_id, first_seen) VALUES (?, ?) ON CONFLICT DO NOTHING'),
+            seen: db.prepare ('SELECT first_seen, schedule_hash, schedule_since, repository, repository_since FROM schedule_destinations WHERE destination_id = ?'),
+            clampSeen: db.prepare (`UPDATE schedule_destinations SET first_seen = min (first_seen, $now), schedule_since = min (schedule_since, $now),
+                repository_since = min (repository_since, $now)`),
+            observe: db.prepare (`UPDATE schedule_destinations SET schedule_hash = $hash, schedule_since = $scheduleSince, repository = $repository,
+                repository_since = $repositorySince WHERE destination_id = $destination`),
             audit: db.prepare ('INSERT INTO audit (at, user, action, target, detail) VALUES (?, ?, ?, ?, ?)'),
             listAudit: db.prepare ('SELECT id, at, user, action, target, detail FROM audit WHERE ($before IS NULL OR at < $before) ORDER BY at DESC, id DESC LIMIT $limit'),
             sameAuditTime: db.prepare ('SELECT id, at, user, action, target, detail FROM audit WHERE at = ? AND id < ? ORDER BY id DESC'),
@@ -464,16 +474,33 @@ export class StateStore {
     claimSlot (destination: string, slot: string, outcome: SlotOutcome, jobId: string): boolean {
         return this.statements.claimSlot.run (destination, slot, outcome, jobId).changes > 0;
     }
-    /** When the scheduler first saw this destination, without recording it. */
-    seenSince (destination: string): string | undefined {
-        const value = this.statements.firstSeen.get (destination)?.first_seen;
-        return typeof value === 'string' ? value : undefined;
+    /**
+     * When the scheduler first saw this destination, and since when its schedule (identified by `scheduleHash`)
+     * and its repository are in effect; a change is recorded now. Unknown before: since it was first seen.
+     */
+    observeDestination (destination: string, scheduleHash: string, repository: string, now: Date): DestinationSeen {
+        return this.transaction (() => {
+            this.statements.seeDestination.run (destination, now.toISOString ());
+            const row = destinationSeenSchema.parse (this.statements.seen.get (destination));
+            const seen: DestinationSeen = {
+                firstSeen: row.first_seen,
+                scheduleSince: row.schedule_hash === scheduleHash ? row.schedule_since ?? row.first_seen : row.schedule_hash === null ? row.first_seen : now.toISOString (),
+                repositorySince: row.repository === repository ? row.repository_since ?? row.first_seen : row.repository === null ? row.first_seen : now.toISOString ()
+            };
+            if (row.schedule_hash !== scheduleHash || row.repository !== repository) {
+                this.statements.observe.run ({ destination, hash: scheduleHash, scheduleSince: seen.scheduleSince, repository, repositorySince: seen.repositorySince });
+            }
+            return seen;
+        });
     }
-    /** When the scheduler first saw this destination (recorded now if never). */
-    firstSeen (destination: string, now: Date): string {
-        this.statements.seeDestination.run (destination, now.toISOString ());
-        const value = this.statements.firstSeen.get (destination)?.first_seen;
-        return typeof value === 'string' ? value : now.toISOString ();
+    /** After the clock went back: times recorded in the future become `now`. */
+    clampDestinationTimes (now: Date): void { this.statements.clampSeen.run ({ now: now.toISOString () }); }
+    /** What `observeDestination` recorded last, without recording anything. */
+    destinationSeen (destination: string): DestinationSeen | undefined {
+        const row = this.statements.seen.get (destination);
+        if (row === undefined) return undefined;
+        const value = destinationSeenSchema.parse (row);
+        return { firstSeen: value.first_seen, scheduleSince: value.schedule_since ?? value.first_seen, repositorySince: value.repository_since ?? value.first_seen };
     }
 
     /** Never pass secrets or password hashes in `detail`. */
