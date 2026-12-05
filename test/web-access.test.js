@@ -8,6 +8,7 @@ const source = (id, name) => ({ id, name, revision: 1, origin: { type: 'local' }
     options: { oneFileSystem: true, excludeCaches: true }, restore: { directory: './restore', extractArgs: [] }, destinations: [] });
 const configuration = () => ({
     sources: [source ('mail', 'Mail'), source ('files', 'File server')], repositories: [], credentials: [], templates: [], serverTimezone: 'UTC',
+    settings: { revision: 1, notifications: { email: [], webhook: null, staleHours: null, warnings: false, hasWebhookToken: false }, metrics: { enabled: false, hasToken: false } },
     users: [admin, { id: 'jmeyer', revision: 2, enabled: true, admin: false, access: { files: 'restore' } },
         { id: 'ops', revision: 1, enabled: true, admin: false, access: { '*': 'operate', mail: 'browse' } },
         { id: 'viewer', revision: 1, enabled: false, admin: false, access: { '*': 'browse' } }]
@@ -131,4 +132,80 @@ test ('access: the audit log, newest first, in words, with older pages on demand
     assert.ok (page.requests.some (request => request.url === '/api/admin/audit?limit=100&before=' + encodeURIComponent ('2026-12-05T08:00:00.000Z')));
     assert.deepEqual (rows ().at (-1), ['system', 'Migrated the configuration', 'management.json', 'from: 1; sources: mail']);
     assert.equal (button (document, 'Load older'), undefined);
+});
+
+test ('access: notifications and metrics with write-only tokens, a test message per channel, and conflicts', async t => {
+    const puts = [];
+    let testAnswer = () => ({ results: [{ channel: 'email', ok: true }, { channel: 'webhook', ok: false, error: 'The webhook answered 500' }] });
+    let conflict = false;
+    const page = await open (t, (url, options, body, state) => {
+        if (url === '/api/admin/settings' && options.method === 'PUT') {
+            puts.push (body);
+            if (conflict) return reply ({ error: 'Settings were changed meanwhile; reload before saving' }, 409);
+            const { webhookToken, clearWebhookToken, ...notifications } = body.settings.notifications;
+            const { token, clearToken, ...metrics } = body.settings.metrics;
+            const previous = state.config.settings;
+            const settings = { revision: previous.revision + 1,
+                notifications: { ...notifications, hasWebhookToken: webhookToken !== undefined || (previous.notifications.hasWebhookToken && !clearWebhookToken) },
+                metrics: { ...metrics, hasToken: token !== undefined || (previous.metrics.hasToken && !clearToken) } };
+            state.config.settings = settings;
+            return { revision: settings.revision, settings, changes: [] };
+        }
+        if (url === '/api/admin/notifications/test') return testAnswer ();
+        return undefined;
+    });
+    const { document, input, state, EventSource } = page;
+    const panel = [...document.querySelectorAll ('section.panel')].find (section => section.querySelector ('.ph')?.textContent === 'Notifications');
+    const control = label => panel.querySelector ('[aria-label="' + label + '"]');
+    const check = label => [...panel.querySelectorAll ('input[type=checkbox]')].find (box => box.parentElement.textContent === label);
+    // Token fields appear with what they belong to.
+    assert.equal (control ('Webhook token'), null);
+    assert.equal (control ('Metrics token'), null);
+    await input (control ('Email recipients'), 'ops@example.org, oncall@example.org');
+    await input (control ('Webhook URL'), ' https://hooks.example.org/backup ');
+    await input (control ('Webhook token'), 'a-webhook-token-0123456789');
+    await input (control ('Stale after so many hours'), '48');
+    check ('Also notify about runs that finished with warnings').click (); await settle ();
+    button (panel, 'Serve Prometheus metrics at /metrics').click (); await settle ();
+    await input (control ('Metrics token'), 'a-metrics-token-0123456789');
+    assert.equal (button (panel, 'Send test notification').disabled, true);
+    button (panel, 'Save settings').click (); await settle ();
+    assert.deepEqual (puts[0], { revision: 1, settings: {
+        notifications: { email: ['ops@example.org', 'oncall@example.org'], webhook: 'https://hooks.example.org/backup', staleHours: 48, warnings: true, webhookToken: 'a-webhook-token-0123456789' },
+        metrics: { enabled: true, token: 'a-metrics-token-0123456789' } } });
+    // Tokens never come back.
+    assert.equal (control ('Webhook token').value, '');
+    assert.equal (control ('Webhook token').placeholder, 'Unchanged');
+    assert.equal (control ('Metrics token').placeholder, 'Unchanged');
+    assert.equal (document.body.innerHTML.includes ('a-webhook-token'), false);
+    assert.match (panel.textContent, /Saved/);
+    assert.equal (button (panel, 'Save settings').disabled, true);
+    // A test message reports each channel.
+    button (panel, 'Send test notification').click (); await settle ();
+    assert.deepEqual (texts (panel, '.st'), ['Email sent', 'Webhook failed']);
+    assert.match (panel.textContent, /The webhook answered 500/);
+    testAnswer = () => reply ({ error: 'No notification channel is configured' }, 409);
+    button (panel, 'Send test notification').click (); await settle ();
+    assert.equal (panel.querySelector ('[role=alert]').textContent, 'Not sent: No notification channel is configured');
+    // Removing a token sends only the request to remove it; an empty stale time is the server's default.
+    check ('Remove token').click (); await settle ();
+    assert.equal (control ('Webhook token').disabled, true);
+    await input (control ('Stale after so many hours'), '');
+    button (panel, 'Save settings').click (); await settle ();
+    assert.deepEqual (puts[1].settings.notifications, { email: ['ops@example.org', 'oncall@example.org'], webhook: 'https://hooks.example.org/backup', staleHours: null, warnings: true, clearWebhookToken: true });
+    assert.deepEqual (puts[1].settings.metrics, { enabled: true });
+    assert.equal (puts[1].revision, 2);
+    // Someone else saves meanwhile: the draft stays until Reload.
+    await input (control ('Email recipients'), 'me@example.org');
+    state.config.settings = { ...state.config.settings, revision: 9, notifications: { ...state.config.settings.notifications, email: ['team@example.org'] } };
+    EventSource.instances[0].emit ('config', { changes: [{ collection: 'settings', id: 'settings', revision: 9 }] });
+    await settle ();
+    assert.match (panel.querySelector ('.notice.warn').textContent, /^Changed by someone else/);
+    conflict = true;
+    button (panel, 'Save settings').click (); await settle ();
+    assert.equal (puts[2].revision, 3);
+    assert.match (panel.querySelector ('[role=alert]').textContent, /^Not saved: Settings were changed meanwhile/);
+    button (panel, 'Reload').click (); await settle ();
+    assert.equal (control ('Email recipients').value, 'team@example.org');
+    assert.equal (panel.querySelector ('.notice'), null);
 });

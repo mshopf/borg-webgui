@@ -52,6 +52,23 @@ export interface Credential {
     /** Write only: removes the stored passphrase. */
     clearPassphrase?: boolean;
 }
+/** Notifications and `/metrics`; tokens are write only like passphrases. */
+export interface Settings {
+    revision: number;
+    notifications: {
+        email: string[];
+        webhook: string | null;
+        /** Null: `stale_hours` of server.json. */
+        staleHours: number | null;
+        warnings: boolean;
+        hasWebhookToken?: boolean;
+        /** Write only: sets the webhook's bearer token. */
+        webhookToken?: string;
+        /** Write only: removes it. */
+        clearWebhookToken?: boolean;
+    };
+    metrics: { enabled: boolean; hasToken?: boolean; token?: string; clearToken?: boolean };
+}
 export interface Template { id: string; name: string; description: string; patterns: string[] }
 export interface ConfigUser {
     id: string;
@@ -68,6 +85,7 @@ export interface AdminConfig {
     repositories: Repository[];
     credentials: Credential[];
     users: ConfigUser[];
+    settings: Settings;
     templates: Template[];
     serverTimezone: string;
 }
@@ -226,10 +244,11 @@ export function span (days: number): string {
 
 export interface AuditEntry { id: number; at: string; user: string; action: string; target: string; detail: Record<string, unknown> }
 const auditObjects: Record<string, string> = { source: 'source', repository: 'repository', credential: 'credential', user: 'user', backup: 'backup',
-    index: 'index refresh', initialize: 'initialization', restore: 'restore' };
+    index: 'index refresh', initialize: 'initialization', check: 'check', compact: 'compaction', restore: 'restore', download: 'download', cleanup: 'cleanup', settings: 'settings' };
 const auditVerbs: Record<string, string> = { save: 'Saved', delete: 'Deleted', run: 'Started', cancel: 'Cancelled', request: 'Requested' };
 const auditSpecial: Record<string, string> = { 'session.login': 'Signed in', 'session.logout': 'Signed out', 'session.failed': 'Sign-in failed',
-    'session.lockout': 'Locked out', 'config.migrate': 'Migrated the configuration' };
+    'session.lockout': 'Locked out', 'config.migrate': 'Migrated the configuration', 'repository.key-export': 'Exported key', 'restore.download': 'Downloaded',
+    'restore.cleanup': 'Removed old restores', 'notification.test': 'Sent test notification', 'notification.failed': 'Notification failed' };
 /** "Saved source", "Cancelled restore", "Signed in"; unknown actions as they are. */
 export function auditAction (action: string): string {
     if (Object.hasOwn (auditSpecial, action)) return auditSpecial[action] ?? action;
@@ -245,7 +264,7 @@ export function auditDetail (detail: Record<string, unknown>): string {
     for (const [key, value] of Object.entries (detail)) {
         if (value === false || value === null || value === undefined || (Array.isArray (value) && !value.length)) continue;
         if (value === true) parts.push (words (key));
-        else if (Array.isArray (value)) parts.push (words (key) + ': ' + value.map (String).join (', '));
+        else if (Array.isArray (value)) parts.push (words (key) + ': ' + value.map (item => typeof item === 'object' && item !== null ? JSON.stringify (item) : String (item)).join (', '));
         else if (typeof value === 'string' || typeof value === 'number') parts.push (words (key) + ': ' + String (value));
         else parts.push (words (key) + ': ' + JSON.stringify (value));
     }

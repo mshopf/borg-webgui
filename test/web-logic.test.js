@@ -265,4 +265,7 @@ test ('audit entries in words', async () => {
     assert.deepEqual (['source.save', 'restore.cancel', 'index.run', 'session.failed', 'something.new', 'constructor.save'].map (model.auditAction),
         ['Saved source', 'Cancelled restore', 'Started index refresh', 'Sign-in failed', 'something.new', 'constructor.save']);
     assert.equal (model.auditDetail ({ created: true, admin: false, destinations: ['a', 'b'], removed: [], job: 'j1', extra: { n: 1 } }), 'created; destinations: a, b; job: j1; extra: {"n":1}');
+    assert.deepEqual (['settings.save', 'check.run', 'download.cancel', 'repository.key-export', 'restore.download', 'restore.cleanup', 'notification.test', 'notification.failed'].map (model.auditAction),
+        ['Saved settings', 'Started check', 'Cancelled download', 'Exported key', 'Downloaded', 'Removed old restores', 'Sent test notification', 'Notification failed']);
+    assert.equal (model.auditDetail ({ results: [{ channel: 'email', ok: true }] }), 'results: {"channel":"email","ok":true}');
 });

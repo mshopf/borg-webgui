@@ -292,12 +292,22 @@ keeps the stored one, **Remove passphrase** deletes it, and it is never shown ag
 ## Access
 
 **Access** shows users against sources, one level per cell: **None**, **Browse** (file
-names), **Restore** (and restoring files) or **Operate** (and starting and cancelling
+names), **Restore** (and restoring or downloading files) or **Operate** (and starting and cancelling
 backups). **All sources** applies to every source, including future ones; where it gives
 more than a source's own entry, the inherited level shows in italics. Choosing a level
 saves it at once. **Add user** and **Edit** set the password (at least 12 characters),
-whether the user can sign in and the administrator flag. The audit log below lists
-configuration changes, sign-ins, runs and restore requests, newest first.
+whether the user can sign in and the administrator flag.
+
+**Notifications** sets who hears about problems: email recipients (sent with the
+server's sendmail), a webhook URL with an optional token, after how many hours without
+a successful backup a destination is stale (empty: `stale_hours`), and whether runs with
+warnings are reported. **Send test notification** shows each channel's result. The
+switch **Serve Prometheus metrics at /metrics** turns the endpoint on, with an optional
+token for Prometheus. Tokens are write-only like passphrases. **Save settings** saves
+all of them.
+
+The audit log below lists configuration changes, sign-ins, runs, restore requests,
+downloads and notification failures, newest first.
 
 # Bugs, Testing, Limitations, Contributions
 

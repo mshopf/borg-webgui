@@ -230,8 +230,9 @@ run at the next one.
   `--verify-data` (reads and decrypts every chunk: slow, but it finds corrupted data).
   Borg reports problems it found with exit code 1; such a check fails ("Repository check
   found problems; see log"). **Run check** (`POST /api/admin/repositories/ID/check`) starts
-  one now. The result is recorded per repository (`lastCheckAt`, `lastCheckResult` in
-  the overview) and counts as the last check for the schedule. Checks time out after 7
+  one now (in the repository's editor, or from the overview's attention list). The result
+  is recorded per repository (`lastCheckAt`, `lastCheckResult` in the overview, **Last
+  check** in Repositories) and counts as the last check for the schedule. Checks time out after 7
   days.
 - **Compaction**: `maintenance.compact: "weekly"` runs `borg compact` at the maintenance
   time on Sundays.
@@ -253,10 +254,11 @@ result and key export belong to the old location.
 
 ### Notifications
 
-Administrators set up notifications in the settings (`PUT /api/admin/settings`, see
-[api.md](api.md#configuration)): email recipients, a webhook URL with an optional bearer
-token, the stale hours and whether runs with warnings are reported. **Send test
-notification** (`POST /api/admin/notifications/test`) shows whether each channel works.
+Administrators set up notifications in the **Notifications** panel of **Access** (the
+settings, `PUT /api/admin/settings`, see [api.md](api.md#configuration)): email
+recipients, a webhook URL with an optional bearer token, the stale hours and whether
+runs with warnings are reported. **Send test notification**
+(`POST /api/admin/notifications/test`) shows whether each channel works.
 
 Mail goes through the local MTA: `sendmail -t -oi` (path `sendmail_path` in
 `server.json`, default `/usr/sbin/sendmail`), so the server's mail setup decides relays
@@ -277,7 +279,7 @@ of the settings.
 ### Metrics
 
 `GET /metrics` serves Prometheus metrics once enabled in the settings
-(`metrics.enabled`): per destination the last success time, last result and duration
+(`metrics.enabled`, **Serve Prometheus metrics** in the same panel): per destination the last success time, last result and duration
 and the statistics of the last backup; per repository its size, free space and last
 check; and the number of running and waiting jobs. Prometheus authenticates with the
 metrics token (`bearer_token` / `authorization` in its scrape configuration) or with a

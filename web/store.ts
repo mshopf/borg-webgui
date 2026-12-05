@@ -95,6 +95,12 @@ export class LiveStore {
         this.config = { ...config, [collection]: next };
         this.changed ();
     }
+    /** Puts saved settings into the configuration at once. */
+    savedSettings (settings: AdminConfig['settings']): void {
+        if (!this.config) return;
+        this.config = { ...this.config, settings };
+        this.changed ();
+    }
     /** The next page of older jobs. */
     async loadOlderJobs (): Promise<void> {
         const oldest = this.sortedJobs ()[0];
