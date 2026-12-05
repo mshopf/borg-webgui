@@ -86,16 +86,18 @@ See the [backup-management guide](docs/backup-management.md) for local and SSH p
 - `login_lockout_failures`, `login_lockout_minutes`:\
   Failed sign-ins of one user that lock it (default 10), and for how long (default 15 minutes)
 - `stale_hours`:\
-  An enabled destination without a successful run for this many hours is shown as needing attention (default 36)
+  An enabled destination without a successful run for this many hours is shown as needing attention (default 36); the notification settings can override it
 - `maintenance_time`:\
   Time of day (`HH:MM`, server timezone) at which scheduled repository checks and weekly compactions start (default `05:00`)
 - `low_disk_percent`:\
   A local repository whose file system has less free space (percent) is shown as needing attention (default 10; 0 = never)
+- `sendmail_path`:\
+  The MTA's sendmail program for notification emails (default `/usr/sbin/sendmail`)
 - `client_config`: Information sent to client for UI behavior
   - `max_restore_entries_trivial`: User has to explicitly confirm restoration when more files are to be restored
   - `max_restore_size_trivial`: User has to explicitly confirm restoration when larger data is to be restored
 
-Everything else — sources, repositories, credentials and users — is edited through the administration API (`/api/admin`, see [docs/api.md](docs/api.md)) and stored in `etc/management.json`.
+Everything else — sources, repositories, credentials, users, notifications (email, webhook) and the Prometheus endpoint `/metrics` — is edited through the administration API (`/api/admin`, see [docs/api.md](docs/api.md)) and stored in `etc/management.json`.
 
 ### Upgrading from `config.js`
 

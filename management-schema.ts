@@ -139,7 +139,24 @@ export const userSchema = z.strictObject ({
     access: z.record (z.string ().regex (/^(?:\*|[a-zA-Z0-9][a-zA-Z0-9._%-]{0,63})$/), z.enum (accessLevels)).default ({})
         .refine (value => Object.keys (value).length <= 1000, 'Too many access entries')
 });
-export const settingsSchema = z.strictObject ({});
+/** One address; no display names, so a recipient cannot add headers or other recipients. */
+export const emailAddressSchema = z.string ().max (254).regex (/^[^\s@<>()[\],;:"\\]+@[^\s@<>()[\],;:"\\]+$/, 'Invalid email address');
+export const notificationSettingsSchema = z.strictObject ({
+    /** Recipients of notification emails, sent with the local sendmail. */
+    email: z.array (emailAddressSchema).max (50).default ([]),
+    /** Receives every notification as a JSON POST; its bearer token is kept in `etc/secrets/webhook-token`. */
+    webhook: z.url ({ protocol: /^https?$/ }).max (2048).nullable ().default (null),
+    /** A destination without a successful run for this long is stale; null: `stale_hours` of server.json. */
+    staleHours: z.number ().int ().min (1).max (8760).nullable ().default (null),
+    /** Also notify when a run finishes with warnings. */
+    warnings: z.boolean ().default (false)
+});
+export const settingsSchema = z.strictObject ({
+    revision,
+    notifications: notificationSettingsSchema.default (() => notificationSettingsSchema.parse ({})),
+    /** `/metrics`; its bearer token is kept in `etc/secrets/metrics-token`. */
+    metrics: z.strictObject ({ enabled: z.boolean ().default (false) }).default (() => ({ enabled: false }))
+});
 
 export const managementSchema = z.strictObject ({
     version: z.literal (2),
@@ -147,7 +164,7 @@ export const managementSchema = z.strictObject ({
     repositories: z.array (repositorySchema).max (1000).default ([]),
     credentials: z.array (credentialSchema).max (1000).default ([]),
     users: z.array (userSchema).max (1000).default ([]),
-    settings: settingsSchema.default ({})
+    settings: settingsSchema.default (() => settingsSchema.parse ({}))
 }).superRefine ((value, ctx) => {
     const issue = (message: string) => { ctx.addIssue ({ code: 'custom', message }); };
     for (const key of ['sources', 'repositories', 'credentials', 'users'] as const) {
@@ -202,7 +219,10 @@ export type Repository = z.infer<typeof repositorySchema>;
 export type Credential = z.infer<typeof credentialSchema>;
 export type ManagedUser = z.infer<typeof userSchema>;
 export type ManagementDocument = z.infer<typeof managementSchema>;
-export type Collection = 'sources' | 'repositories' | 'credentials' | 'users';
+export type Settings = z.infer<typeof settingsSchema>;
+export type Collection = 'sources' | 'repositories' | 'credentials' | 'users' | 'settings';
+/** Secrets of the settings, kept next to the credentials' passphrases. */
+export type SettingSecret = 'webhook-token' | 'metrics-token';
 
 const rank: Record<AccessLevel, number> = { none: 0, browse: 1, restore: 2, operate: 3 };
 /** The user's level for a source: the higher of its own entry and `*`. Unknown sources only get `*`. */

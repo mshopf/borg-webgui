@@ -5,6 +5,7 @@ import { destinationPlans, scheduleSummary } from '../destinations';
 import { DESTINATION_KINDS } from '../backup-runtime';
 import { activeJob } from '../state-store';
 import { formatBytes } from '../borg-log';
+import { destinationHealth, lastFailure, staleHours } from '../health';
 import type { AccessControl } from '../access-control';
 import type { BackupService } from '../backup-runtime';
 import type { DestinationPlan } from '../destinations';
@@ -13,7 +14,7 @@ import type { Maintenance, RepositoryHealth, SpaceInfo } from '../maintenance';
 import type { ManagementDocument } from '../management-schema';
 import type { ManagementStore } from '../management-store';
 import type { RepositoryLocks } from '../repository-lock';
-import type { Job, JobState, StateStore } from '../state-store';
+import type { Job, StateStore } from '../state-store';
 import type { RestoreTrees } from '../trees';
 import type { Config } from '../types';
 
@@ -40,7 +41,6 @@ export interface Attention {
 }
 const DAYS = 30;
 const RESTORES = 10;
-const FINISHED: readonly JobState[] = ['done', 'warning', 'error', 'interrupted', 'cancelled'];
 
 /** Status of one local day: a running job; else the best outcome (a later success makes a failed day ok). */
 function dayStatus (jobs: readonly Job[]): DayStatus {
@@ -56,7 +56,6 @@ function summary (view: JobView): Partial<JobView> {
     const { id, kind, state, origin, queuedAt, startedAt, finishedAt, message, statistics, progress } = view;
     return { id, kind, state, origin, queuedAt, startedAt, finishedAt, message, statistics, progress };
 }
-const timedOut = (job: Job) => job.state === 'cancelled' && job.message.startsWith ('Timed out');
 
 /**
  * `GET /overview`: the sources a user can see with the state of their destinations, what needs attention,
@@ -78,25 +77,22 @@ export function overviewRoutes ({ access, config, locks, maintenance, service, s
         const plans = destinationPlans (document).filter (plan => permits (user, plan.sourceId, 'browse'));
         const nextRuns = service.nextRuns (now);
         const attention: Attention[] = [];
-        const staleMs = config ().stale_hours * 3600000;
+        const hours = staleHours (document, config ());
         const destination = (plan: DestinationPlan) => {
             const canRun = permits (user, plan.sourceId, 'operate');
-            const latest = state.latestJob (plan.id, DESTINATION_KINDS);
-            const finished = state.latestJob (plan.id, DESTINATION_KINDS, FINISHED);
-            const success = state.latestJob (plan.id, DESTINATION_KINDS, ['done', 'warning']);
+            const { latest, success, failed, missed, stale } = destinationHealth (plan, state, now, hours);
             const target = { sourceId: plan.sourceId, destinationId: plan.id };
             const label = plan.sourceName + ' → ' + plan.name;
-            if (finished && (finished.state === 'error' || finished.state === 'interrupted' || timedOut (finished))) {
-                attention.push ({ level: 'error', kind: 'failed', message: label + ': the last run failed', detail: finished.message, target: { ...target, jobId: finished.id },
+            if (failed) {
+                attention.push ({ level: 'error', kind: 'failed', message: label + ': the last run failed', detail: failed.message, target: { ...target, jobId: failed.id },
                     actions: canRun ? ['run', 'log'] : [] });
             }
-            if (latest?.state === 'skipped') {
-                attention.push ({ level: 'warning', kind: 'missed', message: label + ': a scheduled run did not take place', detail: latest.message, target: { ...target, jobId: latest.id },
+            if (missed) {
+                attention.push ({ level: 'warning', kind: 'missed', message: label + ': a scheduled run did not take place', detail: missed.message, target: { ...target, jobId: missed.id },
                     actions: canRun ? ['run'] : [] });
             }
-            const reference = success?.finishedAt ?? state.seenSince (plan.id);
-            if (plan.enabled && reference !== undefined && now.getTime () - Date.parse (reference) > staleMs) {
-                attention.push ({ level: 'warning', kind: 'stale', message: label + ': no successful run for ' + String (config ().stale_hours) + ' hours',
+            if (stale) {
+                attention.push ({ level: 'warning', kind: 'stale', message: label + ': no successful run for ' + String (hours) + ' hours',
                     detail: success?.finishedAt ? 'Last success ' + success.finishedAt : 'No successful run since it was added', target, actions: canRun ? ['run'] : [] });
             }
             const jobs = recent.get (plan.id) ?? [];
@@ -123,7 +119,7 @@ export function overviewRoutes ({ access, config, locks, maintenance, service, s
         if (user.admin) {
             const health = new Map (document.repositories.map (repository => [repository.id, maintenance.health (repository, now)]));
             result.repositories = repositories (document, locks, store, health);
-            attention.push (...repositoryAttention (document, health));
+            attention.push (...repositoryAttention (document, health, state));
             attention.sort ((a, b) => (a.level === b.level ? 0 : a.level === 'error' ? -1 : 1));
         }
         res.setHeader ('Cache-Control', 'no-store');
@@ -133,7 +129,7 @@ export function overviewRoutes ({ access, config, locks, maintenance, service, s
 }
 function percent (space: SpaceInfo): string { return String (Math.floor (space.freeBytes * 100 / space.totalBytes)) + '%'; }
 /** Repository problems, for administrators. */
-function repositoryAttention (document: ManagementDocument, health: Map<string, RepositoryHealth>): Attention[] {
+function repositoryAttention (document: ManagementDocument, health: Map<string, RepositoryHealth>, jobs: StateStore): Attention[] {
     const items: Attention[] = [];
     for (const repository of document.repositories) {
         const state = health.get (repository.id);
@@ -141,6 +137,10 @@ function repositoryAttention (document: ManagementDocument, health: Map<string, 
         const label = 'Repository ' + repository.name;
         const target = { repositoryId: repository.id };
         const { status, space } = state;
+        const compaction = lastFailure (jobs, repository.id, ['compact']);
+        if (compaction) {
+            items.push ({ level: 'error', kind: 'failed', message: label + ': the last compaction failed', detail: compaction.message, target: { ...target, jobId: compaction.id }, actions: ['log'] });
+        }
         if (state.checkFailed) {
             items.push ({ level: 'error', kind: 'check-failed', message: label + ': the last check failed', detail: 'Checked ' + String (status.lastCheckAt) + '; see the log',
                 target: status.lastCheckJob ? { ...target, jobId: status.lastCheckJob } : target, actions: ['check', 'log'] });

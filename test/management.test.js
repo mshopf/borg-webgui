@@ -254,3 +254,15 @@ test ('a queued plan carries the repository passphrase only, never the SSH crede
     // The scheduler's plans never contain secrets.
     assert.equal (destinationPlan (document, 'mail').repository.credential.passphrase, undefined);
 });
+
+test ('saving other objects never changes the revision of a source whose saved form differs only in key order', async t => {
+    const store = await ManagementStore.open (path.join (await temporary (t), 'etc'));
+    // Retention and compression are added by a transform after the other fields; parsing the saved source orders them differently.
+    await store.update (draft => {
+        draft.repositories.push ({ id: 'local', name: 'Local', location: '/backup/files' });
+        draft.sources.push ({ id: 'files', name: 'Files', origin: { type: 'local' }, paths: ['/srv'], destinations: [{ id: 'files-local', name: 'Local', repository: 'local' }] });
+    });
+    const { changes } = await store.update (draft => { draft.repositories[0].name = 'Local array'; });
+    assert.deepEqual (changes, [{ collection: 'repositories', id: 'local', revision: 2 }]);
+    assert.equal (store.snapshot ().sources[0].revision, 1);
+});

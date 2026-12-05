@@ -55,6 +55,19 @@ export const repositoryStatusSchema = z.strictObject ({
     checkingSince: z.string ().optional ()
 });
 export type RepositoryStatus = z.infer<typeof repositoryStatusSchema>;
+/** What a notification is about: its kind, subject and texts, kept while the condition lasts. */
+export const notificationDataSchema = z.strictObject ({
+    kind: z.string (), level: z.enum (['error', 'warning']), title: z.string (), recovery: z.string (), detail: z.string (),
+    subject: z.strictObject ({ type: z.enum (['destination', 'repository', 'source']), id: z.string (), name: z.string (), sourceId: z.string ().optional () }),
+    jobId: z.string ().optional ()
+});
+export type NotificationData = z.infer<typeof notificationDataSchema>;
+/**
+ * A condition that notifications report: whether it holds now (`active`) and what was last reported
+ * (`notified`, at `notifiedAt`); a difference is a message still due. `reported`: its begin reached a
+ * channel, so its end is sent, too.
+ */
+export interface NotificationState { key: string; active: boolean; since: string; notified: boolean; notifiedAt?: string; reported: boolean; data: NotificationData }
 
 /** One unit of work: a backup run, an index refresh, a repository initialization or a restore. */
 export interface Job {
@@ -148,6 +161,9 @@ const jobRowSchema = z.object ({
     progress: json (backupProgressSchema), stages: json (z.array (jobStageSchema)), details: json (jobDetailsSchema)
 });
 type JobRow = z.infer<typeof jobRowSchema>;
+const notificationRowSchema = z.object ({ key: z.string (), active: z.number (), since: z.string (), notified: z.number (), notified_at: text, reported: z.number (), data: z.string () })
+    .transform (row => defined ({ key: row.key, active: row.active === 1, since: row.since, notified: row.notified === 1, notifiedAt: row.notified_at,
+        reported: row.reported === 1, data: notificationDataSchema.parse (JSON.parse (row.data)) }));
 const auditRowSchema = z.object ({
     id: z.number ().int (), at: z.string (), user: z.string (), action: z.string (), target: z.string (),
     detail: json (z.record (z.string (), z.unknown ()))
@@ -207,7 +223,9 @@ const MIGRATIONS = [
     CREATE INDEX sessions_user ON sessions (user);`,
     'ALTER TABLE jobs ADD COLUMN progress TEXT; ALTER TABLE jobs ADD COLUMN stages TEXT',
     `ALTER TABLE jobs ADD COLUMN details TEXT;
-    CREATE TABLE repository_status (repository_id TEXT PRIMARY KEY, location TEXT NOT NULL, status TEXT NOT NULL) STRICT, WITHOUT ROWID;`
+    CREATE TABLE repository_status (repository_id TEXT PRIMARY KEY, location TEXT NOT NULL, status TEXT NOT NULL) STRICT, WITHOUT ROWID;`,
+    `CREATE TABLE notifications (key TEXT PRIMARY KEY, active INTEGER NOT NULL, since TEXT NOT NULL, notified INTEGER NOT NULL, notified_at TEXT,
+        reported INTEGER NOT NULL, data TEXT NOT NULL) STRICT, WITHOUT ROWID;`
 ];
 const SCHEMA_VERSION = 1 + MIGRATIONS.length;
 const JOB_COLUMNS = 'rowid AS seq, id, kind, target, source_id, source_name, destination_name, origin, requested_by, state, queued_at, started_at, ' +
@@ -294,7 +312,11 @@ export class StateStore {
             pruneSessions: db.prepare ('DELETE FROM sessions WHERE expires <= ? OR last_seen <= ?'),
             getRepositoryStatus: db.prepare ('SELECT location, status FROM repository_status WHERE repository_id = ?'),
             putRepositoryStatus: db.prepare (`INSERT INTO repository_status VALUES (?, ?, ?)
-                ON CONFLICT (repository_id) DO UPDATE SET location = excluded.location, status = excluded.status`)
+                ON CONFLICT (repository_id) DO UPDATE SET location = excluded.location, status = excluded.status`),
+            listNotifications: db.prepare ('SELECT key, active, since, notified, notified_at, reported, data FROM notifications ORDER BY key'),
+            putNotification: db.prepare (`INSERT INTO notifications VALUES (?, ?, ?, ?, ?, ?, ?) ON CONFLICT (key) DO UPDATE SET active = excluded.active,
+                since = excluded.since, notified = excluded.notified, notified_at = excluded.notified_at, reported = excluded.reported, data = excluded.data`),
+            deleteNotification: db.prepare ('DELETE FROM notifications WHERE key = ?')
         };
     }
 
@@ -480,6 +502,13 @@ export class StateStore {
             return status;
         });
     }
+
+    notificationStates (): NotificationState[] { return this.statements.listNotifications.all ().map (row => notificationRowSchema.parse (row)); }
+    putNotificationState (state: NotificationState): void {
+        this.statements.putNotification.run (state.key, state.active ? 1 : 0, state.since, state.notified ? 1 : 0, state.notifiedAt ?? null, state.reported ? 1 : 0,
+            JSON.stringify (state.data));
+    }
+    deleteNotificationState (key: string): void { this.statements.deleteNotification.run (key); }
 
     private one (statement: StatementSync, key: string): Job | undefined {
         const row = statement.get (key);

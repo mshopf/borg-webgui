@@ -110,11 +110,12 @@ interrupted or cancelled), `missed` (only skipped or missed slots), `none`.
 
 Attention items of destinations: `failed` (error) when the newest finished run ended
 with an error, was interrupted or timed out; `missed` when the newest job is a missed or
-skipped slot; `stale` when an enabled destination had no successful run for
-`stale_hours` (`server.json`, default 36) — counted from its last success, or from when
-the scheduler first saw it.
+skipped slot; `stale` when an enabled destination had no successful run for the stale
+hours (`settings.notifications.staleHours`, else `stale_hours` of `server.json`, default
+36) — counted from its last success, or from when the scheduler first saw it.
 
-Attention items of repositories, for administrators only: `check-failed` (error) when
+Attention items of repositories, for administrators only: `failed` (error) when the
+last compaction failed; `check-failed` (error) when
 the last check failed or found problems; `check-overdue` when `checkEveryDays` passed by
 more than a day since the last check (or since checks were enabled) and no check is
 active; `low-disk` when a local repository's file system has less than
@@ -208,7 +209,7 @@ when the session ends or the user is disabled. Reload the REST data after every
 | `job` | `{ kind, job }` after every change of a job; restores also carry `restore`, the main page's row | users who may see the job |
 | `progress` | `{ id, destinationId, progress }` of a running backup, at most once a second | browse on its source |
 | `schedule` | `{ nextRuns: { DESTINATION: time or null } }` when next run times change | the destinations of sources with browse |
-| `config` | `{ changes: [{ collection, id, revision }] }` after every configuration change; `revision` null = removed | everyone; administrators see every change, others only changes of sources they can browse and of their own user |
+| `config` | `{ changes: [{ collection, id, revision }] }` after every configuration change (`collection`: sources, repositories, credentials, users, settings); `revision` null = removed | everyone; administrators see every change, others only changes of sources they can browse and of their own user |
 
 ## Administration
 
@@ -216,9 +217,10 @@ Everything under `/api/admin` requires an administrator.
 
 ### Configuration
 
-`GET /api/admin/config` → `{ sources, repositories, credentials, users, templates,
-serverTimezone }`. Credentials carry `hasPassphrase` instead of a passphrase; users
-carry no password hash. `templates` are the exclusion templates
+`GET /api/admin/config` → `{ sources, repositories, credentials, users, settings,
+templates, serverTimezone }`. Credentials carry `hasPassphrase` instead of a
+passphrase; users carry no password hash; settings carry `hasWebhookToken` and
+`hasToken` instead of tokens. `templates` are the exclusion templates
 `{ id, name, description, patterns }`.
 
 Each object has a `revision`. Writes name the revision they read:
@@ -229,6 +231,7 @@ Each object has a `revision`. Writes name the revision they read:
 | `PUT /api/admin/repositories/:id` | `{ revision, repository }` | `{ revision, repository, changes }` |
 | `PUT /api/admin/credentials/:id` | `{ revision, credential }` | `{ revision, credential, changes }` |
 | `PUT /api/admin/users/:id` | `{ revision, user }` | `{ revision, user, changes }` |
+| `PUT /api/admin/settings` | `{ revision, settings }` | `{ revision, settings, changes }` (settings always exist: `revision` is a number) |
 | `DELETE /api/admin/…/:id` | `{ revision }` | `{ deleted: true, changes }` |
 
 `revision: null` creates the object (`409` if it exists). A number must match the
@@ -330,6 +333,89 @@ source host. Deleting a credential in use is `409`.
 Disabling a user ends its sessions; a new password ends its other sessions. The last
 enabled administrator cannot be removed or disabled (`409`).
 
+**Settings**
+
+```jsonc
+{ "notifications": {
+    "email": ["ops@example.org"],             // recipients; sent with `sendmail -t -oi` (`sendmail_path` in server.json)
+    "webhook": "https://hooks.example.org/backup",   // or null; receives every message as a JSON POST
+    "webhookToken": "…",                      // write only: bearer token for the webhook (16–4096 visible ASCII characters)
+    "clearWebhookToken": true,                // write only: removes it
+    "staleHours": null,                       // 1–8760; null: `stale_hours` of server.json (default 36)
+    "warnings": false },                      // also notify about runs that finished with warnings
+  "metrics": {
+    "enabled": false,                         // GET /metrics
+    "token": "…", "clearToken": true } }      // write only: bearer token for /metrics
+```
+
+Missing fields get the defaults shown; tokens stay unless set or cleared (like
+passphrases) and are kept in `etc/secrets/webhook-token` and `etc/secrets/metrics-token`.
+Responses carry `notifications.hasWebhookToken` and `metrics.hasToken`. A configuration
+change of the settings is `{ collection: "settings", id: "settings" }`.
+
+`POST /api/admin/notifications/test` `{}` → `{ results: [{ channel: "email" | "webhook",
+ok, error? }] }`: sends a test message through every configured channel; `409` when
+none is configured.
+
+### Notifications
+
+Notifications report changes, never states: a problem begins (one message) and ends (one
+message), evaluated after every finished job and every minute:
+
+| Kind | Subject | Begins when | Ends when |
+| --- | --- | --- | --- |
+| `failed` | destination | its newest finished run failed (error, interrupted, timed out) | a run succeeds |
+| `warning` | destination | its newest finished run had warnings (sent only with `warnings`) | a run finishes without |
+| `missed` | destination | its newest job is a missed or skipped slot | a later run is queued |
+| `stale` | destination | enabled, and no success for the stale hours | a success |
+| `failed` | repository | its last compaction failed | a compaction succeeds |
+| `check-failed` | repository | its last check failed or found problems | a check passes |
+| `check-overdue` | repository | as the attention item | a check starts |
+| `low-disk` | repository | as the attention item | enough free space |
+
+Each condition gets at most one message an hour; a change within that hour is sent when
+it is over, if it still holds. What was sent is kept in `var/state.db`, so a restart
+sends nothing twice. A problem whose begin reached no channel (none configured then, or
+a warning without `warnings`) sends no end either. A removed destination or repository,
+and a disabled destination's staleness, are forgotten without a message.
+
+The webhook receives (the email has the same title, detail and times as text):
+
+```jsonc
+{ "event": "problem",                         // "problem" | "recovery" | "test"
+  "kind": "failed", "level": "error",         // "error" | "warning"; "ok" for recoveries and tests
+  "title": "File server → Local array: backup failed",
+  "detail": "Backup operation failed; see log",   // recoveries: "Was: <title of the problem>"
+  "since": "2026-12-04T03:10:02.000Z",        // problems: when it began
+  "at": "2026-12-04T03:10:03.000Z", "server": "backup-host",
+  "subject": { "type": "destination", "id": "fileserver-local", "name": "File server → Local array", "sourceId": "fileserver" },
+  "jobId": "…" }                              // when a job shows the problem
+```
+
+It is sent with `Authorization: Bearer TOKEN` when a token is set, times out after 10
+seconds and must answer `2xx`; redirects are not followed. sendmail must exit with 0
+within 30 seconds. Failed deliveries are logged and audited as `notification.failed`.
+
+### Metrics
+
+`GET /metrics` (outside `/api`) answers `404` unless `settings.metrics.enabled`. It needs
+`Authorization: Bearer TOKEN` (the metrics token) or a login (cookie or Basic) with
+operate on at least one source. The token and administrators get everything; other users
+the destinations of the sources they may operate, and no repository metrics. Prometheus
+text format 0.0.4, all gauges; samples without a value are left out:
+
+| Metric | Labels | Value |
+| --- | --- | --- |
+| `borg_webgui_destination_last_success_timestamp_seconds` | `source`, `destination` | end of the last run that was done or had warnings |
+| `borg_webgui_destination_last_result` | `source`, `destination` | last finished run: 0 done, 1 warning, 2 failed, interrupted, cancelled or timed out |
+| `borg_webgui_destination_last_duration_seconds` | `source`, `destination` | its duration |
+| `borg_webgui_destination_last_archive_original_bytes`, `…_compressed_bytes`, `…_deduplicated_bytes`, `…_files` | `source`, `destination` | statistics of the last successful backup |
+| `borg_webgui_repository_size_bytes` | `repository` | deduplicated size of all archives |
+| `borg_webgui_repository_free_bytes` | `repository` | free space (local repositories) |
+| `borg_webgui_repository_last_check_timestamp_seconds` | `repository` | end of the last check |
+| `borg_webgui_repository_last_check_result` | `repository` | 0 passed, 2 failed or found problems |
+| `borg_webgui_jobs_running`, `borg_webgui_jobs_waiting` | – | jobs running; queued or waiting for their repository |
+
 ### Exclusion preview
 
 `POST /api/admin/preview-exclusions` `{ source, destinationId? }` → the patterns
@@ -354,5 +440,8 @@ and, for local sources, every absolute repository location (`pp:`).
 | `restore.request`, `restore.cancel` | job ID, handle; archive, number of paths and first path |
 | `session.login`, `session.logout`, `session.failed`, `session.lockout` | client address (method, lockout end) |
 | `config.migrate` (user `system`) | version migrated from, sources, repositories, moved passphrases, legacy trees, conflicts |
+| `settings.save` | number of recipients, webhook host (never its path or query), whether tokens changed, stale hours, warnings, metrics |
+| `notification.test` | each channel's result |
+| `notification.failed` (user `system`, target the channel) | title of the message, error |
 
-Passwords, hashes and passphrases are never recorded.
+Passwords, hashes, passphrases and tokens are never recorded.

@@ -27,8 +27,9 @@ The primary files, relative to the server's working directory, are:
 | `etc/server.json` | Ports, cache limits, history retention, session and lockout settings, `stale_hours`, client confirmation thresholds |
 | `etc/management.json` | Version 2: sources with their destinations, repositories, credentials (without passphrases) and users with their access levels |
 | `etc/secrets/credential-ID` | The passphrase of a credential, exactly as entered (directory `0700`, files `0600`) |
+| `etc/secrets/webhook-token`, `etc/secrets/metrics-token` | Bearer tokens of the notification webhook and of `/metrics` |
 | `etc/management.v1.json`, `etc/server.v1.json` | The originals of a migrated configuration |
-| `var/state.db` | SQLite database: jobs (backups, index refreshes, repository initializations, checks and compactions, restores), scheduled-slot records, repository sizes and check results, the audit log and web sessions |
+| `var/state.db` | SQLite database: jobs (backups, index refreshes, repository initializations, checks and compactions, restores), scheduled-slot records, repository sizes and check results, what notifications reported, the audit log and web sessions |
 | `log/backups/JOB_ID.log` | Readable Borg/SSH output (one progress summary a minute) and JSON statistics, with the passphrase redacted |
 | `log/HANDLE.log` | Output of a restore request (`borg extract --list`) |
 | `data/managed/ID-data-tree.bin` | Restore index of a destination (`TREE.repository.json` binds it to its repository) |
@@ -209,6 +210,39 @@ and an encrypted repository (its credential has a passphrase) whose key was neve
 exported. Changing a repository's location starts afresh: its recorded size, check
 result and key export belong to the old location.
 
+### Notifications
+
+Administrators set up notifications in the settings (`PUT /api/admin/settings`, see
+[api.md](api.md#configuration)): email recipients, a webhook URL with an optional bearer
+token, the stale hours and whether runs with warnings are reported. **Send test
+notification** (`POST /api/admin/notifications/test`) shows whether each channel works.
+
+Mail goes through the local MTA: `sendmail -t -oi` (path `sendmail_path` in
+`server.json`, default `/usr/sbin/sendmail`), so the server's mail setup decides relays
+and the sender. The webhook gets a JSON POST.
+
+Notifications report changes: the first failure of a destination, not every failed run;
+its recovery when a run succeeds again; a destination that becomes stale; a missed or
+skipped slot; warnings (when enabled); a failed compaction; a check that fails or
+becomes overdue; low disk space; each with a message when it is over. A condition gets
+at most one message an hour; what changed within that hour is sent when it is over, if
+it still holds. Conditions are evaluated after every finished job and once a minute, and
+what was reported is kept in `var/state.db`, so restarts do not repeat messages.
+Problems that existed before a channel was configured are not reported later.
+Deliveries that fail are logged and appear in the audit log (`notification.failed`);
+they never stop a job. `stale_hours` of `server.json` is the default for the stale hours
+of the settings.
+
+### Metrics
+
+`GET /metrics` serves Prometheus metrics once enabled in the settings
+(`metrics.enabled`): per destination the last success time, last result and duration
+and the statistics of the last backup; per repository its size, free space and last
+check; and the number of running and waiting jobs. Prometheus authenticates with the
+metrics token (`bearer_token` / `authorization` in its scrape configuration) or with a
+user (`basic_auth`) that may operate at least one source; such users only see their
+sources' destinations. See [api.md](api.md#metrics) for the metrics.
+
 ### Run history
 
 Every job has a log; `GET /api/jobs/JOB_ID/log/stream` sends the last 64 KiB and
@@ -217,7 +251,8 @@ file. History includes job status, timing, archive size, compressed and deduplic
 bytes, and file count when Borg reports them. `GET /api/jobs?before=ISO-TIME&limit=N`
 (at most 500) pages through it. `GET /api/overview` summarizes each destination: next
 run, last job, last success, a 30-day grid and what needs attention (a failed last
-run, a missed slot, or no success for `stale_hours`, default 36).
+run, a missed slot, or no success for the stale hours of the notification settings,
+else `stale_hours`, default 36).
 
 Exit code 1 appears as a warning. A failed run leaves other queued destinations
 eligible to run. The server executes one backup, index refresh or initialization at
