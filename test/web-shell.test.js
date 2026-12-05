@@ -313,3 +313,49 @@ test ('jobs say why they wait, label missed and catch-up runs, and let operators
     assert.equal (button (document, 'Cancel'), undefined);
     assert.equal (document.querySelector ('.log'), null);
 });
+
+test ('jobs: checks, compactions, cleanups and downloads under Maintenance and Restores', async t => {
+    const base = { origin: 'scheduled', state: 'done', canOperate: true, message: 'Finished' };
+    const jobs = [
+        { ...base, id: 'chk', kind: 'check', repositoryId: 'local', queuedAt: '2026-12-03T05:00:00Z', startedAt: '2026-12-03T05:00:00Z', finishedAt: '2026-12-03T05:42:00Z',
+            details: { verifyData: true }, stages: [{ name: 'check', startedAt: '2026-12-03T05:00:01Z', finishedAt: '2026-12-03T05:42:00Z', exitCode: 0 }] },
+        { ...base, id: 'cmp', kind: 'compact', repositoryId: 'local', queuedAt: '2026-12-03T05:50:00Z', startedAt: '2026-12-03T05:50:00Z', finishedAt: '2026-12-03T05:51:00Z' },
+        { ...base, id: 'cln', kind: 'cleanup', sourceId: 'web', queuedAt: '2026-12-03T05:55:00Z', startedAt: '2026-12-03T05:55:00Z', finishedAt: '2026-12-03T05:55:01Z',
+            details: { removed: ['/srv/restore/web-local/2026-11-01-030000/jmeyer-1a2b3c4d'], missing: 0 } },
+        { ...base, id: 'dl', kind: 'download', destinationId: 'web-local', sourceId: 'web', sourceName: 'Web', destinationName: 'Local array', origin: 'manual', requestedBy: 'jmeyer',
+            queuedAt: '2026-12-03T10:00:00Z', startedAt: '2026-12-03T10:00:00Z', finishedAt: '2026-12-03T10:01:00Z', message: 'Sent 1.2 GB',
+            details: { archive: '2026-11-25-030000', paths: 1, firstPath: 'thesis/', bytes: 1200000000 } },
+        finished ('b1', 'done', '2026-12-03', 20)];
+    const page = await webDom (t, 'http://localhost/#/jobs', url => {
+        if (url === '/api/session') return admin;
+        if (url === '/api/status') return emptyStatus;
+        if (url === '/api/overview') return { ...emptyOverview, sources: [webSource ()], repositories: [{ id: 'local', name: 'Local array', location: '/backup/web', destinations: [], lock: { holders: [], waiting: [] } }] };
+        if (url.startsWith ('/api/jobs?')) return jobs;
+        if (url.endsWith ('/log/stream')) return new Response ('', { status: 404 });
+        throw Error ('Unexpected ' + url);
+    });
+    const { document, window } = page;
+    const { App } = await import ('../public/app/app.js');
+    await page.mount (App, {});
+    page.EventSource.instances[0].open ();
+    await settle ();
+    const titles = () => texts (document, '.job b');
+    const filter = async label => { button (document.querySelector ('.filters'), label).click (); await settle (); };
+    await filter ('Maintenance');
+    assert.deepEqual (titles (), ['Remove old restores of Web', 'Compact Local array', 'Check Local array']);
+    assert.deepEqual (texts (document, '.job small'), ['Cleanup, 1 folder removed', 'Compaction, 1 min', 'Check with data verification, 42 min']);
+    await filter ('Restores');
+    assert.deepEqual (titles (), ['Download from Web, Local array']);
+    await filter ('Backups');
+    assert.deepEqual (titles (), ['Web to Local array']);
+    const show = async id => { window.location.hash = '#/jobs/' + id; await settle (); };
+    await show ('chk');
+    assert.equal (document.querySelector ('.dh .st').textContent, 'Passed');
+    assert.match (document.querySelector ('.dh').textContent, /With data verification/);
+    assert.deepEqual (texts (document, '.steps li'), ['1Check repository42 min']);
+    await show ('cln');
+    assert.equal (document.querySelector ('[aria-label="Removed folders"]').textContent, '/srv/restore/web-local/2026-11-01-030000/jmeyer-1a2b3c4d');
+    await show ('dl');
+    assert.match (document.querySelector ('.dh').textContent, /2026-11-25-030000.*Requested by jmeyer.*thesis\//);
+    assert.deepEqual (texts (document, '.kv div'), ['Sent1.2 GB']);
+});

@@ -236,9 +236,11 @@ Back up the data tree before upgrading if you need to run an older server: older
 
 ## Jobs
 
-Jobs lists backups, index refreshes, repository initializations and restores, the
-active ones first, then by day. Filter by kind or show only problems (failures,
-warnings, missed or skipped runs, timeouts). A job's page shows its state and why it waits, the stages
+Jobs lists backups, restores, downloads and maintenance (index refreshes, repository
+initializations, checks, compactions and removals of old restore folders), the active
+ones first, then by day. Filter by kind (**Backups**, **Restores** with downloads,
+**Maintenance**) or show only problems (failures, warnings, missed or skipped runs,
+timeouts). A job's page shows its state and why it waits, the stages
 with their durations, a running backup's progress (files, sizes, rate, current path,
 and a percentage estimated from the previous backup), and the log, followed live
 while the backup runs, with a **Warnings** tab and **Download log**. **Cancel** stops a

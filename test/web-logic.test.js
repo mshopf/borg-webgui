@@ -141,8 +141,8 @@ test ('jobs: titles, summaries, filters, stages, log levels and duration history
     assert.equal (jobs.restoreTarget (restore), '/srv/restore/web-local/2026-11-25-030000/jmeyer-abcd1234');
     assert.equal (jobs.restoreTarget ({ ...restore, state: 'running' }), undefined);
     assert.deepEqual (items.filter (item => jobs.matches (item, 'restores', false)).map (item => item.id), ['x']);
-    assert.deepEqual (items.filter (item => jobs.matches (item, 'backups', false)).map (item => item.id), ['b', 'a', 'c', 'i']);
-    assert.deepEqual (items.filter (item => jobs.matches (item, 'maintenance', false)).map (item => item.id), ['d']);
+    assert.deepEqual (items.filter (item => jobs.matches (item, 'backups', false)).map (item => item.id), ['b', 'a', 'c']);
+    assert.deepEqual (items.filter (item => jobs.matches (item, 'maintenance', false)).map (item => item.id), ['d', 'i']);
     assert.deepEqual (items.filter (item => jobs.matches (item, 'all', true)).map (item => item.id), ['c']);
     assert.deepEqual (jobs.groupByDay (items, new Date (now)).map (group => [group.label, group.items.length]), [['Now', 1], ['Today', 5]]);
     assert.deepEqual (jobs.stages (run ({ state: 'running', stages: [{ name: 'create', startedAt: '2026-12-04T02:00:00Z', finishedAt: '2026-12-04T02:20:00Z', exitCode: 1 },
@@ -156,6 +156,25 @@ test ('jobs: titles, summaries, filters, stages, log levels and duration history
     assert.deepEqual (history.bars.map (bar => [bar.id, bar.state]), [['1', 'done'], ['2', 'warning'], ['3', 'error']]);
     assert.equal (history.medianTook, (24 + 41) / 2 * 60000);
     assert.equal (history.medianNew, 3);
+    // Checks, compactions, cleanups and downloads.
+    const more = jobs.jobItems ([run ({ id: 'k', kind: 'check', destinationId: undefined, repositoryId: 'local', details: { verifyData: true } }),
+        run ({ id: 'kf', kind: 'check', destinationId: undefined, repositoryId: 'local', state: 'error', message: 'Repository check found problems; see log', finishedAt: '2026-12-04T02:00:09Z' }),
+        run ({ id: 'z', kind: 'compact', destinationId: undefined, repositoryId: 'local' }),
+        run ({ id: 'u', kind: 'cleanup', destinationId: undefined, sourceName: 'Web', details: { removed: ['/srv/restore/web-local/a/u-1', '/srv/restore/web-local/b/u-2'], missing: 1 } }),
+        run ({ id: 'l', kind: 'download', requestedBy: 'jmeyer', details: { archive: '2026-11-25-030000', paths: 2, firstPath: 'thesis/', bytes: 1200000000 } })],
+    job => job.repositoryId ? { destination: 'Local array' } : { source: job.sourceName, destination: job.destinationName });
+    assert.deepEqual (more.map (item => [item.title, jobs.summary (item, now)]), [
+        ['Check Local array', 'Check with data verification, 24 min'],
+        ['Check Local array', 'Check failed after 9 s: Repository check found problems; see log'],
+        ['Compact Local array', 'Compaction, 24 min'],
+        ['Remove old restores of Web', 'Cleanup, 2 folders removed, 1 gone already'],
+        ['Download from Web, Local array', 'thesis/ +1, 1.2 GB, 24 min, by jmeyer']]);
+    assert.equal (jobs.stateLabel (more[0].job, now), 'Passed');
+    assert.deepEqual (more.filter (item => jobs.matches (item, 'maintenance', false)).map (item => item.id), ['k', 'kf', 'z', 'u']);
+    assert.deepEqual (more.filter (item => jobs.matches (item, 'restores', false)).map (item => item.id), ['l']);
+    assert.deepEqual (jobs.stages (run ({ stages: [{ name: 'before-hook', startedAt: '2026-12-04T02:00:00Z', finishedAt: '2026-12-04T02:00:05Z', exitCode: 0 },
+        { name: 'after-hook', startedAt: '2026-12-04T02:20:00Z', finishedAt: '2026-12-04T02:20:01Z', exitCode: 2 }] })).map (stage => [stage.label, stage.state]),
+    [['Before hook', 'done'], ['After hook', 'fail']]);
 });
 
 test ('access levels: the higher of a source entry and *, administrators operate everything', async () => {
@@ -174,6 +193,11 @@ test ('access levels: the higher of a source entry and *, administrators operate
     assert.equal (access.mayOperate (user, { ...job, kind: 'restore', sourceId: 'mail', requestedBy: 'v' }), false);
     assert.equal (access.mayOperate (user, { ...job, kind: 'restore', sourceId: 'mail' }), true);
     assert.equal (access.mayOperate (user, { ...job, kind: 'initialize' }), false);
+    assert.equal (access.mayOperate (user, { ...job, kind: 'check' }), false);
+    assert.equal (access.mayOperate (user, { ...job, kind: 'download', sourceId: 'mail' }), true);
+    assert.equal (access.mayOperate (user, { ...job, kind: 'download', sourceId: 'mail', requestedBy: 'v' }), false);
+    assert.equal (access.mayOperate (user, { ...job, kind: 'cleanup' }), true);
+    assert.equal (access.mayOperate (user, { ...job, kind: 'cleanup', sourceId: 'mail' }), false);
 });
 
 test ('overview wording: missed runs in a row, result lines, times of day and the next run', async () => {

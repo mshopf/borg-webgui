@@ -14,7 +14,7 @@ export interface Status {
     admin: boolean;
 }
 
-export type JobKind = 'backup' | 'index' | 'initialize' | 'restore';
+export type JobKind = 'backup' | 'index' | 'initialize' | 'check' | 'compact' | 'restore' | 'download' | 'cleanup';
 export type JobState = 'queued' | 'waiting' | 'running' | 'done' | 'warning' | 'error' | 'cancelled' | 'interrupted' | 'skipped';
 export interface BackupStatistics { originalBytes?: number; compressedBytes?: number; deduplicatedBytes?: number; files?: number }
 export interface BackupProgress {
@@ -28,14 +28,16 @@ export interface BackupProgress {
     percent?: number;
 }
 export interface JobStage { name: string; startedAt: string; finishedAt?: string; exitCode?: number }
+/** Checks: `verifyData`; downloads: the selection and the bytes sent; cleanups: the folders removed and how many were gone already. */
+export interface JobDetails { verifyData?: boolean; archive?: string; paths?: number; firstPath?: string; bytes?: number; cleanedAt?: string; removed?: string[]; missing?: number }
 export interface RestoreDetails { handle: string; archive: string; paths: number; firstPath: string; directory: string }
 /** A job of `/api/jobs`; events carry it without `canOperate`. */
 export interface Job {
     id: string;
     kind: JobKind;
-    /** Backups, index refreshes and restores. */
+    /** Backups, index refreshes, restores and downloads. */
     destinationId?: string;
-    /** Repository initializations. */
+    /** Repository initializations, checks and compactions. */
     repositoryId?: string;
     sourceId?: string;
     sourceName?: string;
@@ -56,6 +58,7 @@ export interface Job {
     progress?: BackupProgress;
     stages?: JobStage[];
     restore?: RestoreDetails;
+    details?: JobDetails;
     /** The user may cancel it (while active) and read its log. */
     canOperate?: boolean;
 }

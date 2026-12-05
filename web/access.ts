@@ -25,8 +25,9 @@ export function bestLevel (user: User): AccessLevel {
 export function mayOperate (user: User, job: Job): boolean {
     if (user.admin) return true;
     switch (job.kind) {
-    case 'initialize': return false;
-    case 'restore': return job.requestedBy === user.id || atLeast (levelOf (user, job.sourceId), 'restore');
+    case 'initialize': case 'check': case 'compact': return false;
+    case 'restore': case 'download': return job.requestedBy === user.id || atLeast (levelOf (user, job.sourceId), 'restore');
+    case 'cleanup': return atLeast (levelOf (user, job.sourceId), 'restore');
     case 'backup': case 'index': return atLeast (levelOf (user, job.sourceId), 'operate');
     }
 }
