@@ -1,0 +1,159 @@
+// Repositories and credentials in jsdom: lists, inline editors, Initialize, write-only passphrases and conflicts.
+const { test } = require ('node:test');
+const assert = require ('node:assert/strict');
+const { webDom, settle, reply, texts, button } = require ('./web-dom');
+const { admin, emptyStatus, emptyOverview } = require ('./web-fixtures');
+
+const BORG_ID = '5d17'.repeat (16);
+const configuration = () => ({
+    sources: [{ id: 'files', name: 'File server', revision: 1, origin: { type: 'local' }, paths: ['/srv'], exclude: { templates: [], patterns: [] }, options: { oneFileSystem: true, excludeCaches: true },
+        restore: { directory: './restore', extractArgs: [] }, destinations: [{ id: 'files-local', name: 'Local array', repository: 'local', enabled: true, schedule: {}, timeoutMinutes: 720, index: true, extraPatterns: [] }] },
+    { id: 'mail', name: 'Mail', revision: 1, origin: { type: 'ssh-pull', host: 'mail', user: 'root', port: 22, credential: 'mail-ssh' }, paths: ['/var/vmail'], exclude: { templates: [], patterns: [] },
+        options: { oneFileSystem: true, excludeCaches: true }, restore: { directory: './restore', extractArgs: [] }, destinations: [] }],
+    repositories: [
+        { id: 'local', name: 'Local array', revision: 2, location: '/backup/borg', credential: 'local-key', borgId: BORG_ID, maintenance: { compact: 'never', checkEveryDays: 0, verifyData: false }, keyExportedAt: null },
+        { id: 'spare', name: 'Spare disk', revision: 1, location: '/mnt/spare', maintenance: { compact: 'after-prune', checkEveryDays: 0, verifyData: false }, keyExportedAt: null }],
+    credentials: [{ id: 'local-key', name: 'Local array key', revision: 4, hasPassphrase: true },
+        { id: 'mail-ssh', name: 'Mail SSH key', revision: 1, sshIdentityFile: '/root/.ssh/id_mail', hasPassphrase: false }],
+    users: [admin], templates: [], serverTimezone: 'UTC'
+});
+
+async function open (t, api) {
+    const state = { config: configuration () };
+    const page = await webDom (t, 'http://localhost/#/repositories', async (url, options, body) => {
+        if (url === '/api/session') return admin;
+        if (url === '/api/status') return emptyStatus;
+        if (url === '/api/overview') return { ...emptyOverview, repositories: [{ id: 'local', name: 'Local array', location: '/backup/borg', destinations: [], lock: { holders: ['backup File server to Local array (create archive)'], waiting: [] } }] };
+        if (url.startsWith ('/api/jobs?')) return [];
+        if (url === '/api/admin/config') return structuredClone (state.config);
+        const answer = await api (url, options, body, state);
+        if (answer !== undefined) return answer;
+        throw Error ('Unexpected ' + url);
+    });
+    const { App } = await import ('../public/app/app.js');
+    await page.mount (App, {});
+    page.EventSource.instances[0].open ();
+    await settle ();
+    const input = async (element, value, type = 'input') => {
+        element.value = value;
+        element.dispatchEvent (new page.window.Event (type, { bubbles: true }));
+        await settle ();
+    };
+    const control = label => page.document.querySelector ('[aria-label="' + label + '"]');
+    const panel = index => page.document.querySelectorAll ('section.panel')[index];
+    return { ...page, state, input, control, panel };
+}
+
+test ('repositories: list, a new repository, Borg ID, Initialize and delete', async t => {
+    const puts = [], deletes = [];
+    const page = await open (t, (url, options, body, state) => {
+        if (url.startsWith ('/api/admin/repositories/') && options.method === 'PUT') {
+            puts.push ({ url, body });
+            const repository = { ...body.repository, revision: (body.revision ?? 0) + 1 };
+            if (repository.borgId === null) delete repository.borgId;
+            state.config.repositories = [...state.config.repositories.filter (item => item.id !== repository.id), repository];
+            return { revision: repository.revision, repository, changes: [] };
+        }
+        if (url === '/api/admin/repositories/local/initialize') return reply ({ id: 'job-init', kind: 'initialize', repositoryId: 'local', state: 'queued', queuedAt: '2026-12-05T10:00:00Z', origin: 'manual', message: 'Queued', canOperate: true }, 202);
+        if (url === '/api/admin/repositories/spare' && options.method === 'DELETE') { deletes.push (body); return { deleted: true, changes: [] }; }
+        return undefined;
+    });
+    const { document, input, control, panel } = page;
+    assert.deepEqual (texts (document, '.bar nav a'), ['Overview', 'Restore', 'Sources', 'Repositories', 'Jobs', 'Access']);
+    const rows = [...panel (0).querySelectorAll ('tbody tr')].map (row => [...row.cells].map (cell => cell.textContent));
+    assert.deepEqual (rows, [
+        ['Local arraylocal', '/backup/borg', 'Local array key Passphrase', 'File server to Local array', '5d175d17', 'In use', 'Edit'],
+        ['Spare diskspare', '/mnt/spare', 'None', 'Unused', 'Not recorded', 'Idle', 'Edit']]);
+    // A new repository: the ID follows the name until it is edited.
+    button (panel (0), 'Add repository').click (); await settle ();
+    await input (control ('Repository name'), 'Offsite copy');
+    assert.equal (control ('Repository ID').value, 'offsite-copy');
+    await input (control ('Location'), ' ssh://borg@dc2/./copy ');
+    await input (control ('Credential'), 'local-key', 'change');
+    button (document, 'Save repository').click (); await settle ();
+    assert.deepEqual (puts[0], { url: '/api/admin/repositories/offsite-copy', body: { revision: null, repository: { id: 'offsite-copy', name: 'Offsite copy', location: 'ssh://borg@dc2/./copy',
+        credential: 'local-key', maintenance: { compact: 'never', checkEveryDays: 0, verifyData: false }, keyExportedAt: null } } });
+    assert.ok (texts (panel (0), 'tbody .nm div').includes ('Offsite copy'));
+    button (document, 'Close').click (); await settle ();
+    // The recorded Borg ID is sent back unchanged, or null to forget it.
+    button (panel (0).querySelector ('tbody tr'), 'Edit').click (); await settle ();
+    assert.match (panel (0).querySelector ('.edg').textContent, new RegExp (BORG_ID));
+    await input (control ('Location'), '/backup/borg2');
+    assert.match (panel (0).querySelector ('.edg').textContent, /A new location forgets the recorded Borg ID/);
+    await input (control ('Location'), '/backup/borg');
+    // Initialize needs a credential with a passphrase and no unsaved changes.
+    button (document, 'Initialize').click (); await settle ();
+    assert.equal (document.querySelector ('.edg a').getAttribute ('href'), '#/jobs/job-init');
+    [...panel (0).querySelectorAll ('.edg input[type=checkbox]')].find (box => box.parentElement.textContent === 'Forget it').click (); await settle ();
+    assert.equal (button (document, 'Initialize').disabled, true);
+    button (document, 'Save repository').click (); await settle ();
+    assert.equal (puts[1].body.revision, 2);
+    assert.equal (puts[1].body.repository.borgId, null);
+    // Repositories in use cannot be deleted; others after a confirmation.
+    assert.equal (button (document, 'Delete repository').disabled, true);
+    button (document, 'Close').click (); await settle ();
+    const spare = [...panel (0).querySelectorAll ('tbody tr')].find (row => row.textContent.startsWith ('Spare disk'));
+    button (spare, 'Edit').click (); await settle ();
+    assert.equal (button (document, 'Initialize').disabled, true);
+    assert.equal (button (document, 'Initialize').title, 'Needs a credential with a passphrase');
+    button (document, 'Delete repository').click (); await settle ();
+    assert.match (panel (0).querySelector ('.edg').textContent, /Delete Spare disk\? The repository itself stays\./);
+    panel (0).querySelector ('.edg .btn.danger:not(.ghost)').click (); await settle ();
+    assert.deepEqual (deletes, [{ revision: 1 }]);
+    assert.equal (texts (panel (0), 'tbody .nm div').includes ('Spare disk'), false);
+});
+
+test ('credentials: passphrases are write-only, removable, and conflicts keep the draft', async t => {
+    const puts = [];
+    let conflict = false;
+    const page = await open (t, (url, options, body, state) => {
+        if (url.startsWith ('/api/admin/credentials/') && options.method === 'PUT') {
+            puts.push (body);
+            if (conflict) return reply ({ error: 'Credential local-key was changed meanwhile; reload before saving' }, 409);
+            const { passphrase, clearPassphrase, ...rest } = body.credential;
+            const previous = state.config.credentials.find (item => item.id === rest.id);
+            const credential = { ...rest, revision: (body.revision ?? 0) + 1, hasPassphrase: passphrase !== undefined || (previous?.hasPassphrase === true && !clearPassphrase) };
+            state.config.credentials = [...state.config.credentials.filter (item => item.id !== credential.id), credential];
+            return { revision: credential.revision, credential, changes: [] };
+        }
+        return undefined;
+    });
+    const { document, input, control, panel, state, EventSource } = page;
+    const rows = () => [...panel (1).querySelectorAll ('tbody tr')].map (row => [...row.cells].map (cell => cell.textContent));
+    assert.deepEqual (rows (), [['Local array keylocal-key', 'Set', 'Default', 'Local array', 'Edit'], ['Mail SSH keymail-ssh', 'None', '/root/.ssh/id_mail', 'Mail (SSH pull)', 'Edit']]);
+    button (panel (1).querySelector ('tbody tr'), 'Edit').click (); await settle ();
+    assert.equal (control ('Passphrase').value, '');
+    assert.equal (control ('Passphrase').placeholder, 'Unchanged');
+    assert.equal (button (document, 'Save credential').disabled, true);
+    await input (control ('Passphrase'), 'correct horse battery');
+    button (document, 'Save credential').click (); await settle ();
+    assert.deepEqual (puts.at (-1), { revision: 4, credential: { id: 'local-key', name: 'Local array key', passphrase: 'correct horse battery' } });
+    // The passphrase never comes back; the field is empty again.
+    assert.equal (control ('Passphrase').value, '');
+    assert.equal (document.body.innerHTML.includes ('correct horse battery'), false);
+    // Removing it disables the field and sends only the request to remove it.
+    [...panel (1).querySelectorAll ('.edg input[type=checkbox]')][0].click (); await settle ();
+    assert.equal (control ('Passphrase').disabled, true);
+    // Someone else changes the credential meanwhile.
+    state.config.credentials[0] = { ...state.config.credentials.find (item => item.id === 'local-key'), name: 'Renamed', revision: 9 };
+    EventSource.instances[0].emit ('config', { changes: [{ collection: 'credentials', id: 'local-key', revision: 9 }] });
+    await settle ();
+    assert.match (panel (1).querySelector ('.notice.warn').textContent, /^Changed by someone else/);
+    conflict = true;
+    button (document, 'Save credential').click (); await settle ();
+    assert.deepEqual (puts.at (-1), { revision: 5, credential: { id: 'local-key', name: 'Local array key', clearPassphrase: true } });
+    assert.match (panel (1).querySelector ('[role=alert]').textContent, /Not saved: Credential local-key was changed meanwhile/);
+    button (panel (1), 'Reload').click (); await settle ();
+    assert.equal (control ('Credential name').value, 'Renamed');
+    assert.equal (control ('Passphrase').disabled, false);
+    // Deleting a credential in use is not offered.
+    assert.equal (button (document, 'Delete credential').disabled, true);
+    // A new credential with only an SSH key.
+    conflict = false;
+    button (document, 'Close').click (); await settle ();
+    button (panel (1), 'Add credential').click (); await settle ();
+    await input (control ('Credential name'), 'Web SSH key');
+    await input (control ('SSH key file'), '/root/.ssh/id_web');
+    button (document, 'Save credential').click (); await settle ();
+    assert.deepEqual (puts.at (-1), { revision: null, credential: { id: 'web-ssh-key', name: 'Web SSH key', sshIdentityFile: '/root/.ssh/id_web' } });
+});

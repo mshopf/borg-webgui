@@ -61,8 +61,9 @@ backup listings, and logs require authentication and are filtered by permissions
 
 ### Sign-in and sessions
 
-The web UI signs in at `/login.html`; every page goes there when it gets a 401 and
-returns to the page afterwards. **Sign out** is in the navigation of every page.
+The web UI (`/`) shows its sign-in view whenever the server has no session for the
+browser and continues where it was afterwards; `/login.html?next=PAGE` leads there and
+back to `PAGE` after signing in. **Sign out** is in the user menu at the top right.
 A sign-in creates a session: the browser receives the cookie `borg_session`
 (`HttpOnly`, `SameSite=Strict`, `Path=/`, and `Secure` when served over HTTPS), and
 `var/state.db` stores only a SHA-256 hash of it with the user, times, client address
@@ -125,8 +126,15 @@ repositories use `repokey-blake2` encryption. Existing repositories, including o
 with another encryption mode, are used without reinitialization. Repository keys must
 be exported and kept separately according to your Borg recovery procedures.
 
-The administration pages of earlier versions are replaced by the new web UI; every
-setting is also available through the API described in [api.md](api.md).
+Administrators edit this model in the web UI: **Sources** (each source with its
+destinations, schedules and retention), **Repositories** (repositories, Initialize and
+credentials) and **Access** (levels per user and source, users, the audit log); see the
+README's client usage. Each object is saved on its own with the revision it was read
+at, so two administrators editing different objects never conflict; when the same
+object was saved meanwhile, the UI keeps the draft and offers to reload. Passphrases and
+passwords are write-only in the UI as in the API. The former administration pages
+(`/admin-backups.html`, `/admin-access.html`) redirect to these views. Every setting is
+also available through the API described in [api.md](api.md).
 
 The local/active workflow replaces `borg.sh`:
 
@@ -138,7 +146,10 @@ The local/active workflow replaces `borg.sh`:
    [repository identity](#repository-identity)).
 4. For exit codes 0 or 1, prune only archives named
    `ID-YYYY-MM-DD-hhmmss`. The defaults keep 14 daily, 8 weekly, 24 monthly and
-   10 yearly archives. A failed create skips pruning and indexing.
+   10 yearly archives. A failed create skips pruning and indexing. The source editor
+   previews what these rules keep once the schedule has run for long enough (one
+   archive per scheduled day, Borg's rules applied newest first): how many archives
+   and how far back.
 5. Optionally compact the repository to reclaim space (repository setting
    `maintenance.compact: "after-prune"`, off by default).
 6. Refresh the binary restore tree through `tree.js -c -a`; newly indexed backups
@@ -196,8 +207,8 @@ Borg:
   waiting, with the job it waits for (for example "Waiting for the repository; in
   use by backup Web to Local array (create archive)") and the time since when. It
   starts as soon as that step finishes, before the backup's prune step.
-- A backup that finds a restore running on its repository shows **Waiting** in the
-  run history and on the main page, with the restore it waits for.
+- A backup that finds a restore running on its repository shows **Waiting** in Jobs
+  and in the run history, with the restore it waits for.
 - Restores run one at a time per repository and in parallel across repositories;
   a queued restore names the restore ahead of it.
 - Queued backups name the run they are queued behind.
@@ -217,7 +228,7 @@ processes of this host.
 
 ### Live updates
 
-The pages do not poll. They load their data once and then follow one
+The web UI does not poll. It loads its data once and then follows one
 Server-Sent-Events stream, `GET /api/events` (cookie or Basic authentication):
 
 | Event | Data | Sent to |
@@ -229,8 +240,9 @@ Server-Sent-Events stream, `GET /api/events` (cookie or Basic authentication):
 
 Permissions are checked for every event, with the user's current access levels. A
 comment line every 25 seconds keeps proxies from closing the stream; the stream
-ends when its session ends. After a reconnect the page reloads its data, and it
-refreshes it every five minutes in case anything was missed. A reverse proxy must
+ends when its session ends. After a reconnect the UI reloads its data, and it
+refreshes it every five minutes in case anything was missed; a change of the user's
+own account reloads what the user may see. A reverse proxy must
 not buffer these responses (they carry `X-Accel-Buffering: no` for nginx).
 
 ### Progress and stages
@@ -256,8 +268,9 @@ and saved to the job every 30 seconds. Lock timeouts are recognized by Borg's
 Each run records its `stages` (`{ name, startedAt, finishedAt, exitCode }`):
 `connect` (pull mode, until the source host's Borg reaches the repository),
 `create`, `prune`, `compact`, `index`, or `initialize`; an index refresh of an
-external source has only `index`. The main page shows the percentage while a backup
-runs.
+external source has only `index`. **Jobs** shows a running backup's progress bar,
+numbers and current path, the stages with their durations once it has finished,
+and the log followed live with a Warnings tab; the overview shows the percentage.
 
 ## Remote/pull mode
 
@@ -374,7 +387,20 @@ existed have no saved job and are available only to administrators.
 ### Exclusions
 
 A source's exclusions apply to all its destinations; a destination adds its own
-`extraPatterns`. ## Migration to configuration version 2
+`extraPatterns`.
+
+## Restores
+
+A restore request becomes a job. Restores run one at a time per repository and in
+parallel across repositories; each extracts into its own folder,
+`RESTORE_DIRECTORY/DESTINATION/ARCHIVE/USER-HANDLE`. **Cancel** in Jobs or in the
+restore tray (or `POST /api/jobs/JOB_ID/cancel`) is available to the requester,
+administrators and users with the restore level on the source. A queued restore, or
+one waiting for its repository, is cancelled at once and leaves the queue. A running
+`borg extract` receives SIGTERM and is killed after 60 seconds if it has not
+exited; files extracted so far stay in the restore folder.
+
+## Migration to configuration version 2
 
 The server migrates once at startup, before it reads `server.json`:
 
@@ -407,7 +433,8 @@ converts it (and refuses JavaScript hooks unless `--drop-hooks` is given).
 `npm run check` runs native TypeScript 7 checking, typed ESLint, and regression
 tests. Tests use temporary directories, simulated Borg and SSH commands, a local
 socket relay, the migration of version 1 configurations, and every route under each
-access level. With Borg 1 installed,
+access level. The web UI is tested view by view in jsdom against a fake API and event
+stream, and once end to end against the real server. With Borg 1 installed,
 the suite also creates temporary repositories and verifies that manual and
 scheduled destinations produce separate archives, apply exclusions, and retain
 statistics across a restart. CI installs Borg for this test.

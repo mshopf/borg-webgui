@@ -25,6 +25,7 @@ import { sessionRoutes } from './http/session';
 import { eventRoutes } from './http/events';
 import { jobRoutes } from './http/jobs';
 import { overviewRoutes } from './http/overview';
+import { pageRoutes } from './http/pages';
 import { EventBus } from './events';
 import type { Config } from './types';
 
@@ -97,6 +98,7 @@ async function main (): Promise<void> {
     const app = express ();
     app.use (express.json ());
     app.use (express.urlencoded ({ extended: true }));
+    app.use (pageRoutes ());
     app.use (express.static (path.join (__dirname, '..', 'public')));
     app.use (logRoutes ({ access, state }));
     app.use ('/api', sessionRoutes ({ access }));
