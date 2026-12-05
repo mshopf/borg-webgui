@@ -22,7 +22,7 @@ export interface DestinationHealth {
     latest?: Job;
     finished?: Job;
     success?: Job;
-    /** The newest run failed, or finished with warnings. */
+    /** The newest run failed, or finished with warnings (runs cancelled by a user do not count). */
     failed?: Job;
     warning?: Job;
     /** The newest job is a missed or skipped slot. */
@@ -33,14 +33,16 @@ export interface DestinationHealth {
 export function destinationHealth (plan: DestinationPlan, state: StateStore, now: Date, hours: number): DestinationHealth {
     const latest = state.latestJob (plan.id, DESTINATION_KINDS);
     const finished = state.latestJob (plan.id, DESTINATION_KINDS, FINISHED);
+    // A run a user cancelled says nothing about the destination: the run before it decides.
+    const decisive = finished?.state === 'cancelled' && !timedOut (finished) ? state.latestJob (plan.id, DESTINATION_KINDS, ['done', 'warning', 'error', 'interrupted']) : finished;
     const success = state.latestJob (plan.id, DESTINATION_KINDS, ['done', 'warning']);
     const reference = success?.finishedAt ?? state.seenSince (plan.id);
     const health: DestinationHealth = { stale: plan.enabled && reference !== undefined && now.getTime () - Date.parse (reference) > hours * 3600000 };
     if (latest) health.latest = latest;
     if (finished) health.finished = finished;
     if (success) health.success = success;
-    if (finished && failed (finished)) health.failed = finished;
-    if (finished?.state === 'warning') health.warning = finished;
+    if (decisive && failed (decisive)) health.failed = decisive;
+    if (decisive?.state === 'warning') health.warning = decisive;
     if (latest?.state === 'skipped') health.missed = latest;
     return health;
 }

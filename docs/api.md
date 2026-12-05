@@ -111,7 +111,7 @@ successful run, even after a failure), `warning` (exit code 1), `failed` (error,
 interrupted or cancelled), `missed` (only skipped or missed slots), `none`.
 
 Attention items of destinations: `failed` (error) when the newest finished run ended
-with an error, was interrupted or timed out; `missed` when the newest job is a missed or
+with an error, was interrupted or timed out (runs cancelled by a user do not count); `missed` when the newest job is a missed or
 skipped slot; `stale` when an enabled destination had no successful run for the stale
 hours (`settings.notifications.staleHours`, else `stale_hours` of `server.json`, default
 36) — counted from its last success, or from when the scheduler first saw it.

@@ -128,7 +128,11 @@ test ('notifications report the begin and end of each problem, at most once an h
     assert.deepEqual ([problem.event, problem.kind, problem.level, problem.title, problem.jobId, problem.subject],
         ['problem', 'failed', 'error', 'Web → Local: backup failed', failure.id, { type: 'destination', id: 'web-local', name: 'Web → Local', sourceId: 'web' }]);
     // The missed slot ended with that run; it had never been reported, so its end is not either.
-    // Another failure is no news.
+    // A run cancelled by a user ends nothing; another failure is no news.
+    state.putJob (job ({ queuedAt: '2026-12-04T09:20:00.000Z', state: 'cancelled', message: 'Cancelled' }));
+    notifier.evaluate ();
+    await notifier.idle ();
+    assert.equal (received.length, 1);
     advance (60000);
     state.putJob (job ({ queuedAt: '2026-12-04T09:30:00.000Z', state: 'interrupted', message: 'Server stopped before this run finished' }));
     notifier.evaluate ();
