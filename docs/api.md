@@ -162,9 +162,10 @@ incomplete rather than wrong. Each download is a `download` job of the requester
 while it streams; `details` has the selection and the bytes sent), audited as
 `restore.download`. Cancelling it, or closing the connection, stops Borg.
 
-`GET /api/status` is the data of the classic main page (`index.html`): browsable trees
-(`backups`: destination → archive count), restore rows (`state`), `scheduled`
-destinations, `backupRuns` (jobs) and `downloads` (as in the overview).
+`GET /api/status`: browsable trees (`backups`: destination → archive count), the client
+limits (`config`), `downloads` (as in the overview; the restore browser offers **Download
+as .tar** only when enabled), and for scripts of the former main page restore rows
+(`state`), `scheduled` destinations and `backupRuns` (jobs).
 
 ## Jobs
 
@@ -234,7 +235,7 @@ when the session ends or the user is disabled. Reload the REST data after every
 
 | Event | Data | Sent to |
 | --- | --- | --- |
-| `job` | `{ kind, job }` after every change of a job; restores also carry `restore`, the main page's row | users who may see the job |
+| `job` | `{ kind, job }` after every change of a job; restores also carry `restore`, a restore row as in `/api/status` | users who may see the job |
 | `progress` | `{ id, destinationId, progress }` of a running backup, at most once a second | browse on its source |
 | `schedule` | `{ nextRuns: { DESTINATION: time or null } }` when next run times change | the destinations of sources with browse |
 | `config` | `{ changes: [{ collection, id, revision }] }` after every configuration change (`collection`: sources, repositories, credentials, users, settings); `revision` null = removed | everyone; administrators see every change, others only changes of sources they can browse and of their own user |
