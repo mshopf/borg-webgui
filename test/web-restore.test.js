@@ -385,7 +385,8 @@ test ('a selected file beyond the searched pages stays selected, unchecked, unti
     assert.doesNotMatch (document.querySelector ('.tray').textContent, /not in this backup/);
     button (document, 'Restore').click (); await settle ();
     // Unchecked entries make the size unknown: the restore needs a confirmation.
-    button (document, 'Restore anyway')?.click (); await settle ();
+    assert.equal (requests.some (request => request.url === '/api/restore/test'), false);
+    button (document, 'Restore anyway').click (); await settle ();
     assert.deepEqual (requests.find (request => request.url === '/api/restore/test').body, { archive: '2024-01-02-120000', list: ['big/zz'] });
 });
 
@@ -427,4 +428,59 @@ test ('a file chosen in all versions stays a file across a switch to one backup 
     assert.equal (page.check ('a').checked, true);
     assert.equal (page.check ('b').checked, false);
     assert.match (document.querySelector ('.tray').textContent, /Restore a/);
+});
+
+test ('older versions have no known size: the tray says so and always asks', async t => {
+    const page = await webDom (t, 'http://localhost/#/restore/test', url => {
+        if (url === '/api/session') return admin;
+        if (url === '/api/status') return { ...status (), downloads: { enabled: true, maxBytes: 1000 } };
+        if (url === '/api/overview') return overview;
+        if (url.startsWith ('/api/jobs?')) return [];
+        if (url === '/api/archives/test') return archives;
+        if (url === '/api/restore/test') return 'handle07';
+        // Two versions; the index knows the size of the newer one only.
+        return { c: { report: { a: [-1, -2], s: 2048, t: Date.UTC (2024, 0, 2) } } };
+    });
+    const { App } = await import ('../public/app/app.js');
+    await page.mount (App, { host: 'backup01' });
+    page.EventSource.instances[0].open ();
+    await settle ();
+    const { document, window, requests } = page;
+    [...document.querySelectorAll ('.tbody .row')][0].querySelector ('input[type=checkbox]').click ();
+    await settle ();
+    const from = value => { const select = document.querySelector ('.tray select'); select.value = value; select.dispatchEvent (new window.Event ('change', { bubbles: true })); return settle (); };
+    await from ('2');
+    assert.match (document.querySelector ('.tray .what').textContent, /1 file, 2\.05 kB/);
+    // Larger than downloads may be: known before asking.
+    assert.equal (button (document, 'Download as .tar').disabled, true);
+    await from ('1');
+    assert.match (document.querySelector ('.tray .what').textContent, /1 file, size unknown for older versions/);
+    // An unknown size is no reason to refuse the download here; the server counts what it sends.
+    assert.equal (button (document, 'Download as .tar').disabled, false);
+    button (document, 'Restore').click (); await settle ();
+    assert.equal (requests.some (request => request.url === '/api/restore/test'), false);
+    assert.match (document.querySelector ('.tray').textContent, /Size unknown: 1 file/);
+    button (document, 'Restore anyway').click (); await settle ();
+    assert.deepEqual (requests.find (request => request.url === '/api/restore/test').body, { archive: '2024-01-01-120000', list: ['report'] });
+});
+
+test ('users who may only browse a source get no selection and no restore tray', async t => {
+    const reader = { id: 'reader', revision: 1, enabled: true, admin: false, access: { files: 'browse', mail: 'restore' } };
+    const page = await webDom (t, 'http://localhost/#/restore/test', url => {
+        if (url === '/api/session') return reader;
+        if (url === '/api/status') return { ...status (), admin: false };
+        if (url === '/api/overview') return { ...overview, user: { id: 'reader', admin: false }, sources: overview.sources.map (source => ({ ...source, access: source.id === 'files' ? 'browse' : 'restore' })) };
+        if (url.startsWith ('/api/jobs?')) return [];
+        if (url === '/api/archives/test') return archives;
+        return { c: { history: { a: [-1, 2], s: 3 } } };
+    });
+    const { App } = await import ('../public/app/app.js');
+    await page.mount (App, { host: 'backup01' });
+    page.EventSource.instances[0].open ();
+    await settle ();
+    const { document } = page;
+    assert.deepEqual (texts (document, '.tbody .row .label'), ['history']);
+    assert.equal (document.querySelector ('.tbody input[type=checkbox]'), null);
+    assert.equal (document.querySelector ('.tray'), null);
+    assert.equal (button (document, 'Restore'), undefined);
 });

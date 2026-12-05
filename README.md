@@ -198,7 +198,8 @@ are dimmed and tagged "Not in this backup"; entries removed later are tagged "De
 after DATE". **Hide missing entries** hides the dimmed ones. In one-backup mode the
 pinned backup is the one shown.
 
-Tick the files and folders to restore. A ticked folder restores all of it, including
+Tick the files and folders to restore (users who may only browse a source see no
+checkboxes there). A ticked folder restores all of it, including
 entries that are not loaded. A partly ticked folder (a dash) has some ticked entries
 below it. In one-backup mode, ticking every loaded entry of a large folder ticks the
 folder only once its last page is loaded. Switching between the two modes, or to
@@ -214,7 +215,9 @@ files and their size. In all-versions mode, **from** lists the backups that hold
 selected entries; consecutive backups in which nothing selected changed form one
 choice, and you have to choose one. In one-backup mode the pinned backup is used;
 **Restore** and **Download as .tar** wait until its tree is loaded.
-Large restores (see `client_config`) ask for confirmation. After **Restore**, the tray
+Large restores (see `client_config`) ask for confirmation. The index keeps only the
+newest size of each entry: when the backup restored from holds older versions, the
+tray says "size unknown for older versions" and always asks. After **Restore**, the tray
 follows the restore job: why it waits, where it wrote the files, and a link to it in
 Jobs. **Download as .tar** (when the server allows downloads, see
 `download_max_bytes`) saves the selection from the same backup as a tar file in the
@@ -226,7 +229,7 @@ larger than downloads may be, the tray says so and offers **Restore**.
 
 The restored entries appear within the source's restore directory in `DESTINATION/DATE-TIME/USER-REQUEST`, for example `fileserver-local/2024-05-02-031500/alice-3fa94c1e/` (external sources, such as migrated legacy trees, leave out the `DESTINATION` level). Every restore request gets its own folder, so two restores from the same backup never overwrite each other. The restore job shows the full path. Sources with **Remove restores after** remove these folders that many days later (see [cleanup](#downloads-and-cleanup-of-restore-folders)).
 
-Sizes use the latest indexed file metadata and maximum directory totals; they are estimates, not historical sizes. One-backup mode is fast with the indexed `bOt1` format of the restore index; older `bOt0` files are scanned (see [restore index](#restore-index) to upgrade them).
+Sizes use the latest indexed file metadata and maximum directory totals; they are estimates, not historical sizes. In one-backup mode a file's size and time are shown only where that backup holds its newest version. One-backup mode is fast with the indexed `bOt1` format of the restore index; older `bOt0` files are scanned (see [restore index](#restore-index) to upgrade them).
 
 ## Jobs
 

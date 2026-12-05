@@ -3,6 +3,7 @@
 import { useEffect, useMemo, useRef, useState } from 'preact/hooks';
 import { ApiError, errorText, json, pathUrl, request, saveFile } from './api.js';
 import { parseArchives, workingDay } from './archives.js';
+import { atLeast } from './access.js';
 import { bytes, count, date } from './format.js';
 import { restoreTarget, stateLabel, tone } from './jobs-model.js';
 import { IndexChanged, RestoreModel } from './restore-model.js';
@@ -14,7 +15,7 @@ import { inLatestVersion, lastArchive, present, versions } from './versions.js';
 import type { Loader } from './restore-model.js';
 import type { Entry } from './selection.js';
 import type { RestoreMode, Route } from './route.js';
-import type { ArchivePage, ClientConfig, Job, Overview, Status, TreeNode } from './types.js';
+import type { AccessLevel, ArchivePage, ClientConfig, Job, Overview, Status, TreeNode } from './types.js';
 
 type RestoreRoute = Extract<Route, { view: 'restore' }>;
 const ROW_HEIGHT = 30;
@@ -24,11 +25,11 @@ const OVERSCAN = 20;
 const PIN_SETTLE_MS = 250;
 const modes = [{ value: 'all', label: 'All versions' }, { value: 'one', label: 'One backup' }] as const;
 
-export interface BrowsableSource { id: string; name: string; destinations: { id: string; name: string }[] }
+export interface BrowsableSource { id: string; name: string; access: AccessLevel; destinations: { id: string; name: string }[] }
 /** Sources with the destinations whose restore index the user may browse, by name. */
 export function browsable (overview: Overview, status: Status): BrowsableSource[] {
     const byName = (a: { name: string }, b: { name: string }) => a.name.localeCompare (b.name);
-    return overview.sources.map (source => ({ id: source.id, name: source.name,
+    return overview.sources.map (source => ({ id: source.id, name: source.name, access: source.access,
         destinations: source.destinations.filter (destination => destination.id in status.backups).map (({ id, name }) => ({ id, name })).sort (byName) }))
         .filter (source => source.destinations.length > 0).sort (byName);
 }
@@ -188,13 +189,16 @@ function Browser ({ route, destination, source, sources, config }: {
             {error && <Notice>{error}</Notice>}
             {model && !model.archives.length && <div class="panel"><Empty>This destination has no backups yet.</Empty></div>}
             {model && model.archives.length > 0 && pinPosition !== undefined &&
-                <Tree model={model} route={route} hideMissing={hideMissing} pin={pinPosition} onPin={pinAt} ready={ready} destination={destination} config={config} />}
+                <Tree model={model} route={route} hideMissing={hideMissing} pin={pinPosition} onPin={pinAt} ready={ready} selectable={atLeast (source.access, 'restore')}
+                    destination={destination} config={config} />}
         </div>
     );
 }
 
-function Tree ({ model, route, hideMissing, pin, onPin, ready, destination, config }: {
-    model: RestoreModel; route: RestoreRoute; hideMissing: boolean; pin: number; onPin: (position: number) => void; ready: boolean; destination: string; config: ClientConfig;
+/** `selectable`: the user may restore from this source (others only browse). */
+function Tree ({ model, route, hideMissing, pin, onPin, ready, selectable, destination, config }: {
+    model: RestoreModel; route: RestoreRoute; hideMissing: boolean; pin: number; onPin: (position: number) => void; ready: boolean; selectable: boolean;
+    destination: string; config: ClientConfig;
 }) {
     const body = useRef<HTMLDivElement> (null);
     const [scroll, setScroll] = useState ({ top: 0, height: 0 });
@@ -242,14 +246,14 @@ function Tree ({ model, route, hideMissing, pin, onPin, ready, destination, conf
             : deletedAt ? <span class="tag gone">Deleted after {deletedAt.time === undefined ? deletedAt.day : workingDay (deletedAt.time)}</span> : null;
         const fileVersions = entry.directory ? 0 : versions (history);
         // Size and time describe the newest version; in one backup they only apply when it holds that version.
-        const latestMetadata = model.mode === 'all' || (history !== undefined && inLatestVersion (history, model.pin));
-        const size = entry.directory ? entry.node.S : entry.node.s;
+        const latestMetadata = model.mode === 'all' || (history === undefined ? !ghost && model.pin === latest : inLatestVersion (history, model.pin));
+        const size = entry.directory ? entry.node.S : latestMetadata ? entry.node.s : undefined;
         const name = entry.name + (entry.directory ? '/' : '');
         return (
             <div key={entryPath (entry) + (ghost ? ' ghost' : '')} class={'row' + (entry.selected === true ? ' selected' : '') + (inPin ? '' : ' dim')}>
                 <span>
-                    <input type="checkbox" checked={entry.selected === true} indeterminate={entry.selected === false} disabled={ghost}
-                        aria-label={'Select ' + name} onChange={() => { model.toggle (entry); }} />
+                    {selectable && <input type="checkbox" checked={entry.selected === true} indeterminate={entry.selected === false} disabled={ghost}
+                        aria-label={'Select ' + name} onChange={() => { model.toggle (entry); }} />}
                 </span>
                 <span class="name" style={indent}>
                     {entry.directory && !ghost
@@ -291,7 +295,7 @@ function Tree ({ model, route, hideMissing, pin, onPin, ready, destination, conf
                 {rows.slice (first, last).map ((item, index) => row (item, first + index))}
                 <div style={{ height: String ((rows.length - last) * ROW_HEIGHT) + 'px' }} />
             </div>
-            <Tray model={model} ready={ready} destination={destination} config={config} onPin={index => { const position = model.position (index); if (position !== undefined) onPin (position); }} />
+            {selectable && <Tray model={model} ready={ready} destination={destination} config={config} onPin={index => { const position = model.position (index); if (position !== undefined) onPin (position); }} />}
         </div>
     );
 }
@@ -320,11 +324,13 @@ function Tray ({ model, ready, destination, config, onPin }: { model: RestoreMod
     const archive = model.archive (model.restoreArchive ());
     const unresolved = model.unresolved ();
     const job = handle ? store.restoreByHandle (handle) : undefined;
-    const large = summary.count > config.max_restore_entries_trivial || summary.size > config.max_restore_size_trivial;
+    // The index keeps only the newest size of an entry: older versions of unknown size always need a confirmation.
+    const large = !summary.sizeKnown || summary.count > config.max_restore_entries_trivial || summary.size > config.max_restore_size_trivial;
     const downloads = store.status?.downloads;
     const maxBytes = downloads?.maxBytes ?? null;
-    const tooLarge = maxBytes !== null && summary.size > maxBytes;
-    const amount = (summary.count === 1 ? '1 file' : 'up to ' + count (summary.count) + ' files') + ', ' + bytes (summary.size);
+    const tooLarge = maxBytes !== null && summary.sizeKnown && summary.size > maxBytes;
+    const files = summary.count === 1 ? '1 file' : 'up to ' + count (summary.count) + ' files';
+    const amount = files + ', ' + (summary.sizeKnown ? bytes (summary.size) : 'size unknown for older versions');
     // Any change of the selection or the backup ends a pending confirmation.
     const key = paths.join ('\n') + '|' + String (archive?.index);
     useEffect (() => { setConfirming (false); setError (undefined); setRefused (undefined); }, [key]);
@@ -399,7 +405,7 @@ function Tray ({ model, ready, destination, config, onPin }: { model: RestoreMod
             </div>
             {model.dropped > 0 && <span class="muted">{model.dropped === 1 ? '1 selected item is' : String (model.dropped) + ' selected items are'} not in this backup.</span>}
             {unresolved > 0 && <span class="muted">{unresolved === 1 ? '1 selected item is' : String (unresolved) + ' selected items are'} not checked in this backup yet.</span>}
-            {confirming && <span class="tag gone">Large restore: {amount}</span>}
+            {confirming && <span class="tag gone">{summary.sizeKnown ? 'Large restore: ' + amount : 'Size unknown: ' + files}</span>}
             <div class="acts">
                 <button type="button" class="btn" onClick={() => { if (confirming) setConfirming (false); else model.clearSelection (); }}>{confirming ? 'Cancel' : 'Clear'}</button>
                 {downloads?.enabled && !confirming && (

@@ -70,7 +70,10 @@ test ('selection: tri-state, directories, paging and the backups to restore from
     s.toggle (dir);
     // A selected directory counts all its entries, also those not loaded, and restores as a whole.
     assert.deepEqual (s.selectedPaths (root), ['dir/']);
-    assert.deepEqual (s.summarize (root, true), { archives: [-1, -2, -3], count: 4, size: 30 });
+    assert.deepEqual (s.summarize (root, true), { archives: [-1, -2, -3], count: 4, size: 30, sizeKnown: true });
+    // The index keeps only the newest sizes: restoring an older version of the directory, they do not hold.
+    assert.equal (s.summarize (root, true, 3, 3).sizeKnown, true);
+    assert.equal (s.summarize (root, true, 2, 3).sizeKnown, false);
     // Children loaded later are selected too; unselecting one makes the directory partial.
     s.addChildren (dir, { 'x': { s: 10, a: [-1, 2, 3] }, 'y': { s: 20, a: [-2, 3] } });
     assert.equal (dir.children.get ('x').selected, true);
@@ -107,7 +110,10 @@ test ('selection: tri-state, directories, paging and the backups to restore from
     s.toggle (big.children.get ('p3'));
     assert.equal (big.selected, true);
     assert.deepEqual (s.selectedPaths (paged), ['big/']);
-    assert.deepEqual (s.summarize (paged, false), { archives: null, count: 1, size: 0 });
+    assert.deepEqual (s.summarize (paged, false), { archives: null, count: 1, size: 0, sizeKnown: true });
+    // Without histories (one page of a large directory) only the newest backup has the newest sizes.
+    assert.equal (s.summarize (paged, false, 4, 4).sizeKnown, true);
+    assert.equal (s.summarize (paged, false, 3, 4).sizeKnown, false);
     assert.equal (s.find (paged, 'big/p3'), big.children.get ('p3'));
     assert.equal (s.entryPath (big.children.get ('p3')), 'big/p3');
     // Selected because all its children are: restored whole here, carried over as the entries chosen.

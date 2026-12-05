@@ -3,6 +3,7 @@
 // selected when all its children are, but only once its last page is loaded. Such a directory is only
 // selected in this tree: another backup may hold more entries, so the selection carried over to another
 // tree keeps the entries chosen in it.
+import { inLatestVersion } from './versions.js';
 import type { TreeNode } from './types.js';
 
 /** true: selected; false: partly selected (some descendants); undefined: not selected. */
@@ -178,11 +179,25 @@ export interface SelectionSummary {
     /** Upper bounds: directories count all entries and the size they ever had. */
     count: number;
     size: number;
+    /** False when the backup restored from has older versions of selected entries: the index keeps only the newest size. */
+    sizeKnown: boolean;
 }
-/** What a restore of the current selection covers. `history`: the entries carry archive histories. */
-export function summarize (root: Entry, history: boolean): SelectionSummary {
+/**
+ * What a restore of the current selection covers. `history`: the entries carry archive histories.
+ * `archive`: the backup it would use, and `latest` the newest backup; without `archive` sizes count as known.
+ */
+export function summarize (root: Entry, history: boolean, archive?: number, latest?: number): SelectionSummary {
+    let sizeKnown = true;
+    // A directory's history marks every change below it, so its newest version has its newest sizes too.
+    const newest = (entry: Entry): boolean => {
+        if (archive === undefined) return true;
+        if (entry.unresolved) return false;
+        const own = entry.node.a;
+        return own?.length ? inLatestVersion (own, archive) : archive === latest;
+    };
     const visit = (entry: Entry, archives: readonly number[] | null): [readonly number[] | null, number, number] => {
         if (entry.selected === true) {
+            if (!newest (entry)) sizeKnown = false;
             const own = entry.node.a?.length ? entry.node.a : null;
             return [history ? mergeArchives (archives, own) : null, entry.node.C !== undefined ? entry.node.C + 1 : 1, entry.node.S ?? entry.node.s ?? 0];
         }
@@ -197,7 +212,7 @@ export function summarize (root: Entry, history: boolean): SelectionSummary {
         return [archives, count, size];
     };
     const [archives, count, size] = visit (root, null);
-    return { archives, count, size };
+    return { archives, count, size, sizeKnown };
 }
 
 /**

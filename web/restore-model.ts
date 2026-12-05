@@ -329,7 +329,7 @@ export class RestoreModel {
         this.from = id;
         this.changed ();
     }
-    summary (): SelectionSummary { return summarize (this.root, this.mode === 'all'); }
+    summary (): SelectionSummary { return summarize (this.root, this.mode === 'all', this.restoreArchive (), this.latest ()); }
     /** The backups the selection can be restored from (all-versions mode). */
     options (summary: SelectionSummary = this.summary ()): FromOption[] {
         return summary.archives ? fromOptions (summary.archives) : [];
