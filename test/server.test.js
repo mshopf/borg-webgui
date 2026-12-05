@@ -41,7 +41,7 @@ if (fs.existsSync(hold) && args.at(-1).includes(fs.readFileSync(hold, 'utf8'))) 
 }
 `;
     await fs.writeFile (path.join (dir, 'bin/borg'), fakeBorg, { mode: 0o755 });
-    const child = spawn (process.execPath, [path.resolve (__dirname, '../server.js')], { cwd: dir, env: { ...process.env, PATH: path.join (dir, 'bin') + path.delimiter + process.env.PATH, BORG_TEST_ROOT: dir }, stdio: ['ignore', 'pipe', 'pipe'] });
+    const child = spawn (process.execPath, [path.resolve (__dirname, '../dist/server.js')], { cwd: dir, env: { ...process.env, PATH: path.join (dir, 'bin') + path.delimiter + process.env.PATH, BORG_TEST_ROOT: dir }, stdio: ['ignore', 'pipe', 'pipe'] });
     t.after (async () => { child.kill (); if (child.exitCode === null) await once (child, 'exit'); });
     let output = '', errors = '';
     child.stderr.on ('data', chunk => { errors += chunk; });

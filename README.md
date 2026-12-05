@@ -55,7 +55,7 @@ from the server through an import map, without a bundler and without requests to
 other hosts. These three folders are generated and not committed. `npm run lint`
 checks the web code with the same typed rules as the server.
 
-The existing `node ./server.js` command still works after building. Compiled files
+`node --enable-source-maps dist/server.js` starts the built server. Compiled files
 and source maps live in `dist/`, which is not committed. The shared binary reader
 and tree-building CLI remain JavaScript; `dbuffer.d.ts` describes the binary
 reader boundary used by the server. Configuration, data, log, and SSL paths remain
@@ -163,7 +163,7 @@ For larger backup sets, it requires much less RAM when doing this out-of-core, i
 > npm start
 > ```
 
-Server log is printed to stdout. See [the script section below](#Server-startup) for a typical startup script.
+Server log is printed to stdout. For a permanent installation use the [systemd unit](#server-startup).
 
 The server only requires a restart if `httpPort`, `httpsPort` or the server code change. Other changes of `server.json`, the management configuration and the data trees are detected and acted upon by watchers.
 
@@ -380,18 +380,15 @@ NODE_OPTIONS=--max-old-space-size=16384
 
 ## Server startup
 
-A typical startup script for the server, handling restarts as well;\
-be aware, that this does kill all servers started with `node ./server.js`!
+`etc/borg-webgui.service` runs the built server (`node --enable-source-maps dist/server.js`) as root in the checkout, restarts it on failure and sends its output to the journal. Set `WorkingDirectory` to the checkout, then:
 ```Shell
-#!/bin/sh
-cd /local/srv/borg-webgui || exit 1
-mkdir -p log
-log=log/server-`date +'%Y%m%d-%H%M%S'`.log
-exec >$log 2>&1 </dev/null
-pkill -f 'node .*server.js'
-npm run build || exit 1
-nohup node --enable-source-maps ./server.js &
+npm ci && npm run build
+cp etc/borg-webgui.service /etc/systemd/system/
+systemctl daemon-reload
+systemctl enable --now borg-webgui
+journalctl -u borg-webgui -f
 ```
+After an update, run `npm ci && npm run build` and `systemctl restart borg-webgui`. Stopping gives running Borg processes 60 seconds to release their repository locks.
 
 ## Cleanup restore directories
 

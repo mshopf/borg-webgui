@@ -15,7 +15,7 @@
   "scripts": {
     "build": "tsc -p tsconfig.json && tsc -p tsconfig.web.json && node scripts/copy-runtime.cjs",
     "typecheck": "tsc --noEmit -p tsconfig.json && tsc --noEmit -p tsconfig.web.json",
-    "start": "npm run build && node --enable-source-maps server.js",
+    "start": "npm run build && node --enable-source-maps dist/server.js",
     "test": "npm run build && node --test test/*.test.js",
     "lint": "eslint .",
     "check": "npm run typecheck && npm run lint && npm test",
