@@ -298,3 +298,48 @@ test ('a changed archive table loads the backups again and keeps the backup and 
     assert.ok (requests.some (request => request.url === '/api/data/test/?archive=1&cursor=7&revision=r2'));
     assert.ok (row ('later'));
 });
+
+test ('stepping through backups: the pin moves at once, Restore and Download wait for the tree of that backup', async t => {
+    const names = [null, '2024-01-01-120000', '2024-01-02-120000', '2024-01-03-120000'];
+    const page = await webDom (t, 'http://localhost/#/restore/test?mode=one', url => {
+        if (url === '/api/session') return admin;
+        if (url === '/api/status') return { ...status (), downloads: { enabled: true, maxBytes: null } };
+        if (url === '/api/overview') return overview;
+        if (url.startsWith ('/api/jobs?')) return [];
+        if (url === '/api/archives/test') return names;
+        if (url === '/api/restore/test') return 'handle04';
+        if (url.includes ('archive=')) return { c: { file: { s: 1 } }, next: null };
+        return { c: { file: { a: [-1, 2, 3], s: 1 } } };
+    });
+    const { App } = await import ('../public/app/app.js');
+    await page.mount (App, { host: 'backup01' });
+    page.EventSource.instances[0].open ();
+    await settle ();
+    const { document, window, requests } = page;
+    const check = () => [...document.querySelectorAll ('.tbody .row')].find (element => element.querySelector ('.label')?.textContent === 'file').querySelector ('input[type=checkbox]');
+    check ().click ();
+    await settle ();
+    assert.equal (button (document, 'Restore').disabled, false);
+    assert.equal (button (document, 'Download as .tar').disabled, false);
+    // Two quick steps back: each starts from the backup asked for, not from the one still shown.
+    const ruler = document.querySelector ('.ruler');
+    ruler.dispatchEvent (new window.KeyboardEvent ('keydown', { key: 'ArrowLeft', bubbles: true }));
+    await settle ();
+    assert.match (window.location.hash, /archive=2024-01-02-120000/);
+    assert.equal (button (document, 'Restore').disabled, true);
+    assert.equal (button (document, 'Download as .tar').disabled, true);
+    ruler.dispatchEvent (new window.KeyboardEvent ('keydown', { key: 'ArrowLeft', bubbles: true }));
+    await settle ();
+    assert.match (window.location.hash, /archive=2024-01-01-120000/);
+    assert.equal (ruler.getAttribute ('aria-valuenow'), '1');
+    assert.equal (button (document, 'Restore').disabled, true);
+    // Only the backup the steps came to rest on is loaded; then the selection is there again.
+    await new Promise (resolve => { setTimeout (resolve, 300); });
+    await settle ();
+    assert.deepEqual (requests.filter (request => request.url.includes ('archive=')).map (request => new URL (request.url, 'http://x').searchParams.get ('archive')), ['3', '1']);
+    assert.equal (check ().checked, true);
+    assert.equal (button (document, 'Restore').disabled, false);
+    button (document, 'Restore').click ();
+    await settle ();
+    assert.deepEqual (requests.find (request => request.url === '/api/restore/test').body, { archive: '2024-01-01-120000', list: ['file'] });
+});

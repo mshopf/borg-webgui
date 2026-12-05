@@ -131,7 +131,7 @@ function Browser ({ route, destination, source, sources, config }: {
     // Follow the route: mode and backup rebuild the tree (stepping waits until the pin rests), the path enters a folder.
     useEffect (() => {
         if (!model) return undefined;
-        const pin = model.indexByName (route.archive) ?? model.archives.at (-1)?.index ?? 0;
+        const pin = model.indexByName (route.archive) ?? model.latest ();
         const rebuild = route.mode !== model.mode || (route.mode === 'one' && pin !== model.pin) || (model.busy && route.path !== model.path);
         if (rebuild) {
             const timer = window.setTimeout (() => { void model.rebuild (route.mode, pin, route.path); }, route.mode === model.mode ? PIN_SETTLE_MS : 0);
@@ -143,7 +143,11 @@ function Browser ({ route, destination, source, sources, config }: {
     }, [model, route.mode, route.archive, route.path]);
 
     const go = (change: Partial<RestoreRoute>, replace = true) => { navigate ({ ...route, ...change }, replace); };
-    const pinPosition = model?.position (model.pin);
+    // The backup the route asks for: the ruler and stepping follow it at once, the tree once it is loaded.
+    const requested = model ? model.indexByName (route.archive) ?? model.latest () : undefined;
+    const pinPosition = requested === undefined ? undefined : model?.position (requested);
+    // Restore and download only what the tree shows for the mode and backup asked for.
+    const ready = model !== undefined && !model.busy && model.mode === route.mode && (route.mode === 'all' || model.pin === requested);
     const pinAt = (position: number) => {
         const archive = model?.archives[position];
         if (archive) go ({ archive: archive.name });
@@ -184,13 +188,13 @@ function Browser ({ route, destination, source, sources, config }: {
             {error && <Notice>{error}</Notice>}
             {model && !model.archives.length && <div class="panel"><Empty>This destination has no backups yet.</Empty></div>}
             {model && model.archives.length > 0 && pinPosition !== undefined &&
-                <Tree model={model} route={route} hideMissing={hideMissing} pin={pinPosition} onPin={pinAt} destination={destination} config={config} />}
+                <Tree model={model} route={route} hideMissing={hideMissing} pin={pinPosition} onPin={pinAt} ready={ready} destination={destination} config={config} />}
         </div>
     );
 }
 
-function Tree ({ model, route, hideMissing, pin, onPin, destination, config }: {
-    model: RestoreModel; route: RestoreRoute; hideMissing: boolean; pin: number; onPin: (position: number) => void; destination: string; config: ClientConfig;
+function Tree ({ model, route, hideMissing, pin, onPin, ready, destination, config }: {
+    model: RestoreModel; route: RestoreRoute; hideMissing: boolean; pin: number; onPin: (position: number) => void; ready: boolean; destination: string; config: ClientConfig;
 }) {
     const body = useRef<HTMLDivElement> (null);
     const [scroll, setScroll] = useState ({ top: 0, height: 0 });
@@ -277,7 +281,7 @@ function Tree ({ model, route, hideMissing, pin, onPin, destination, config }: {
                 <span>Modified</span>
                 <span class="timeline"><Ruler archives={model.archives} pin={pin} onPin={onPin} /></span>
             </div>
-            <div class="tbody" ref={body} aria-busy={model.busy}>
+            <div class="tbody" ref={body} aria-busy={!ready}>
                 {model.error && <Notice action={<button type="button" class="btn s" onClick={() => { model.error = undefined; void model.rebuild (model.mode, model.pin); }}>Reload</button>}>{model.error}</Notice>}
                 {model.notice && <Notice tone="info">{model.notice}</Notice>}
                 {!base && !model.busy && model.missing && <Empty>This folder is not in {model.mode === 'one' ? 'this backup' : 'any backup'}. <a href={formatRoute ({ ...route, path: '' })}>Show the top folder</a></Empty>}
@@ -286,7 +290,7 @@ function Tree ({ model, route, hideMissing, pin, onPin, destination, config }: {
                 {rows.slice (first, last).map ((item, index) => row (item, first + index))}
                 <div style={{ height: String ((rows.length - last) * ROW_HEIGHT) + 'px' }} />
             </div>
-            <Tray model={model} destination={destination} config={config} onPin={index => { const position = model.position (index); if (position !== undefined) onPin (position); }} />
+            <Tray model={model} ready={ready} destination={destination} config={config} onPin={index => { const position = model.position (index); if (position !== undefined) onPin (position); }} />
         </div>
     );
 }
@@ -298,7 +302,8 @@ function describe (paths: readonly string[]): string {
     return names.slice (0, 2).join (', ') + ' and ' + String (names.length - 2) + ' more';
 }
 
-function Tray ({ model, destination, config, onPin }: { model: RestoreModel; destination: string; config: ClientConfig; onPin: (index: number) => void }) {
+/** `ready`: the tree and the selection belong to the backup and mode the route asks for. */
+function Tray ({ model, ready, destination, config, onPin }: { model: RestoreModel; ready: boolean; destination: string; config: ClientConfig; onPin: (index: number) => void }) {
     const store = useStore ();
     const now = useNow (5000);
     const [confirming, setConfirming] = useState (false);
@@ -324,7 +329,7 @@ function Tray ({ model, destination, config, onPin }: { model: RestoreModel; des
     const unavailable = (reason: unknown) => reason instanceof ApiError && reason.status === 404 ? 'this backup is no longer available. Reload the page.' : errorText (reason);
 
     const restore = async () => {
-        if (!archive) return;
+        if (!archive || !ready) return;
         if (large && !confirming) { setConfirming (true); return; }
         setConfirming (false);
         setRefused (undefined);
@@ -395,13 +400,13 @@ function Tray ({ model, destination, config, onPin }: { model: RestoreModel; des
             <div class="acts">
                 <button type="button" class="btn" onClick={() => { if (confirming) setConfirming (false); else model.clearSelection (); }}>{confirming ? 'Cancel' : 'Clear'}</button>
                 {downloads?.enabled && !confirming && (
-                    <button type="button" class="btn" disabled={!archive || downloading || tooLarge}
+                    <button type="button" class="btn" disabled={!archive || !ready || downloading || tooLarge}
                         title={tooLarge && maxBytes !== null ? 'Downloads may be up to ' + bytes (maxBytes) + '; restore instead' : 'Save the selection as a tar file'}
                         onClick={() => { void download (); }}>{downloading ? 'Downloading…' : 'Download as .tar'}</button>
                 )}
-                <button type="button" class="btn primary" disabled={!archive || submitting} onClick={() => { void restore (); }}>{confirming ? 'Restore anyway' : 'Restore'}</button>
+                <button type="button" class="btn primary" disabled={!archive || !ready || submitting} onClick={() => { void restore (); }}>{confirming ? 'Restore anyway' : 'Restore'}</button>
             </div>
-            {refused && <Notice tone="warn" action={<button type="button" class="btn s" onClick={() => { void restore (); }}>Restore</button>}>Not downloaded: {refused}</Notice>}
+            {refused && <Notice tone="warn" action={<button type="button" class="btn s" disabled={!ready} onClick={() => { void restore (); }}>Restore</button>}>Not downloaded: {refused}</Notice>}
             {error && <Notice>{error}</Notice>}
         </div>
     );

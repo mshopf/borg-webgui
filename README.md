@@ -209,7 +209,8 @@ them again and keeps the pinned backup and the ticked entries where they still e
 The tray at the bottom summarises the selection with upper bounds for the number of
 files and their size. In all-versions mode, **from** lists the backups that hold all
 selected entries; consecutive backups in which nothing selected changed form one
-choice, and you have to choose one. In one-backup mode the pinned backup is used.
+choice, and you have to choose one. In one-backup mode the pinned backup is used;
+**Restore** and **Download as .tar** wait until its tree is loaded.
 Large restores (see `client_config`) ask for confirmation. After **Restore**, the tray
 follows the restore job: why it waits, where it wrote the files, and a link to it in
 Jobs. **Download as .tar** (when the server allows downloads, see
