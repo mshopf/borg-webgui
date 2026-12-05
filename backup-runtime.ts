@@ -63,7 +63,7 @@ export interface EnqueueOptions {
     origin?: JobOrigin;
     /** Checks: read all data (`--verify-data`); default: the repository's setting. */
     verifyData?: boolean;
-    /** Scheduled slot (ISO time) this run claims. */
+    /** Scheduled slot (ISO time) this run claims, under `slotKey`, together with its insertion. */
     slot?: string;
     requestedBy?: string;
     message?: string;
@@ -108,6 +108,8 @@ const OUTCOME: Record<JobKind, [string, string, string]> = {
 };
 
 function conflict (message: string): Error { return Object.assign (Error (message), { status: 409 }); }
+/** Under which name a scheduled slot of a job is claimed: the destination for its runs, `KIND:ID` for maintenance (each action on its own). */
+export function slotKey (kind: JobKind, id: string): string { return DESTINATION_KINDS.includes (kind) ? id : kind + ':' + id; }
 /** Progress of one running create: sent at most once per interval (the latest value), saved now and then. */
 interface LiveProgress { progress: BackupProgress; sentAt: number; savedAt: number; timer?: ReturnType<typeof setTimeout>; saveTimer?: ReturnType<typeof setTimeout> }
 
@@ -229,7 +231,7 @@ export class BackupService {
                 throw conflict (kind === 'initialize' ? 'This repository is already being initialized' : kind === 'check' ? 'This repository is already being checked'
                     : kind === 'compact' ? 'This repository is already being compacted' : 'This destination is already queued or running');
             }
-            if (slot && !this.state.claimSlot (id, slot, origin === 'catch-up' ? 'caught-up' : 'queued', job.id)) throw conflict ('Scheduled time already claimed');
+            if (slot && !this.state.claimSlot (slotKey (kind, id), slot, origin === 'catch-up' ? 'caught-up' : 'queued', job.id)) throw conflict ('Scheduled time already claimed');
             // Archive names have second precision; retain uniqueness for rapid manual runs.
             const last = kind === 'backup' ? this.state.lastArchive (id) : undefined;
             if (last && job.archive && last >= job.archive) {
@@ -252,13 +254,17 @@ export class BackupService {
             let timer: ReturnType<typeof setTimeout> | undefined;
             const cleanup = { removed: [] as string[], missing: 0 };
             const finish = (state: JobState, message: string, exitCode?: number) => {
-                const finished = this.state.updateJob (job.id, current => {
-                    Object.assign (current, { state, message, exitCode, finishedAt: this.now ().toISOString (), statistics });
-                    if (kind === 'cleanup') current.details = { ...cleanup };
-                    // Progress only describes a running create; the statistics replace it.
-                    delete current.waitingSince; delete current.retryAt; delete current.progress;
+                // A check and its repository's result are saved together, or neither.
+                const finished = this.state.transaction (() => {
+                    const saved = this.state.updateJob (job.id, current => {
+                        Object.assign (current, { state, message, exitCode, finishedAt: this.now ().toISOString (), statistics });
+                        if (kind === 'cleanup') current.details = { ...cleanup };
+                        // Progress only describes a running create; the statistics replace it.
+                        delete current.waitingSince; delete current.retryAt; delete current.progress;
+                    });
+                    if (kind === 'check' && repository && saved) this.state.recordCheck (repository.id, repository.location, saved);
+                    return saved;
                 });
-                if (kind === 'check' && repository && finished && (state === 'done' || state === 'error')) this.recordCheck (repository.id, repository.location, finished);
                 if (kind === 'cleanup' && finished && state !== 'cancelled') {
                     this.state.audit ('system', 'restore.cleanup', id, { job: job.id, removed: cleanup.removed.length, folders: cleanup.removed.slice (0, 100), missing: cleanup.missing });
                 }
@@ -320,14 +326,6 @@ export class BackupService {
         // Observe persistence failures without allowing an unhandled background rejection.
         void work.catch ((error: unknown) => { console.error ('Backup service failure', error); });
         return view;
-    }
-    /** The latest check of a repository, as the scheduler and the overview see it. */
-    private recordCheck (id: string, location: string, job: Job): void {
-        try {
-            this.state.updateRepositoryStatus (id, location, status => {
-                Object.assign (status, { lastCheckAt: job.finishedAt, lastCheckQueuedAt: job.queuedAt, lastCheckResult: job.state === 'done' ? 'ok' : 'failed', lastCheckJob: job.id });
-            });
-        } catch (error) { console.error ('Cannot record the repository check', error); }
     }
     private recordSize (id: string, location: string, bytes: number): void {
         try {

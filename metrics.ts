@@ -94,7 +94,7 @@ export function metricsRoutes ({ access, config, maintenance, state, store, cloc
             metrics.family (repository + 'size_bytes', 'Deduplicated size of all archives, as reported by the last backup.');
             metrics.family (repository + 'free_bytes', 'Free space of the file system of a local repository.');
             metrics.family (repository + 'last_check_timestamp_seconds', 'End of the last check.');
-            metrics.family (repository + 'last_check_result', 'Result of the last check: 0 passed, 2 failed or found problems.');
+            metrics.family (repository + 'last_check_result', 'Result of the last check: 0 passed, 2 failed, found problems, timed out or was interrupted.');
             for (const item of document.repositories) {
                 const labels = { repository: item.id };
                 const { status, space } = maintenance.health (item, now);

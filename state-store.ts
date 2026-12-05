@@ -63,7 +63,10 @@ export const repositoryStatusSchema = z.strictObject ({
     /** Deduplicated, compressed size of all archives (`cache.stats.unique_csize`). */
     sizeBytes: count.optional (), sizeAt: z.string ().optional (),
     lastCheckAt: z.string ().optional (), lastCheckQueuedAt: z.string ().optional (),
-    lastCheckResult: z.enum (['ok', 'failed']).optional (), lastCheckJob: z.string ().optional (),
+    /** When the last check's Borg check started (its `check` stage); the cadence of scheduled checks counts from here. */
+    lastCheckStartedAt: z.string ().optional (),
+    /** `incomplete`: the last check timed out or was interrupted, which needs attention like a failure. */
+    lastCheckResult: z.enum (['ok', 'failed', 'incomplete']).optional (), lastCheckJob: z.string ().optional (),
     /** When scheduled checks were first seen enabled; the reference for "overdue" before the first check. */
     checkingSince: z.string ().optional ()
 });
@@ -148,6 +151,8 @@ export interface JobQuery {
 export function activeJob (job: Pick<Job, 'state'>): boolean {
     return activeStates.includes (job.state);
 }
+/** A job that ran into its time limit (recorded as cancelled, but not by a user). */
+export function timedOut (job: Pick<Job, 'state' | 'message'>): boolean { return job.state === 'cancelled' && job.message.startsWith ('Timed out'); }
 
 /** Version 1 of `var/backup-state.json`, imported once. */
 const legacyRunSchema = z.strictObject ({
@@ -561,6 +566,18 @@ export class StateStore {
         const row = this.statements.getRepositoryStatus.get (id);
         if (row?.location !== location || typeof row.status !== 'string') return {};
         return repositoryStatusSchema.parse (JSON.parse (row.status));
+    }
+    /**
+     * Records a finished check of the repository at `location`: passed, failed, or incomplete (timed out,
+     * interrupted). A check a user cancelled says nothing.
+     */
+    recordCheck (id: string, location: string, job: Job): void {
+        const result = job.state === 'done' ? 'ok' : job.state === 'error' ? 'failed' : job.state === 'interrupted' || timedOut (job) ? 'incomplete' : undefined;
+        if (result === undefined) return;
+        const started = job.stages?.find (stage => stage.name === 'check')?.startedAt ?? job.startedAt ?? job.queuedAt;
+        this.updateRepositoryStatus (id, location, status => {
+            Object.assign (status, { lastCheckAt: job.finishedAt, lastCheckQueuedAt: job.queuedAt, lastCheckStartedAt: started, lastCheckResult: result, lastCheckJob: job.id });
+        });
     }
     updateRepositoryStatus (id: string, location: string, change: (status: RepositoryStatus) => void): RepositoryStatus {
         return this.transaction (() => {

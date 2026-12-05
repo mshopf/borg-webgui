@@ -123,8 +123,10 @@ export class Notifier {
             const subject = { type: 'repository' as const, id: repository.id, name };
             const health = this.maintenance.health (repository, now);
             const { status, space } = health;
-            watch (subject, 'check-failed', health.checkFailed ? { level: 'error', title: name + ': check failed', recovery: name + ': check passed again',
-                detail: 'Checked ' + String (status.lastCheckAt) + '; see the log', ...status.lastCheckJob ? { jobId: status.lastCheckJob } : {} } : undefined);
+            const incomplete = status.lastCheckResult === 'incomplete';
+            watch (subject, 'check-failed', health.checkFailed ? { level: 'error', title: name + (incomplete ? ': check did not complete' : ': check failed'),
+                recovery: name + ': check passed again', detail: (incomplete ? 'Timed out or interrupted ' : 'Checked ') + String (status.lastCheckAt) + '; see the log',
+                ...status.lastCheckJob ? { jobId: status.lastCheckJob } : {} } : undefined);
             if (repository.maintenance.checkEveryDays > 0) {
                 watch (subject, 'check-overdue', health.checkOverdue ? { level: 'warning', title: name + ': check overdue', recovery: name + ': check no longer overdue',
                     detail: 'Checked every ' + String (repository.maintenance.checkEveryDays) + ' days; ' + (status.lastCheckAt ? 'last check ' + status.lastCheckAt : 'never checked') } : undefined);

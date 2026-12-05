@@ -148,7 +148,8 @@ test ('a check that found problems or failed is recorded as failed; checks run b
     const finished = state.job (check.id);
     assert.deepEqual ([finished.state, finished.message, finished.exitCode], ['error', 'Repository check found problems; see log', 1]);
     assert.equal (state.job (backup.id).state, 'running');
-    assert.deepEqual (state.repositoryStatus ('plain', '/repo/plain'), { lastCheckAt: finished.finishedAt, lastCheckQueuedAt: finished.queuedAt, lastCheckResult: 'failed', lastCheckJob: check.id });
+    assert.deepEqual (state.repositoryStatus ('plain', '/repo/plain'), { lastCheckAt: finished.finishedAt, lastCheckQueuedAt: finished.queuedAt, lastCheckStartedAt: finished.startedAt,
+        lastCheckResult: 'failed', lastCheckJob: check.id });
     // Status belongs to the location: another repository at a new location starts without it.
     assert.deepEqual (state.repositoryStatus ('plain', '/repo/elsewhere'), {});
     release ();
@@ -171,8 +172,9 @@ test ('free space of local repositories, overdue and failed checks, and unexport
     assert.equal (health ('weekly', '2026-12-09T12:00:01Z').checkOverdue, true);
     assert.equal (health ('remote', '2026-12-03T12:00:01Z').checkOverdue, true);
     assert.equal (health ('plain', '2027-12-01T12:00:00Z').checkOverdue, false);
-    // An active check is not overdue; a failed one needs attention until a check passes.
-    state.putJob ({ id: randomUUID (), kind: 'check', target: 'remote', origin: 'manual', state: 'running', queuedAt: '2026-12-03T12:00:00.000Z', message: 'Running' });
+    // A running check is not overdue; a failed one needs attention until a check passes.
+    state.putJob ({ id: randomUUID (), kind: 'check', target: 'remote', origin: 'manual', state: 'running', queuedAt: '2026-12-03T12:00:00.000Z', message: 'Running',
+        stages: [{ name: 'check', startedAt: '2026-12-03T12:00:00.000Z' }] });
     assert.equal (health ('remote', '2026-12-03T12:00:01Z').checkOverdue, false);
     state.updateRepositoryStatus ('weekly', '/repo/weekly', status => { Object.assign (status, { lastCheckAt: '2026-12-08T06:00:00.000Z', lastCheckResult: 'failed' }); });
     assert.deepEqual ([health ('weekly', '2026-12-09T12:00:01Z').checkFailed, health ('weekly', '2026-12-09T12:00:01Z').checkOverdue], [true, false]);

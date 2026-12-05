@@ -149,7 +149,9 @@ function repositoryAttention (document: ManagementDocument, health: Map<string, 
             items.push ({ level: 'error', kind: 'failed', message: label + ': the last compaction failed', detail: compaction.message, target: { ...target, jobId: compaction.id }, actions: ['log'] });
         }
         if (state.checkFailed) {
-            items.push ({ level: 'error', kind: 'check-failed', message: label + ': the last check failed', detail: 'Checked ' + String (status.lastCheckAt) + '; see the log',
+            const incomplete = status.lastCheckResult === 'incomplete';
+            items.push ({ level: 'error', kind: 'check-failed', message: label + (incomplete ? ': the last check did not complete' : ': the last check failed'),
+                detail: (incomplete ? 'Timed out or interrupted ' : 'Checked ') + String (status.lastCheckAt) + '; see the log',
                 target: status.lastCheckJob ? { ...target, jobId: status.lastCheckJob } : target, actions: ['check', 'log'] });
         }
         if (state.checkOverdue) {

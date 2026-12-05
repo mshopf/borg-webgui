@@ -19,15 +19,20 @@ async function sandbox (t, sources = [{ id: 'web', name: 'Web', origin: { type: 
     const dir = await fs.mkdtemp (path.join (os.tmpdir (), 'borg-schedule-'));
     const cwd = process.cwd ();
     process.chdir (dir);
-    t.after (async () => { process.chdir (cwd); await fs.rm (dir, { recursive: true, force: true }); });
+    // Services stop before the database closes.
+    const cleanups = [];
+    t.after (async () => {
+        for (const cleanup of cleanups.reverse ()) await cleanup ();
+        process.chdir (cwd); await fs.rm (dir, { recursive: true, force: true });
+    });
     const store = await ManagementStore.open (path.join (dir, 'etc'));
     await store.update (draft => {
         draft.repositories.push ({ id: 'repo', name: 'Repository', location: '/backup/repo' }, { id: 'other', name: 'Other', location: '/backup/other' });
         draft.sources.push (...sources);
     });
     const state = await StateStore.open (path.join (dir, 'var'));
-    t.after (() => state.close ());
-    return { dir, store, state };
+    cleanups.push (() => { state.close (); });
+    return { dir, store, state, defer: cleanup => { cleanups.push (cleanup); } };
 }
 const jobsOf = (state, target) => state.jobs ({ kinds: ['backup', 'index'], targets: [target], limit: 500 });
 
@@ -35,7 +40,7 @@ test ('time zones the scheduler cannot use are rejected; a destination that fail
     // Intl accepts an offset with a minus sign (U+2212); Temporal does not.
     assert.equal (scheduleSchema.safeParse ({ timezone: '−01:00' }).success, false);
     assert.equal (scheduleSchema.safeParse ({ timezone: '-01:00' }).success, true);
-    const { store, state } = await sandbox (t, [{ id: 'web', name: 'Web', origin: { type: 'local' }, paths: ['/srv'], destinations: [destination ('bad'), destination ('good', { repository: 'other' })] }]);
+    const { store, state, defer } = await sandbox (t, [{ id: 'web', name: 'Web', origin: { type: 'local' }, paths: ['/srv'], destinations: [destination ('bad'), destination ('good', { repository: 'other' })] }]);
     // A document written before the stricter check.
     const snapshot = store.snapshot.bind (store);
     t.mock.method (store, 'snapshot', () => {
@@ -46,7 +51,7 @@ test ('time zones the scheduler cannot use are rejected; a destination that fail
     const logged = [];
     t.mock.method (console, 'error', (...args) => { logged.push (args.join (' ')); });
     const service = new BackupService (store, state, async () => 0);
-    t.after (() => service.stop ());
+    defer (() => service.stop ());
     service.tick (new Date ('2026-12-04T02:59:50Z'));
     service.tick (new Date ('2026-12-04T03:00:05Z'));
     service.tick (new Date ('2026-12-04T03:00:15Z'));
@@ -57,9 +62,9 @@ test ('time zones the scheduler cannot use are rejected; a destination that fail
 });
 
 test ('after the clock went back, later downtime is detected again', async t => {
-    const { store, state } = await sandbox (t);
+    const { store, state, defer } = await sandbox (t);
     const service = new BackupService (store, state, async () => 0);
-    t.after (() => service.stop ());
+    defer (() => service.stop ());
     t.mock.method (console, 'log', () => {});
     service.tick (new Date ('2026-12-10T10:00:00Z'));
     // The clock is set back six days, then the server is down for two days.
@@ -70,9 +75,9 @@ test ('after the clock went back, later downtime is detected again', async t => 
 });
 
 test ('slots of an earlier schedule are never reported as missed under a new one', async t => {
-    const { store, state } = await sandbox (t);
+    const { store, state, defer } = await sandbox (t);
     const service = new BackupService (store, state, async () => 0);
-    t.after (() => service.stop ());
+    defer (() => service.stop ());
     service.tick (new Date ('2026-12-04T10:00:00Z'));
     service.tick (new Date ('2026-12-04T10:00:10Z'));
     // During a pause of the scheduler (a suspended machine), the schedule moves to 11:00.
@@ -85,10 +90,10 @@ test ('slots of an earlier schedule are never reported as missed under a new one
 });
 
 test ('an external destination without a restore index has no next run and is never stale', async t => {
-    const { store, state } = await sandbox (t, [{ id: 'legacy', name: 'Legacy', origin: { type: 'external' }, paths: [],
+    const { store, state, defer } = await sandbox (t, [{ id: 'legacy', name: 'Legacy', origin: { type: 'external' }, paths: [],
         destinations: [{ id: 'legacy', name: 'Legacy', repository: 'repo', enabled: true, index: false }] }]);
     const service = new BackupService (store, state, async () => 0);
-    t.after (() => service.stop ());
+    defer (() => service.stop ());
     service.tick (new Date ('2026-11-01T00:00:00Z'));
     service.tick (new Date ('2026-12-04T10:00:00Z'));
     assert.deepEqual (service.nextRuns (new Date ('2026-12-04T10:00:00Z')), { legacy: null });
@@ -103,7 +108,7 @@ async function until (predicate, what) {
 }
 
 test ('jobs ended by a server shutdown are interrupted, not cancelled', async t => {
-    const { store, state } = await sandbox (t, [{ id: 'web', name: 'Web', origin: { type: 'local' }, paths: ['/srv'], destinations: [destination ('web'), destination ('mail', { repository: 'other' })] }]);
+    const { store, state, defer } = await sandbox (t, [{ id: 'web', name: 'Web', origin: { type: 'local' }, paths: ['/srv'], destinations: [destination ('web'), destination ('mail', { repository: 'other' })] }]);
     const service = new BackupService (store, state, (_plan, _run, signal) => new Promise (resolve => { signal.addEventListener ('abort', () => { resolve (2); }); }));
     const running = service.enqueue ('web');
     const queued = service.enqueue ('mail');
@@ -115,7 +120,7 @@ test ('jobs ended by a server shutdown are interrupted, not cancelled', async t 
 });
 
 test ('a single early progress sample reaches the job row even when Borg stalls afterwards', async t => {
-    const { store, state } = await sandbox (t);
+    const { store, state, defer } = await sandbox (t);
     let release;
     const stalled = new Promise (resolve => { release = resolve; });
     const service = new BackupService (store, state, async (_plan, _run, _signal, context) => {
@@ -123,8 +128,128 @@ test ('a single early progress sample reaches the job row even when Borg stalls 
         await stalled;
         return 0;
     }, { progressSaveMs: 50 });
-    t.after (async () => { release (); await service.stop (); });
+    defer (async () => { release (); await service.stop (); });
     const job = service.enqueue ('web');
     await until (() => state.job (job.id).progress !== undefined, 'the saved progress');
     assert.equal (state.job (job.id).progress.files, 3);
+});
+
+const { Maintenance, checkDue } = require ('../dist/maintenance');
+/** Maintenance for a sandbox, its repository `repo` checked every `days` days; the maintenance time is 05:00 UTC. */
+function maintenanceOf (store, state, service, extra = {}) {
+    return new Maintenance (store, state, service, { config: () => ({ maintenance_time: '05:00', low_disk_percent: 10 }), timezone: 'UTC', statfs: async () => { throw Error ('none'); }, ...extra });
+}
+const checked = async (store, days = 1) => { await store.update (draft => { draft.repositories[0].maintenance.checkEveryDays = days; }); };
+
+test ('a check and its repository result are saved together, or neither', async t => {
+    const { store, state, defer } = await sandbox (t);
+    const { DatabaseSync } = require ('node:sqlite');
+    const service = new BackupService (store, state, async () => 0);
+    defer (() => service.stop ());
+    // Writing the repository status fails.
+    const db = new DatabaseSync (path.join (process.cwd (), 'var/state.db'));
+    t.after (() => db.close ());
+    db.exec (`CREATE TRIGGER fail_status BEFORE INSERT ON repository_status BEGIN SELECT RAISE (ABORT, 'disk full'); END`);
+    t.mock.method (console, 'error', () => {});
+    const job = service.enqueue ('repo', 'check');
+    await service.idle ();
+    assert.notEqual (state.job (job.id).state, 'done');
+    assert.equal (state.repositoryStatus ('repo', '/backup/repo').lastCheckJob, undefined);
+    db.exec ('DROP TRIGGER fail_status');
+    const second = service.enqueue ('other', 'check');
+    await service.idle ();
+    assert.deepEqual ([state.job (second.id).state, state.repositoryStatus ('other', '/backup/other').lastCheckJob], ['done', second.id]);
+});
+
+test ('a check that timed out or was interrupted leaves the repository not ok until a check passes', async t => {
+    const { store, state, defer } = await sandbox (t);
+    let mode = 'hang';
+    const service = new BackupService (store, state, async (_plan, _run, signal, context) => {
+        context.started ();
+        context.stage ({ name: 'check', at: new Date ().toISOString () });
+        if (mode === 'pass') return 0;
+        await new Promise (resolve => { signal.addEventListener ('abort', resolve); });
+        return 2;
+    // Checks have a fixed limit of 10080 minutes: 50 ms here.
+    }, { minuteMs: 0.005 });
+    const maintenance = maintenanceOf (store, state, service);
+    const timedOut = service.enqueue ('repo', 'check');
+    await service.idle ();
+    assert.match (state.job (timedOut.id).message, /^Timed out/);
+    let health = maintenance.health (store.snapshot ().repositories[0]);
+    assert.deepEqual ([health.status.lastCheckResult, health.checkFailed], ['incomplete', true]);
+    mode = 'pass';
+    service.enqueue ('repo', 'check');
+    await service.idle ();
+    health = maintenance.health (store.snapshot ().repositories[0]);
+    assert.deepEqual ([health.status.lastCheckResult, health.checkFailed], ['ok', false]);
+    // A shutdown during a check.
+    mode = 'hang';
+    const stopped = service.enqueue ('repo', 'check');
+    for (let i = 0; i < 200 && state.job (stopped.id).state !== 'running'; i++) await delay (5);
+    await service.stop ();
+    assert.equal (state.repositoryStatus ('repo', '/backup/repo').lastCheckResult, 'incomplete');
+    // A crash during a check: the job becomes interrupted at the next start, and maintenance records it.
+    await checked (store, 0);
+    state.putJob ({ ...state.job (stopped.id), id: 'crashed', state: 'running', queuedAt: new Date (Date.now () + 1000).toISOString (), finishedAt: undefined });
+    state.updateRepositoryStatus ('repo', '/backup/repo', status => { status.lastCheckResult = 'ok'; });
+    state.close ();
+    const reopened = await StateStore.open (path.join (process.cwd (), 'var'));
+    defer (() => { reopened.close (); });
+    maintenanceOf (store, reopened, new BackupService (store, reopened, async () => 0)).tick (new Date ('2026-12-04T10:00:00Z'));
+    assert.deepEqual ([reopened.repositoryStatus ('repo', '/backup/repo').lastCheckResult, reopened.repositoryStatus ('repo', '/backup/repo').lastCheckJob], ['incomplete', 'crashed']);
+});
+
+test ('each maintenance action claims its slot with its job, so a failed insert is tried again in the same slot', async t => {
+    const { store, state, defer } = await sandbox (t);
+    await checked (store);
+    const service = new BackupService (store, state, async () => 0);
+    defer (() => service.stop ());
+    const maintenance = maintenanceOf (store, state, service);
+    const enqueue = service.enqueue.bind (service);
+    let failures = 1;
+    t.mock.method (service, 'enqueue', (...args) => {
+        if (failures-- > 0) throw Error ('database is locked');
+        return enqueue (...args);
+    });
+    t.mock.method (console, 'error', () => {});
+    maintenance.tick (new Date ('2026-12-04T05:00:05Z'));
+    assert.equal (state.jobs ({ kinds: ['check'], limit: 10 }).length, 0);
+    maintenance.tick (new Date ('2026-12-04T05:00:15Z'));
+    maintenance.tick (new Date ('2026-12-04T05:00:25Z'));
+    await service.idle ();
+    const checks = state.jobs ({ kinds: ['check'], limit: 10 });
+    assert.deepEqual (checks.map (job => [job.target, job.slot]), [['repo', '2026-12-04T05:00:00.000Z']]);
+    assert.equal (state.slotOutcome ('check:repo', '2026-12-04T05:00:00.000Z'), 'queued');
+});
+
+test ('a queued or waiting check keeps an overdue check overdue; its cadence counts from when Borg check started', async t => {
+    const { store, state, defer } = await sandbox (t);
+    await checked (store, 7);
+    let release;
+    const gate = new Promise (resolve => { release = resolve; });
+    let started;
+    const running = new Promise (resolve => { started = resolve; });
+    const service = new BackupService (store, state, async (_plan, _run, _signal, context) => {
+        await gate;
+        context.stage ({ name: 'check', at: '2026-12-10T08:00:00.000Z' });
+        started ();
+        await new Promise (resolve => { setTimeout (resolve, 50); });
+        return 0;
+    });
+    defer (async () => { release (); await service.stop (); });
+    const maintenance = maintenanceOf (store, state, service);
+    state.updateRepositoryStatus ('repo', '/backup/repo', status => { Object.assign (status, { lastCheckAt: '2026-11-01T06:00:00.000Z', lastCheckResult: 'ok' }); });
+    const repository = () => store.snapshot ().repositories[0];
+    const job = service.enqueue ('repo', 'check', { now: new Date ('2026-12-01T05:00:00Z') });
+    assert.equal (maintenance.health (repository (), new Date ('2026-12-10T08:00:00Z')).checkOverdue, true);
+    release ();
+    await running;
+    assert.equal (maintenance.health (repository (), new Date ('2026-12-10T08:00:00Z')).checkOverdue, false);
+    await service.idle ();
+    // Queued December 1st, but Borg check started December 10th: the next check is due December 17th.
+    const status = state.repositoryStatus ('repo', '/backup/repo');
+    assert.deepEqual ([status.lastCheckJob, status.lastCheckStartedAt], [job.id, '2026-12-10T08:00:00.000Z']);
+    assert.equal (checkDue (repository (), status, new Date ('2026-12-16T05:00:00Z'), 'UTC'), false);
+    assert.equal (checkDue (repository (), status, new Date ('2026-12-17T05:00:00Z'), 'UTC'), true);
 });

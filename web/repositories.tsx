@@ -20,7 +20,7 @@ function activeCheck (jobs: Iterable<Job>, repository: string): Job | undefined 
     return undefined;
 }
 const lower = (text: string) => text.charAt (0).toLowerCase () + text.slice (1);
-/** When the repository was last checked: plain when fine, a warning when overdue, a failure when the check failed. */
+/** When the repository was last checked: plain when fine, a warning when overdue, a failure when the check failed or did not complete. */
 export function LastCheck ({ repository, overdue, now }: { repository?: OverviewRepository; overdue: boolean; now: number }) {
     const store = useStore ();
     if (repository && activeCheck (store.jobs.values (), repository.id)) return <StatusLabel tone="run">Checking</StatusLabel>;
@@ -28,6 +28,7 @@ export function LastCheck ({ repository, overdue, now }: { repository?: Overview
     if (!at) return overdue ? <StatusLabel tone="warn">Never</StatusLabel> : <span class="faint">Never</span>;
     const date = new Date (at), text = ago (date, new Date (now));
     if (repository.lastCheckResult === 'failed') return <StatusLabel tone="fail" title={dateTime (date)}>Failed {lower (text)}</StatusLabel>;
+    if (repository.lastCheckResult === 'incomplete') return <StatusLabel tone="fail" title={dateTime (date)}>Incomplete {lower (text)}</StatusLabel>;
     return overdue ? <StatusLabel tone="warn" title={dateTime (date)}>{text}</StatusLabel> : <span title={dateTime (date)}>{text}</span>;
 }
 /** Free space of a local repository's file system, with a bar of the used part. */

@@ -229,4 +229,10 @@ test ('repositories: maintenance, Run check, Export key, and checks or disk spac
     assert.equal (row.querySelector ('.st.warn').textContent, '6 days ago');
     assert.equal (row.querySelector ('.disk').className, 'disk low');
     assert.equal (row.querySelector ('.disk').title, '2.9 TB of 12.6 TB free');
+    // A check that timed out or was interrupted shows like a failed one.
+    state.repositories = [{ ...local (), lock: { holders: [], waiting: [] }, lastCheckResult: 'incomplete' }];
+    EventSource.instances[0].emit ('job', { kind: 'check', job: { id: 'chk-3', kind: 'check', repositoryId: 'local', state: 'interrupted', queuedAt: new Date ().toISOString (), origin: 'manual', message: 'Stopped' } });
+    await new Promise (resolve => { setTimeout (resolve, 1100); });
+    await settle ();
+    assert.equal (panel (0).querySelector ('tbody tr .st.fail').textContent, 'Incomplete 6 days ago');
 });

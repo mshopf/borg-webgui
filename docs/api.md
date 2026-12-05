@@ -96,7 +96,7 @@ and `*` to levels, e.g. `{ "*": "browse", "fileserver": "restore" }`.
     "id", "name", "location", "credential",   // credential ID or null
     "hasPassphrase": true, "borgId": "5d17…", // borgId null until a backup reported it
     "maintenance": { "compact": "never", "checkEveryDays": 0, "verifyData": false }, "keyExportedAt": null,
-    "lastCheckAt": "2026-12-01T05:42:10.000Z", "lastCheckResult": "ok",   // "ok" | "failed" | null (never checked)
+    "lastCheckAt": "2026-12-01T05:42:10.000Z", "lastCheckResult": "ok",   // "ok" | "failed" | "incomplete" (timed out, interrupted) | null (never checked)
     "lastCheckJob": "…",                      // the job of the last check, or null
     "sizeBytes": 812345678901, "sizeAt": "…", // deduplicated size of all archives, from the last backup's `borg create --json`; null before
     "freeBytes": 1234567890, "totalBytes": 4000000000000, "spaceAt": "…",   // local repositories: their file system, read every 10 minutes; else null
@@ -119,9 +119,9 @@ hours (`settings.notifications.staleHours`, else `stale_hours` of `server.json`,
 Attention items for administrators only: `failed` (error, target `{ sourceId, jobId }`)
 when the last cleanup of a source's restore folders failed; of repositories: `failed`
 (error) when the last compaction failed; `check-failed` (error) when
-the last check failed or found problems; `check-overdue` when `checkEveryDays` passed by
-more than a day since the last check (or since checks were enabled) and no check is
-active; `low-disk` when a local repository's file system has less than
+the last check failed, found problems, timed out or was interrupted; `check-overdue` when
+`checkEveryDays` passed by more than a day since the last check (or since checks were
+enabled) and no check is running (a queued or waiting check does not count); `low-disk` when a local repository's file system has less than
 `low_disk_percent` (`server.json`, default 10) free; `key-not-exported` when the
 repository's credential has a passphrase and its key was never exported.
 
@@ -437,8 +437,8 @@ message), evaluated after every finished job and every minute:
 | `stale` | destination | enabled, and no success for the stale hours | a success |
 | `failed` | repository | its last compaction failed | a compaction succeeds |
 | `failed` | source (with `keepDays`) | its last cleanup of restore folders failed | a cleanup succeeds |
-| `check-failed` | repository | its last check failed or found problems | a check passes |
-| `check-overdue` | repository | as the attention item | a check starts |
+| `check-failed` | repository | its last check failed, found problems, timed out or was interrupted | a check passes |
+| `check-overdue` | repository | as the attention item | a check's `borg check` starts |
 | `low-disk` | repository | as the attention item | enough free space |
 
 Each condition gets at most one message an hour; a change within that hour is sent when
@@ -481,7 +481,7 @@ text format 0.0.4, all gauges; samples without a value are left out:
 | `borg_webgui_repository_size_bytes` | `repository` | deduplicated size of all archives |
 | `borg_webgui_repository_free_bytes` | `repository` | free space (local repositories) |
 | `borg_webgui_repository_last_check_timestamp_seconds` | `repository` | end of the last check |
-| `borg_webgui_repository_last_check_result` | `repository` | 0 passed, 2 failed or found problems |
+| `borg_webgui_repository_last_check_result` | `repository` | 0 passed, 2 failed, found problems, timed out or was interrupted |
 | `borg_webgui_jobs_running`, `borg_webgui_jobs_waiting` | – | jobs running; queued or waiting for their repository |
 
 ### Exclusion preview

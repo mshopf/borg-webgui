@@ -243,17 +243,22 @@ Repository jobs run at the **maintenance time**, `maintenance_time` in `server.j
 They run one at a time, beside backups, and wait for the repository like any other job
 (an exclusive lock, so a backup into the same repository waits for them and vice versa).
 A maintenance time missed while the server was not running is not caught up; the jobs
-run at the next one.
+run at the next one. Each job claims the maintenance time together with its insertion
+(per repository and action, or per source for cleanups), so one that could not be queued
+is tried again within that minute, and none runs twice.
 
 - **Checks**: with `maintenance.checkEveryDays` (0 = off), `borg check` runs once that
-  many calendar days passed since the last check started; `verifyData` adds
+  many calendar days passed since the last check's `borg check` started (not since it was
+  queued, as it may have waited for the repository); `verifyData` adds
   `--verify-data` (reads and decrypts every chunk: slow, but it finds corrupted data).
   Borg reports problems it found with exit code 1; such a check fails ("Repository check
   found problems; see log"). **Run check** (`POST /api/admin/repositories/ID/check`) starts
   one now (in the repository's editor, or from the overview's attention list). The result
   is recorded per repository (`lastCheckAt`, `lastCheckResult` in the overview, **Last
-  check** in Repositories) and counts as the last check for the schedule. Checks time out after 7
-  days.
+  check** in Repositories) and counts as the last check for the schedule; the job and the
+  result are saved together. Checks time out after 7 days. A check that timed out or was
+  interrupted (by a shutdown or a crash) leaves `lastCheckResult: "incomplete"`, which
+  needs attention like a failed check until a check passes.
 - **Compaction**: `maintenance.compact: "weekly"` runs `borg compact` at the maintenance
   time on Sundays.
 - **Size**: every backup records the repository's deduplicated size (`unique_csize` of
@@ -265,9 +270,10 @@ run at the next one.
   `repository.key-export`). For `repokey` repositories the key is still protected by the
   passphrase; keep both, separately.
 
-The overview shows administrators what needs attention: a failed check, a check overdue
-by more than a day (`checkEveryDays` + 1 days since the last check, or since checks were
-enabled), less than `low_disk_percent` (`server.json`, default 10; 0 = off) free space,
+The overview shows administrators what needs attention: a failed or incomplete check, a
+check overdue by more than a day (`checkEveryDays` + 1 days since the last check, or since
+checks were enabled; it stays overdue until a check's `borg check` actually started, not
+while the check is queued or waiting), less than `low_disk_percent` (`server.json`, default 10; 0 = off) free space,
 and an encrypted repository (its credential has a passphrase) whose key was never
 exported. Changing a repository's location starts afresh: its recorded size, check
 result and key export belong to the old location.

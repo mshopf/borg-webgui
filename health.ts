@@ -2,13 +2,14 @@ import { DESTINATION_KINDS } from './backup-runtime';
 import { scheduled } from './destinations';
 import type { DestinationPlan } from './destinations';
 import type { ManagementDocument } from './management-schema';
+import { timedOut } from './state-store';
 import type { Job, JobKind, JobState, StateStore } from './state-store';
 import type { Config } from './types';
 
 /** States of jobs that ran (or were stopped); skipped slots never ran. */
 export const FINISHED: readonly JobState[] = ['done', 'warning', 'error', 'interrupted', 'cancelled'];
 
-export function timedOut (job: Job): boolean { return job.state === 'cancelled' && job.message.startsWith ('Timed out'); }
+export { timedOut };
 /** An error, an interruption by a server stop, or a timeout; a cancellation by a user is not a failure. */
 export function failed (job: Job): boolean { return job.state === 'error' || job.state === 'interrupted' || timedOut (job); }
 
