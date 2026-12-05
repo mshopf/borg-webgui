@@ -138,6 +138,8 @@ if (process.argv[1] === 'export-tar') { process.on('SIGTERM', () => setTimeout((
     await delay (100);
     await queue.stop ();
     assert.equal (state.activeJobs (['download']).length, 0);
+    // A shutdown is not a user's cancellation.
+    assert.deepEqual (state.jobs ({ kinds: ['download'], limit: 1 }).map (job => [job.state, job.message]), [['interrupted', 'Server stopped during this download']]);
     assert.deepEqual (locks.state (destination.repository.location).holders, []);
     await download;
 });

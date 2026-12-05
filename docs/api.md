@@ -226,7 +226,7 @@ compactions, restores, downloads and cleanups of restore folders are jobs:
 `skipped` jobs are scheduled slots that did not run: missed while the server was
 stopped, or skipped because the previous run was still active or the repository was
 still in use at the next slot. They have no log. `interrupted` jobs were active when
-the server stopped. A check whose Borg reports problems (exit code 1) ends as `error`
+the server stopped (ended by its shutdown, or found active at the next start). A check whose Borg reports problems (exit code 1) ends as `error`
 ("Repository check found problems; see log"). Scheduled checks, compactions and cleanups
 have `origin: "scheduled"`.
 

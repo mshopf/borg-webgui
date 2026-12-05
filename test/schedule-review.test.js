@@ -95,3 +95,36 @@ test ('an external destination without a restore index has no next run and is ne
     assert.equal (destinationHealth (destinationPlan (store.snapshot (), 'legacy'), state, new Date ('2026-12-04T10:00:00Z'), 36).stale, false);
     assert.deepEqual (jobsOf (state, 'legacy'), []);
 });
+
+const delay = ms => new Promise (resolve => { setTimeout (resolve, ms); });
+async function until (predicate, what) {
+    for (const deadline = Date.now () + 10000; Date.now () < deadline; await delay (5)) if (await predicate ()) return;
+    throw Error ('Timed out waiting for ' + what);
+}
+
+test ('jobs ended by a server shutdown are interrupted, not cancelled', async t => {
+    const { store, state } = await sandbox (t, [{ id: 'web', name: 'Web', origin: { type: 'local' }, paths: ['/srv'], destinations: [destination ('web'), destination ('mail', { repository: 'other' })] }]);
+    const service = new BackupService (store, state, (_plan, _run, signal) => new Promise (resolve => { signal.addEventListener ('abort', () => { resolve (2); }); }));
+    const running = service.enqueue ('web');
+    const queued = service.enqueue ('mail');
+    await until (() => state.job (running.id).state === 'running', 'the running backup');
+    await service.stop ();
+    const message = 'Server stopped before this run finished; inspect the repository before retrying';
+    assert.deepEqual ([running, queued].map (job => [state.job (job.id).state, state.job (job.id).message]), [['interrupted', message], ['interrupted', message]]);
+    assert.equal (destinationHealth (destinationPlan (store.snapshot (), 'web'), state, new Date (), 36).failed?.id, running.id);
+});
+
+test ('a single early progress sample reaches the job row even when Borg stalls afterwards', async t => {
+    const { store, state } = await sandbox (t);
+    let release;
+    const stalled = new Promise (resolve => { release = resolve; });
+    const service = new BackupService (store, state, async (_plan, _run, _signal, context) => {
+        context.progress ({ files: 3, originalBytes: 30, compressedBytes: 20, deduplicatedBytes: 10, path: '/srv/a', updatedAt: new Date ().toISOString () });
+        await stalled;
+        return 0;
+    }, { progressSaveMs: 50 });
+    t.after (async () => { release (); await service.stop (); });
+    const job = service.enqueue ('web');
+    await until (() => state.job (job.id).progress !== undefined, 'the saved progress');
+    assert.equal (state.job (job.id).progress.files, 3);
+});

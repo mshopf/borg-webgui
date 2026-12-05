@@ -12,6 +12,7 @@ import { describeHolders, externalLockHolder, isLockTimeout } from './repository
 import type { RepositoryLocks } from './repository-lock';
 import { permits } from './management-schema';
 import type { ManagedUser } from './management-schema';
+import { INTERRUPTED } from './state-store';
 import type { Job, JobState, RestoreParams, StateStore } from './state-store';
 import { restorePatterns } from './restore-patterns';
 import { plainBelow, sanitizeRestore } from './restore-folder';
@@ -140,7 +141,7 @@ export class RestoreQueue {
         const downloads = this.downloads.stop ();
         for (const ids of this.pending.values ()) for (const id of ids.splice (0)) {
             this.active.delete (id);
-            this.finish (id, 'interrupted', 'Server stopped before this restore finished');
+            this.finish (id, 'interrupted', INTERRUPTED.restore);
         }
         for (const { controller } of this.active.values ()) controller.abort ();
         await Promise.all ([this.idle (), downloads]);
@@ -169,7 +170,7 @@ export class RestoreQueue {
                 // A cancellation that arrives after Borg completed does not undo the restore.
                 if (result.error === undefined) this.finish (id, 'done', 'finished restoring ' + String (result.lines) + ' entries into ' + String (result.target));
                 else if (!entry.controller.signal.aborted) this.finish (id, 'error', 'error ' + result.error);
-                else if (this.stopping) this.finish (id, 'interrupted', 'Server stopped before this restore finished');
+                else if (this.stopping) this.finish (id, 'interrupted', INTERRUPTED.restore);
                 else this.finish (id, 'cancelled', 'Cancelled');
                 console.log ('Finished restore process ' + job.handle + ' - ' + JSON.stringify (result));
             }

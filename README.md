@@ -124,7 +124,7 @@ journalctl -u borg-webgui -f
 ```
 Restores run as root, too. Before users can enter a restore folder, the server removes setuid and setgid bits and deletes device nodes, FIFOs and sockets in it (the restore log lists each change). File capabilities are restored as Borg stored them: mount the restore directories `nosuid,nodev`.
 
-After an update, run `npm ci && npm run build` and `systemctl restart borg-webgui`. Stopping gives running Borg processes 60 seconds to release their repository locks; jobs that were still active show as **Interrupted** after the next start.
+After an update, run `npm ci && npm run build` and `systemctl restart borg-webgui`. Stopping gives running Borg processes 60 seconds to release their repository locks; jobs that were still active end as **Interrupted** (after a crash, at the next start).
 
 ## Certificates
 

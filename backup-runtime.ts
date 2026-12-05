@@ -5,7 +5,7 @@ import type { ManagementStore } from './management-store';
 import { destinationPlan, destinationPlans, repositoryPlan, scheduled, withSecrets } from './destinations';
 import type { DestinationPlan } from './destinations';
 import { archiveTimestamp, dueOccurrence, nextOccurrence, slotTime } from './backup-schedule';
-import { REPOSITORY_KINDS, activeJob } from './state-store';
+import { INTERRUPTED, REPOSITORY_KINDS, activeJob } from './state-store';
 import type { BackupProgress, BackupStatistics, Job, JobDetails, JobKind, JobOrigin, JobState, StateStore } from './state-store';
 import type { CreateProgress } from './borg-log';
 import { cleanupFolder } from './restore-cleanup';
@@ -109,7 +109,7 @@ const OUTCOME: Record<JobKind, [string, string, string]> = {
 
 function conflict (message: string): Error { return Object.assign (Error (message), { status: 409 }); }
 /** Progress of one running create: sent at most once per interval (the latest value), saved now and then. */
-interface LiveProgress { progress: BackupProgress; sentAt: number; savedAt: number; timer?: ReturnType<typeof setTimeout> }
+interface LiveProgress { progress: BackupProgress; sentAt: number; savedAt: number; timer?: ReturnType<typeof setTimeout>; saveTimer?: ReturnType<typeof setTimeout> }
 
 export class BackupService {
     /** One promise chain per lane. */
@@ -271,7 +271,8 @@ export class BackupService {
             };
             const secret = repository?.credential?.passphrase;
             try {
-                if (controller.signal.aborted || this.stopped) { finish ('cancelled', 'Cancelled before starting'); return; }
+                if (this.stopped) { finish ('interrupted', INTERRUPTED[kind]); return; }
+                if (controller.signal.aborted) { finish ('cancelled', 'Cancelled before starting'); return; }
                 this.update (job.id, { state: 'running', message: 'Running', startedAt: this.now ().toISOString () });
                 const expectedFiles = kind === 'backup' ? this.state.lastFileCount (id) : undefined;
                 const signal = AbortSignal.any ([controller.signal, timeout.signal]);
@@ -293,6 +294,8 @@ export class BackupService {
                 });
                 const [succeeded, warned, failed] = OUTCOME[kind];
                 if (timeout.signal.aborted) finish ('cancelled', 'Timed out after ' + String (timeoutMinutes) + ' minutes', code);
+                // Stopped by a server shutdown, not by a user.
+                else if (signal.aborted && this.stopped) finish ('interrupted', INTERRUPTED[kind], code);
                 else if (signal.aborted) finish ('cancelled', 'Cancelled', code);
                 // A check that found problems failed, even though Borg calls it a warning.
                 else if (code === 0) finish ('done', note ?? succeeded, code);
@@ -303,10 +306,12 @@ export class BackupService {
                 const redacted = secret ? message.replaceAll (secret, '[redacted]') : message;
                 if (error instanceof Error && error.name === 'WaitExpired') finish ('skipped', redacted);
                 else if (timeout.signal.aborted) finish ('cancelled', 'Timed out after ' + String (timeoutMinutes) + ' minutes', 2);
+                else if (controller.signal.aborted && this.stopped) finish ('interrupted', INTERRUPTED[kind], 2);
                 else finish (controller.signal.aborted ? 'cancelled' : 'error', controller.signal.aborted ? 'Cancelled' : redacted, 2);
             } finally {
                 if (timer) clearTimeout (timer);
                 clearTimeout (this.live.get (job.id)?.timer);
+                clearTimeout (this.live.get (job.id)?.saveTimer);
                 this.live.delete (job.id);
                 this.controllers.delete (job.id);
             }
@@ -352,10 +357,16 @@ export class BackupService {
         const live = this.live.get (job.id) ?? { progress, sentAt: 0, savedAt: now };
         live.progress = progress;
         this.live.set (job.id, live);
-        if (now - live.savedAt >= (this.options.progressSaveMs ?? 30000)) {
-            live.savedAt = now;
-            this.updateJob (job.id, current => { current.progress = progress; });
-        }
+        const save = () => {
+            clearTimeout (live.saveTimer);
+            live.saveTimer = undefined;
+            live.savedAt = Date.now ();
+            this.updateJob (job.id, current => { current.progress = live.progress; });
+        };
+        const saveWait = live.savedAt + (this.options.progressSaveMs ?? 30000) - now;
+        // A sample that is not saved now is saved when the interval is over, even if no other follows (Borg stalls).
+        if (saveWait <= 0) save ();
+        else live.saveTimer ??= setTimeout (save, saveWait);
         const send = () => {
             live.timer = undefined;
             live.sentAt = Date.now ();

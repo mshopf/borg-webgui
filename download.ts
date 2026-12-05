@@ -10,6 +10,7 @@ import { describeHolders, isLockTimeout } from './repository-lock';
 import { restorePatterns } from './restore-patterns';
 import type { DestinationPlan } from './destinations';
 import type { LockParty, RepositoryLocks } from './repository-lock';
+import { INTERRUPTED } from './state-store';
 import type { Job, JobState, StateStore } from './state-store';
 
 /** A selection to send as a tar file; the plan carries the passphrase of now. `maxBytes`: `download_max_bytes`. */
@@ -81,8 +82,10 @@ export class Downloads {
         return controller !== undefined;
     }
     private running = new Set<Promise<void>> ();
-    /** Cancels running downloads and waits until their Borg processes ended and their jobs are recorded. */
+    private stopping = false;
+    /** Ends running downloads (as interrupted) and waits until their Borg processes ended and their jobs are recorded. */
     async stop (): Promise<void> {
+        this.stopping = true;
         for (const controller of this.active.values ()) controller.abort ();
         await Promise.all (this.running);
     }
@@ -157,6 +160,11 @@ export class Downloads {
         }
     }
 
+    /** A download ended early: by the server's shutdown, the browser, or a user's cancellation. */
+    private stopped (client: AbortSignal, bytes: number): Outcome {
+        if (this.stopping) return { state: 'interrupted', message: INTERRUPTED.download, bytes };
+        return { state: 'cancelled', message: client.aborted ? 'The download was interrupted' : 'Cancelled', bytes };
+    }
     /**
      * Runs `borg export-tar`; its first bytes decide between an error response and the file. Only
      * `maxBytes` are sent: a larger tar stops Borg and breaks the connection.
@@ -197,7 +205,7 @@ export class Downloads {
             if (first === undefined) {
                 const code = await exited;
                 log.write ('Exit code ' + String (code) + ' before any output\n');
-                if (signal.aborted) return { state: 'cancelled', message: client.aborted ? 'The download was interrupted' : 'Cancelled', bytes: 0 };
+                if (signal.aborted) return this.stopped (client, 0);
                 if (isLockTimeout (stderr.text)) throw refused ('The repository is locked by a program outside this server; request a restore instead');
                 throw Error (FAILED);
             }
@@ -232,7 +240,7 @@ export class Downloads {
             }
             if (code !== 0 || signal.aborted) {
                 res.destroy ();
-                if (signal.aborted) return { state: 'cancelled', message: client.aborted ? 'The download was interrupted' : 'Cancelled', bytes };
+                if (signal.aborted) return this.stopped (client, bytes);
                 return { state: 'error', message: 'Borg failed after ' + formatBytes (bytes) + '; see log', bytes };
             }
             res.end ();

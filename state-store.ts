@@ -16,6 +16,12 @@ export const REPOSITORY_KINDS: readonly JobKind[] = ['initialize', 'check', 'com
 /** What happened to a scheduled slot: run, rejected while the previous run was active, missed while stopped, or run late. */
 export type SlotOutcome = 'queued' | 'skipped-busy' | 'missed' | 'caught-up';
 const activeStates: readonly JobState[] = ['queued', 'waiting', 'running'];
+/** Why a job ended as interrupted: the server stopped (on shutdown, or found it active at the next start). */
+const RUN_INTERRUPTED = 'Server stopped before this run finished; inspect the repository before retrying';
+export const INTERRUPTED: Record<JobKind, string> = { backup: RUN_INTERRUPTED, index: RUN_INTERRUPTED, initialize: RUN_INTERRUPTED, check: RUN_INTERRUPTED,
+    compact: RUN_INTERRUPTED, restore: 'Server stopped before this restore finished', download: 'Server stopped during this download',
+    cleanup: 'Server stopped before this cleanup finished' };
+const sqlText = (text: string) => "'" + text.replaceAll ("'", "''") + "'";
 
 const metric = z.number ().int ().min (0).optional ();
 export const backupStatisticsSchema = z.strictObject ({
@@ -311,10 +317,7 @@ export class StateStore {
             lastFiles: db.prepare (`SELECT json_extract (statistics, '$.files') AS files FROM jobs WHERE target = ? AND kind = 'backup'
                 AND state IN ('done', 'warning') AND json_extract (statistics, '$.files') IS NOT NULL ORDER BY queued_at DESC, rowid DESC LIMIT 1`),
             interrupt: db.prepare (`UPDATE jobs SET state = 'interrupted', finished_at = $now, waiting_since = NULL, retry_at = NULL,
-                message = CASE kind WHEN 'restore' THEN 'Server stopped before this restore finished'
-                    WHEN 'download' THEN 'Server stopped during this download'
-                    WHEN 'cleanup' THEN 'Server stopped before this cleanup finished'
-                    ELSE 'Server stopped before this run finished; inspect the repository before retrying' END
+                message = CASE kind ${Object.entries (INTERRUPTED).map (([kind, text]) => 'WHEN ' + sqlText (kind) + ' THEN ' + sqlText (text)).join (' ')} END
                 WHERE state IN ('queued', 'waiting', 'running')`),
             getSlot: db.prepare ('SELECT outcome FROM schedule_slots WHERE destination_id = ? AND slot = ?'),
             claimSlot: db.prepare ('INSERT INTO schedule_slots VALUES (?, ?, ?, ?) ON CONFLICT DO NOTHING'),

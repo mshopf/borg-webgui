@@ -389,7 +389,7 @@ deduplicatedBytes, path, updatedAt, expectedFiles?, percent? }`. `expectedFiles`
 the file count of the destination's last successful backup and `percent` is
 `files / expectedFiles`, at most 99 — an estimate, not a promise. It is sent as a
 `progress` event (at most once a second), included in the run while it is active,
-and saved to the job every 30 seconds. Lock timeouts are recognized by Borg's
+and saved to the job every 30 seconds (also when no newer sample follows). Lock timeouts are recognized by Borg's
 `msgid` `LockTimeout` (plain text as a fallback).
 
 Each run records its `stages` (`{ name, startedAt, finishedAt, exitCode }`):
@@ -515,7 +515,8 @@ initializations and restores that were queued, waiting or running become
 **Interrupted**; inspect the repository before retrying. The service does not
 break Borg locks or assume that an interrupted archive is complete. A normal
 shutdown (SIGTERM) terminates running Borg processes with the same 60-second grace
-period as a cancellation.
+period as a cancellation; their jobs, and queued ones, end as **Interrupted**, not as
+cancelled.
 
 An index is bound to its repository identity. Changing a repository hides its old
 index immediately, and the next backup rebuilds it from scratch. Reusing a removed
