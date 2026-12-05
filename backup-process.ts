@@ -130,7 +130,9 @@ export async function command (bin: string, args: string[], output: Writable, op
     finally {
         options.signal.removeEventListener ('abort', abort);
         output.removeListener ('error', failedOutput);
-        if (killTimer) clearTimeout (killTimer);
+        // After a cancellation the leader is gone, but descendants that ignore SIGTERM and closed their
+        // pipes may still run in its process group: they get SIGKILL now instead of surviving the grace time.
+        if (killTimer) { clearTimeout (killTimer); terminate (child, 'SIGKILL'); }
         child.stdout.unpipe (output); child.stderr.unpipe (output);
     }
 }
