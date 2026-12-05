@@ -113,7 +113,7 @@ async function main (): Promise<void> {
     app.use ('/api', statusRoutes ({ access, config, service, state, store, trees }));
     app.use ('/api', overviewRoutes ({ access, config, locks, maintenance, service, state, store, trees }));
     app.use ('/api', browseRoutes ({ access, config, trees }));
-    app.use ('/api', restoreRoutes ({ access, restores, state, store, trees }));
+    app.use ('/api', restoreRoutes ({ access, config, restores, state, store, trees }));
     app.use ('/api', jobRoutes ({ access, restores, service, state }));
     app.use ('/api', eventRoutes ({ access, events, service, state, store }));
     app.use (errorHandler);

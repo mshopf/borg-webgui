@@ -30,6 +30,7 @@ test ('server.json settings have defaults and the example is valid', async () =>
     assert.deepEqual ([result.maintenance_time, result.low_disk_percent, result.sendmail_path], ['05:00', 10, '/usr/sbin/sendmail']);
     assert.equal (result.client_config.max_restore_entries_trivial, 1000);
     assert.equal (parseConfigValue ({ httpPort: 0 }).httpPort, 0);
+    assert.deepEqual ([result.download_max_bytes, parseConfigValue ({ download_max_bytes: 0 }).download_max_bytes], [undefined, 0]);
     const example = parseConfigValue (JSON.parse (await fs.readFile (require.resolve ('../etc/server.example.json'), 'utf8')));
     assert.equal (example.httpPort, 8080);
     assert.equal (example.stale_hours, 36);
@@ -37,7 +38,7 @@ test ('server.json settings have defaults and the example is valid', async () =>
 
 test ('invalid settings are rejected at their untyped boundary', () => {
     for (const value of [null, [], { httpPort: '8080' }, { httpsPort: 65536 }, { max_cache_entries: -1 }, { max_status_entries: 1.5 },
-        { stale_hours: 0 }, { client_config: [] }, { maintenance_time: '5:00' }, { maintenance_time: '24:00' }, { low_disk_percent: 101 }, { sendmail_path: 'sendmail' }]) {
+        { stale_hours: 0 }, { client_config: [] }, { maintenance_time: '5:00' }, { maintenance_time: '24:00' }, { low_disk_percent: 101 }, { sendmail_path: 'sendmail' }, { download_max_bytes: -1 }]) {
         assert.throws (() => parseConfigValue (value));
     }
 });

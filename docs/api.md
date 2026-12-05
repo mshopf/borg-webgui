@@ -19,7 +19,8 @@ contract for the UI: what each route takes, returns and requires.
 - **Errors** are `{ "error": "message" }` with `400` (invalid input; the message lists
   each `path: problem`), `401`, `403` (not permitted), `404` (unknown, or not visible to
   this user), `409` (conflict: stale revision, object in use, job already active or no
-  longer active), `415`, `429` (sign-in throttled; `Retry-After`), `503` (stopping).
+  longer active, repository busy), `413` (a download larger than allowed), `415`, `429`
+  (sign-in throttled; `Retry-After`), `503` (stopping).
 - **Times** are ISO 8601 strings in UTC (`2026-12-04T03:00:00.000Z`). Archive names are
   `DESTINATION-YYYY-MM-DD-hhmmss` (UTC); browsing and restoring use the
   `YYYY-MM-DD-hhmmss` part.
@@ -34,11 +35,11 @@ the entry for `*`. Levels are cumulative; administrators have every level everyw
 | --- | --- |
 | `none` | Nothing; the source and its jobs do not exist for the user (`404` for jobs, `403` for destination routes) |
 | `browse` | See the source in the overview, its archives, directory listings, schedule and backup/index jobs (state, statistics, stages) |
-| `restore` | + request restores, see all restores of the source, cancel them and read their logs |
+| `restore` | + request restores and downloads, see all restores, downloads and restore-folder cleanups of the source, cancel them and read their logs |
 | `operate` | + start and cancel backups and index refreshes, read their logs |
 | administrator | + `/api/admin`, repository initializations, checks and compactions and their jobs |
 
-The requester of a restore can always see it, cancel it and read its log. Routes that
+The requester of a restore or download can always see it, cancel it and read its log. Routes that
 take a destination ID check the level of the destination's source; an ID that is not
 a destination only matches the user's `*` level.
 
@@ -90,6 +91,7 @@ and `*` to levels, e.g. `{ "*": "browse", "fileserver": "restore" }`.
     "actions": ["run", "log"]                 // what this user may do: run the destination, read the job's log, "check" the repository, "key-export"
   }],
   "restores": [ /* the 10 newest restores the user may see, newest first, as jobs */ ],
+  "downloads": { "enabled": true, "maxBytes": null },   // whether selections may be downloaded as tar files, and the limit of their estimate
   "repositories": [{                          // administrators only
     "id", "name", "location", "credential",   // credential ID or null
     "hasPassphrase": true, "borgId": "5d17…", // borgId null until a backup reported it
@@ -114,8 +116,9 @@ skipped slot; `stale` when an enabled destination had no successful run for the 
 hours (`settings.notifications.staleHours`, else `stale_hours` of `server.json`, default
 36) — counted from its last success, or from when the scheduler first saw it.
 
-Attention items of repositories, for administrators only: `failed` (error) when the
-last compaction failed; `check-failed` (error) when
+Attention items for administrators only: `failed` (error, target `{ sourceId, jobId }`)
+when the last cleanup of a source's restore folders failed; of repositories: `failed`
+(error) when the last compaction failed; `check-failed` (error) when
 the last check failed or found problems; `check-overdue` when `checkEveryDays` passed by
 more than a day since the last check (or since checks were enabled) and no check is
 active; `low-disk` when a local repository's file system has less than
@@ -130,6 +133,7 @@ repository's credential has a passphrase and its key was never exported.
 | `GET /api/data/:destination/PATH` | browse | union view of all archives: `{ a, s, t, l, C, S, c: { NAME: node } }` |
 | `GET /api/data/:destination/PATH?archive=N&cursor=C` | browse | one archive, 200 entries per page: `{ c: { NAME: node }, next }` (`next` is the next cursor or null) |
 | `POST /api/restore/:destination` | restore | body `{ archive, list }` → the restore handle (a JSON string) |
+| `POST /api/restore/:destination/tar` | restore | body `{ archive, list, estimatedBytes? }` → the selection as `DESTINATION-ARCHIVE.tar` (`application/x-tar`, streamed) |
 
 A destination without a restore index answers `404`. Directory names in `c` start with
 `/`; nodes have `s` size, `t` time, `l` link target, `C`/`S` file count and size of a
@@ -141,21 +145,36 @@ directory); no line breaks. The restore uses the destination's repository and
 credential, and the source's restore directory and extract arguments as they are now;
 later changes do not affect it. It extracts into
 `DIRECTORY/DESTINATION/ARCHIVE/USER-HANDLE` (external sources:
-`DIRECTORY/ARCHIVE/USER-HANDLE`). Its progress arrives as `job` events.
+`DIRECTORY/ARCHIVE/USER-HANDLE`). Its progress arrives as `job` events. With
+`restore.keepDays` > 0, the folder is removed that many days after the restore finished
+(a `cleanup` job, see below).
+
+A **download** sends the same selection (the same Borg patterns) as a tar file from
+`borg export-tar`, with `--strip-components` of the extract arguments (the others do not
+apply). It takes a shared repository lock: when the repository is busy for 30 seconds
+(a backup, a check, or a program outside this server), it is refused with `409` and the
+reason ("The repository is in use by …; request a restore instead"). `download_max_bytes`
+in `server.json` limits downloads by the client's `estimatedBytes` (then required; `413`
+when larger, `400` when missing); `0` disables downloads (`403`); the overview's and
+`/api/status`'s `downloads` say so. Errors before the first byte are answered as usual
+(`500` when Borg fails); a failure while streaming ends the connection, so the file is
+incomplete rather than wrong. Each download is a `download` job of the requester (running
+while it streams; `details` has the selection and the bytes sent), audited as
+`restore.download`. Cancelling it, or closing the connection, stops Borg.
 
 `GET /api/status` is the data of the classic main page (`index.html`): browsable trees
 (`backups`: destination → archive count), restore rows (`state`), `scheduled`
-destinations and `backupRuns` (jobs).
+destinations, `backupRuns` (jobs) and `downloads` (as in the overview).
 
 ## Jobs
 
 Backups, index refreshes (external sources), repository initializations, checks and
-compactions, and restores are jobs:
+compactions, restores, downloads and cleanups of restore folders are jobs:
 
 ```jsonc
 {
-  "id": "6f1c…", "kind": "backup",           // "backup" | "index" | "initialize" | "check" | "compact" | "restore"
-  "destinationId": "fileserver-local",        // backup, index, restore
+  "id": "6f1c…", "kind": "backup",           // "backup" | "index" | "initialize" | "check" | "compact" | "restore" | "download" | "cleanup"
+  "destinationId": "fileserver-local",        // backup, index, restore, download (cleanups: only sourceId)
   "repositoryId": "local-array",              // initialize, check, compact
   "sourceId": "fileserver", "sourceName": "File server", "destinationName": "Local array",
   "archive": "fileserver-local-2026-12-04-020000",   // backups only
@@ -169,7 +188,8 @@ compactions, and restores are jobs:
   "statistics": { "originalBytes", "compressedBytes", "deduplicatedBytes", "files" },
   "progress": { "files", "originalBytes", "compressedBytes", "deduplicatedBytes", "path", "updatedAt", "expectedFiles", "percent" },  // while a backup runs
   "stages": [{ "name": "create", "startedAt": "…", "finishedAt": "…", "exitCode": 0 }],   // connect, before-hook, create, after-hook, prune, compact, index, initialize, check
-  "details": { "verifyData": true },          // checks: whether data was verified
+  "details": { "verifyData": true },          // checks: whether data was verified; downloads: { archive, paths, firstPath, bytes };
+                                              // cleanups: { removed: [folders], missing }; restores: { cleanedAt } once their folder was removed
   "restore": { "handle": "3fa94c1e", "archive": "2026-12-01-030000", "paths": 2, "firstPath": "etc/hosts", "directory": "/restore/…" },  // restores
   "canOperate": true                          // the user may cancel it (while active) and read its log
 }
@@ -179,14 +199,22 @@ compactions, and restores are jobs:
 stopped, or skipped because the previous run was still active or the repository was
 still in use at the next slot. They have no log. `interrupted` jobs were active when
 the server stopped. A check whose Borg reports problems (exit code 1) ends as `error`
-("Repository check found problems; see log"). Scheduled checks and compactions have
-`origin: "scheduled"`.
+("Repository check found problems; see log"). Scheduled checks, compactions and cleanups
+have `origin: "scheduled"`.
+
+A `cleanup` job runs daily at the maintenance time for each source with
+`restore.keepDays` > 0 that has finished restores older than that: it removes their
+folders (`…/ARCHIVE/USER-HANDLE`, and the archive folder when it is empty) and nothing
+else; a folder that is not a directory is left alone. Each restore's folder is handled
+once (`details.cleanedAt`). The job lists what it removed and is audited as
+`restore.cleanup`; a folder that cannot be removed fails the job and is tried again the
+next day.
 
 | Route | Level | Result |
 | --- | --- | --- |
-| `GET /api/jobs?kind=K1,K2&destination=ID&before=TIME&limit=N` | as the job | the newest `limit` (1–500, default 100) visible jobs queued before `before`, oldest first; without `before` also every active one. `repository=ID` instead of `destination` selects the initializations, checks and compactions of a repository |
+| `GET /api/jobs?kind=K1,K2&destination=ID&before=TIME&limit=N` | as the job | the newest `limit` (1–500, default 100) visible jobs queued before `before`, oldest first; without `before` also every active one. `repository=ID` instead of `destination` selects the initializations, checks and compactions of a repository; `destination` never selects cleanups |
 | `GET /api/jobs/:id` | as the job | the job; `404` when unknown or not visible |
-| `POST /api/jobs/:id/cancel` | operate (backup, index), restore or requester (restore), admin (initialize, check, compact) | body `{}` → `{ cancelled: true }`; `409` when not active |
+| `POST /api/jobs/:id/cancel` | operate (backup, index), restore or requester (restore, download), restore (cleanup), admin (initialize, check, compact) | body `{}` → `{ cancelled: true }`; `409` when not active |
 | `GET /api/jobs/:id/log` | as cancel | the log as `text/plain`; `404` when there is none |
 | `GET /api/jobs/:id/log/stream` | as cancel | Server-Sent Events: `output` `{ text, truncated, available }` (the last 64 KiB), then `append` `{ text }`, then `end` `{ state }` when the job has finished |
 | `POST /api/destinations/:id/run` | operate | body `{}` → `202` the queued job (a backup, or an index refresh for external sources); `409` when one is already queued or running |
@@ -194,8 +222,8 @@ the server stopped. A check whose Borg reports problems (exit code 1) ends as `e
 
 Pages continue with `before` = the `queuedAt` of the oldest job received; jobs sharing
 that time are always delivered together. Backup, index and initialization jobs run one
-at a time, and so do checks and compactions, beside them; a queued one says which job
-it waits for in `message`.
+at a time, and so do checks, compactions and cleanups, beside them; a queued one says
+which job it waits for in `message`.
 
 ## Event stream
 
@@ -254,7 +282,7 @@ changes the users that had access to it). Unknown objects in `DELETE` are `404`.
   "options": { "oneFileSystem": true, "excludeCaches": true },
   "hooks": { "before": { "command": "lvcreate -s -n snap -L 5G vg/home && mount /dev/vg/snap /mnt/snap", "timeoutMinutes": 10 },
              "after": { "command": "umount /mnt/snap; lvremove -f vg/snap", "timeoutMinutes": 10 } },   // each null (default) or { command, timeoutMinutes 1–1440, default 10 }
-  "restore": { "directory": "./restore", "keepDays": 0, "extractArgs": [] },
+  "restore": { "directory": "./restore", "keepDays": 0, "extractArgs": [] },   // keepDays 0–3650: remove restore folders that many days after the restore (0 = keep)
   "destinations": [{
     "id": "fileserver-local", "name": "Local array", "repository": "local-array",
     "enabled": false,
@@ -371,6 +399,7 @@ message), evaluated after every finished job and every minute:
 | `missed` | destination | its newest job is a missed or skipped slot | a later run is queued |
 | `stale` | destination | enabled, and no success for the stale hours | a success |
 | `failed` | repository | its last compaction failed | a compaction succeeds |
+| `failed` | source (with `keepDays`) | its last cleanup of restore folders failed | a cleanup succeeds |
 | `check-failed` | repository | its last check failed or found problems | a check passes |
 | `check-overdue` | repository | as the attention item | a check starts |
 | `low-disk` | repository | as the attention item | enough free space |
@@ -390,7 +419,7 @@ The webhook receives (the email has the same title, detail and times as text):
   "detail": "Backup operation failed; see log",   // recoveries: "Was: <title of the problem>"
   "since": "2026-12-04T03:10:02.000Z",        // problems: when it began
   "at": "2026-12-04T03:10:03.000Z", "server": "backup-host",
-  "subject": { "type": "destination", "id": "fileserver-local", "name": "File server → Local array", "sourceId": "fileserver" },
+  "subject": { "type": "destination", "id": "fileserver-local", "name": "File server → Local array", "sourceId": "fileserver" },   // or "repository", "source"
   "jobId": "…" }                              // when a job shows the problem
 ```
 
@@ -440,6 +469,8 @@ and, for local sources, every absolute repository location (`pp:`).
 | `backup.run`, `index.run`, `initialize.run`, `check.run`, `*.cancel` | job ID (checks: `verifyData`) |
 | `repository.key-export` | location, whether it was exported, Borg's message when not |
 | `restore.request`, `restore.cancel` | job ID, handle; archive, number of paths and first path |
+| `restore.download`, `download.cancel` | job ID; archive, number of paths and first path |
+| `restore.cleanup` (user `system`, target the source) | job ID, number of folders removed, the first 100 of them, how many were already gone |
 | `session.login`, `session.logout`, `session.failed`, `session.lockout` | client address (method, lockout end) |
 | `config.migrate` (user `system`) | version migrated from, sources, repositories, moved passphrases, legacy trees, conflicts |
 | `settings.save` | number of recipients, webhook host (never its path or query), whether tokens changed, stale hours, warnings, metrics |

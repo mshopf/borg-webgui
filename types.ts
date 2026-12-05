@@ -31,6 +31,8 @@ export interface Config {
     low_disk_percent: number;
     /** Notification emails are passed to `sendmail -t -oi`. */
     sendmail_path: string;
+    /** Largest selection (by the client's estimate) that may be downloaded as a tar file; 0 = no downloads; absent = no limit. */
+    download_max_bytes?: number;
     client_config: ClientConfig;
 }
 /** An open restore tree (`ID-data-tree.bin`). */

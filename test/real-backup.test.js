@@ -173,3 +173,49 @@ test ('Borg 1 checks repositories (a damaged segment is a failed check) and expo
         await fs.rm (root, { recursive: true, force: true });
     }
 });
+
+test ('Borg 1 exports a selection as a tar file with the restore patterns', {
+    skip: hasBorg1 ? false : 'Borg 1 is required for the real repository test', timeout: 60000
+}, async t => {
+    const express = require ('express');
+    const { planOf } = require ('./v2');
+    const { Downloads } = require ('../dist/download');
+    const { RepositoryLocks } = require ('../dist/repository-lock');
+    const root = await fs.mkdtemp (path.join (os.tmpdir (), 'borg-real-tar-'));
+    const cwd = process.cwd ();
+    const previous = process.env;
+    process.chdir (root);
+    process.env = { ...previous, BORG_BASE_DIR: root, BORG_CACHE_DIR: path.join (root, 'cache') };
+    t.after (async () => { process.chdir (cwd); process.env = previous; await fs.rm (root, { recursive: true, force: true }); });
+    for (const file of ['srv/www/index.html', 'srv/www/css/site.css', 'srv/other/secret.txt', 'etc/hosts', 'etc/passwd']) {
+        await fs.mkdir (path.dirname (file), { recursive: true });
+        await fs.writeFile (file, 'content of ' + file + '\n');
+    }
+    const location = path.join (root, 'repo');
+    const credential = { id: 'key', name: 'Key', passphrase: 'real-tar-secret' };
+    const env = { ...process.env, BORG_PASSPHRASE: credential.passphrase };
+    await borg ('borg', ['init', '--encryption=repokey-blake2', location], { env });
+    await borg ('borg', ['create', location + '::web-2026-12-01-030000', 'srv', 'etc'], { env });
+    const state = await StateStore.open (path.join (root, 'var'));
+    t.after (() => { state.close (); });
+    const downloads = new Downloads (state, new RepositoryLocks ());
+    const plan = planOf ({ id: 'web', name: 'Web', mode: 'local', repository: location, sources: ['/srv'] }, credential);
+    const app = express ();
+    app.get ('/tar', (_req, res, next) => { downloads.serve (res, { plan, archive: '2026-12-01-030000', list: ['srv/www/', 'etc/hosts'], user: 'alice' }).catch (next); });
+    const server = app.listen (0);
+    await new Promise (resolve => { server.once ('listening', resolve); });
+    t.after (() => new Promise (resolve => { server.close (resolve); }));
+    const response = await fetch ('http://127.0.0.1:' + server.address ().port + '/tar');
+    assert.equal (response.status, 200);
+    await fs.writeFile ('download.tar', Buffer.from (await response.arrayBuffer ()));
+    const listing = spawnSync ('tar', ['-tf', 'download.tar'], { encoding: 'utf8' });
+    assert.equal (listing.status, 0, listing.stderr);
+    assert.deepEqual (listing.stdout.trim ().split ('\n').map (entry => entry.replace (/\/$/, '')).sort (),
+        ['etc', 'etc/hosts', 'srv', 'srv/www', 'srv/www/css', 'srv/www/css/site.css', 'srv/www/index.html']);
+    await fs.mkdir ('extracted');
+    assert.equal (spawnSync ('tar', ['-xf', 'download.tar', '-C', 'extracted']).status, 0);
+    assert.equal (await fs.readFile ('extracted/srv/www/css/site.css', 'utf8'), 'content of srv/www/css/site.css\n');
+    for (let i = 0; i < 100 && state.jobs ({ kinds: ['download'], limit: 1 })[0]?.state !== 'done'; i++) await new Promise (resolve => { setTimeout (resolve, 10); });
+    const [job] = state.jobs ({ kinds: ['download'], limit: 1 });
+    assert.deepEqual ([job.state, job.details.bytes], ['done', (await fs.stat ('download.tar')).size]);
+});

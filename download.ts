@@ -1,0 +1,163 @@
+import { spawn } from 'node:child_process';
+import { randomUUID } from 'node:crypto';
+import { promises as fs } from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import type express from 'express';
+import { BORG_TERMINATION_GRACE_MS, BackupLog, OutputTail, credentialEnvironment, terminate } from './backup-process';
+import { formatBytes } from './borg-log';
+import { describeHolders, isLockTimeout } from './repository-lock';
+import { restorePatterns } from './restore-patterns';
+import type { DestinationPlan } from './destinations';
+import type { LockParty, RepositoryLocks } from './repository-lock';
+import type { Job, JobState, StateStore } from './state-store';
+
+/** A selection to send as a tar file; the plan carries the passphrase of now. */
+export interface DownloadRequest { plan: DestinationPlan; archive: string; list: string[]; user: string }
+export interface DownloadOptions {
+    /** How long a download waits for a busy repository (and Borg for a lock held elsewhere) before it is refused (default 30 s). */
+    busyMs?: number;
+    /** Time between SIGTERM and SIGKILL after cancellation. */
+    killGraceMs?: number;
+}
+const BUSY_MS = 30000;
+
+function refused (message: string): Error { return Object.assign (Error (message), { status: 409 }); }
+/** `borg export-tar` knows `--strip-components`, not the other extract arguments. */
+export function exportArguments (extractArgs: readonly string[]): string[] {
+    const result: string[] = [];
+    for (let index = 0; index < extractArgs.length; index++) {
+        const arg = extractArgs[index] ?? '';
+        if (arg.startsWith ('--strip-components=')) result.push (arg);
+        else if (arg === '--strip-components') result.push (arg, extractArgs[++index] ?? '0');
+    }
+    return result;
+}
+
+/**
+ * Downloads of a selection as a tar file, streamed from `borg export-tar` while the request lasts. Each is
+ * a `download` job with the bytes sent; it holds a shared lock on its repository, and is refused (`409`)
+ * when the repository stays busy for 30 seconds, so that the user can request a restore instead.
+ */
+export class Downloads {
+    private active = new Map<string, AbortController> ();
+    constructor (private state: StateStore, private locks: RepositoryLocks, private options: DownloadOptions = {}) {}
+
+    cancel (id: string): boolean {
+        const controller = this.active.get (id);
+        controller?.abort ();
+        return controller !== undefined;
+    }
+    stop (): void { for (const controller of this.active.values ()) controller.abort (); }
+
+    async serve (res: express.Response, request: DownloadRequest): Promise<void> {
+        const { plan, archive, list, user } = request;
+        const busyMs = this.options.busyMs ?? BUSY_MS;
+        const client = new AbortController ();
+        const closed = () => { if (!res.writableFinished) client.abort (); };
+        res.on ('close', closed);
+        let holders: LockParty[] = [];
+        let release: () => void;
+        try {
+            release = await this.locks.acquire (plan.repository.location, 'shared', 'download for ' + user + ' (' + archive + ')',
+                { signal: AbortSignal.any ([client.signal, AbortSignal.timeout (busyMs)]), onWait: current => { holders = current; } });
+        } catch (error) {
+            res.off ('close', closed);
+            if (client.signal.aborted) return;
+            if (error instanceof Error && error.name === 'TimeoutError') throw refused ('The repository is in use by ' + describeHolders (holders) + '; request a restore instead');
+            throw error;
+        }
+        const now = new Date ().toISOString ();
+        const job: Job = { id: randomUUID (), kind: 'download', target: plan.id, sourceId: plan.sourceId, sourceName: plan.sourceName, destinationName: plan.name,
+            origin: 'manual', requestedBy: user, state: 'running', queuedAt: now, startedAt: now, message: 'Sending',
+            details: { archive, paths: list.length, firstPath: list[0] ?? '', bytes: 0 } };
+        const controller = new AbortController ();
+        this.active.set (job.id, controller);
+        this.state.putJob (job);
+        this.state.audit (user, 'restore.download', plan.id, { job: job.id, archive, paths: list.length, firstPath: list[0] });
+        const finish = (state: JobState, message: string, bytes: number) => {
+            this.state.updateJob (job.id, current => {
+                Object.assign (current, { state, message, finishedAt: new Date ().toISOString () });
+                current.details = { ...current.details, bytes };
+            });
+        };
+        try {
+            const { state, message, bytes } = await this.send (res, job, request, controller.signal, client.signal);
+            finish (state, message, bytes);
+        } catch (error) {
+            finish ('error', error instanceof Error ? error.message : 'Download failed', 0);
+            if (!res.headersSent) throw error;
+            res.destroy ();
+        } finally {
+            release ();
+            this.active.delete (job.id);
+            res.off ('close', closed);
+        }
+    }
+
+    /** Runs `borg export-tar`; its first bytes decide between an error response and the file. */
+    private async send (res: express.Response, job: Job, request: DownloadRequest, cancel: AbortSignal, client: AbortSignal): Promise<{ state: JobState; message: string; bytes: number }> {
+        const { plan, archive, list } = request;
+        const directory = await fs.mkdtemp (path.join (os.tmpdir (), 'borg-download-'));
+        await fs.mkdir (path.resolve ('log/backups'), { recursive: true, mode: 0o700 });
+        const log = new BackupLog (path.resolve ('log/backups', job.id + '.log'), plan.repository.credential?.passphrase);
+        let killTimer: ReturnType<typeof setTimeout> | undefined;
+        const signal = AbortSignal.any ([cancel, client]);
+        let abort = () => {};
+        try {
+            const patternFile = path.join (directory, 'patterns');
+            const selection = restorePatterns (list);
+            await fs.writeFile (patternFile, selection.patterns, { mode: 0o600, flag: 'wx' });
+            const args = ['export-tar', '--lock-wait', String (Math.ceil ((this.options.busyMs ?? BUSY_MS) / 1000)), ...exportArguments (plan.extractArgs),
+                '--patterns-from', patternFile, '--', plan.repository.location + '::' + plan.id + '-' + archive, '-'];
+            log.write (JSON.stringify ({ destination: plan.id, archive, user: request.user, action: 'download', paths: list.length }) + '\n' + selection.log + 'borg ' + args.join (' ') + '\n');
+            signal.throwIfAborted ();
+            const child = spawn ('borg', args, { env: credentialEnvironment (plan.repository.credential), stdio: ['ignore', 'pipe', 'pipe'], detached: process.platform !== 'win32' });
+            const exited = new Promise<number> ((resolve, reject) => {
+                child.once ('error', reject);
+                child.once ('close', (code, exitSignal) => { resolve (exitSignal ? 2 : code ?? 2); });
+            });
+            abort = () => {
+                terminate (child);
+                killTimer ??= setTimeout (() => { terminate (child, 'SIGKILL'); }, this.options.killGraceMs ?? BORG_TERMINATION_GRACE_MS);
+                killTimer.unref ();
+            };
+            signal.addEventListener ('abort', abort, { once: true });
+            const stderr = new OutputTail ();
+            child.stderr.on ('data', (chunk: Buffer) => { stderr.push (chunk); log.stream.write (chunk); });
+            const first = await Promise.race ([new Promise<Buffer> (resolve => { child.stdout.once ('data', (chunk: Buffer) => { child.stdout.pause (); resolve (chunk); }); }),
+                exited.then (() => undefined)]);
+            if (first === undefined) {
+                const code = await exited;
+                log.write ('Exit code ' + String (code) + ' before any output\n');
+                if (signal.aborted) return { state: 'cancelled', message: client.aborted ? 'The download was interrupted' : 'Cancelled', bytes: 0 };
+                if (isLockTimeout (stderr.text)) throw refused ('The repository is locked by a program outside this server; request a restore instead');
+                throw Error ('Borg could not export the selection: ' + (stderr.text.trim ().split ('\n').at (-1) ?? 'exit code ' + String (code)));
+            }
+            res.status (200);
+            res.setHeader ('Content-Type', 'application/x-tar');
+            res.setHeader ('Content-Disposition', 'attachment; filename="' + plan.id + '-' + archive + '.tar"');
+            res.setHeader ('Cache-Control', 'no-store');
+            res.setHeader ('X-Content-Type-Options', 'nosniff');
+            let bytes = first.length;
+            res.write (first);
+            child.stdout.on ('data', (chunk: Buffer) => { bytes += chunk.length; });
+            child.stdout.pipe (res, { end: false });
+            const code = await exited;
+            log.write ('Exit code ' + String (code) + ', ' + String (bytes) + ' bytes\n');
+            // A tar that Borg did not finish must not look complete: the connection is closed instead.
+            if (code !== 0 || signal.aborted) {
+                res.destroy ();
+                if (signal.aborted) return { state: 'cancelled', message: client.aborted ? 'The download was interrupted' : 'Cancelled', bytes };
+                return { state: 'error', message: 'Borg failed after ' + formatBytes (bytes) + '; see log', bytes };
+            }
+            res.end ();
+            return { state: 'done', message: 'Sent ' + formatBytes (bytes), bytes };
+        } finally {
+            signal.removeEventListener ('abort', abort);
+            if (killTimer) clearTimeout (killTimer);
+            await log.close ();
+            await fs.rm (directory, { recursive: true, force: true });
+        }
+    }
+}

@@ -362,6 +362,30 @@ the before hook), `before-hook`, `create`, `after-hook`, `prune`, `compact`, `in
 `initialize` or `check`; an index refresh of an external source has only `index`.
 The main page shows the percentage while a backup runs.
 
+### Restores: downloads and cleanup
+
+Besides a restore into the restore directory, a selection can be **downloaded as a
+`.tar` file** (`POST /api/restore/DESTINATION/tar`): `borg export-tar` streams it to the
+browser with the same selection rules, while a shared lock keeps backups from changing
+the repository meanwhile. When the repository stays busy for 30 seconds (a backup or
+check, or a program outside this server holding Borg's lock), the download is refused
+with the reason, and a restore is the alternative: it waits for the repository. Each
+download is a job (the requester, the selection, the bytes sent) and audited.
+`download_max_bytes` in `server.json` limits downloads by the size the browser
+estimates for the selection; `0` turns downloads off. Downloads hold their lock and Borg
+process while the browser receives the file; closing the browser or cancelling the job
+ends them.
+
+With `restore.keepDays` of a source (0 = keep forever), a daily **cleanup** job at the
+maintenance time removes the folders of that source's restores that finished more than
+`keepDays` ago. It only removes folders that restore jobs created (as recorded in
+`var/state.db`): `…/ARCHIVE/USER-HANDLE` of each restore, and the archive folder when
+nothing else is left in it; anything else in the restore directory stays, and symlinks
+are not followed. What was removed is listed in the job and the audit log
+(`restore.cleanup`). Restores older than `job_history_days` are no longer known, so their
+folders are not removed; keep `keepDays` below it. The example script in the README
+(`find … -delete`) is not needed for sources with `keepDays`.
+
 ## Remote/pull mode
 
 Pull mode replaces `borgpull.sh` and the remote `borg.sh` invocation with

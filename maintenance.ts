@@ -66,8 +66,9 @@ export function repositoryHealth (repository: Repository, input: { status: Repos
 }
 
 /**
- * Repository maintenance: at `maintenance_time` (server time) it queues the checks that are due and, on
- * Sundays, weekly compactions. It also keeps the free space of local repositories (read every 10 minutes).
+ * Maintenance: at `maintenance_time` (server time) it queues the repository checks that are due, on Sundays
+ * weekly compactions, and the removal of restore folders older than their source's `keepDays`. It also
+ * keeps the free space of local repositories (read every 10 minutes).
  */
 export class Maintenance {
     private timer?: ReturnType<typeof setInterval>;
@@ -106,13 +107,20 @@ export class Maintenance {
     }
     private maintain (slot: Date, now: Date): void {
         const sunday = localDate (slot.toISOString (), this.timezone).dayOfWeek === 7;
-        for (const repository of this.store.snapshot ().repositories) {
+        const document = this.store.snapshot ();
+        for (const repository of document.repositories) {
             const status = this.state.repositoryStatus (repository.id, repository.location);
             if (checkDue (repository, status, slot, this.timezone) && !this.state.hasActive (repository.id, ['check'])) this.queue (repository.id, 'check', now);
             if (sunday && repository.maintenance.compact === 'weekly' && !this.state.hasActive (repository.id, ['compact'])) this.queue (repository.id, 'compact', now);
         }
+        // Daily, and only when there is something to remove.
+        for (const source of document.sources) {
+            const days = source.restore.keepDays;
+            if (days === 0 || this.state.hasActive (source.id, ['cleanup'])) continue;
+            if (this.state.restoresToClean (source.id, new Date (now.getTime () - days * DAY_MS).toISOString ()).length) this.queue (source.id, 'cleanup', now);
+        }
     }
-    private queue (id: string, action: 'check' | 'compact', now: Date): void {
+    private queue (id: string, action: 'check' | 'compact' | 'cleanup', now: Date): void {
         try { this.service.enqueue (id, action, { origin: 'scheduled', now }); }
         catch (error) { console.error ('Cannot queue the ' + action + ' of ' + id, error instanceof Error ? error.message : error); }
     }

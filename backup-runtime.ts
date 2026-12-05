@@ -6,6 +6,8 @@ import { archiveTimestamp, dueOccurrence, nextOccurrence, slotTime } from './bac
 import { REPOSITORY_KINDS, activeJob } from './state-store';
 import type { BackupProgress, BackupStatistics, Job, JobDetails, JobKind, JobOrigin, JobState, StateStore } from './state-store';
 import type { CreateProgress } from './borg-log';
+import { cleanupFolder } from './restore-cleanup';
+import type { CleanupFolder, CleanupOutcome } from './restore-cleanup';
 import type { EventBus } from './events';
 import { planRepository } from './backup-engine';
 import type { ExecutionPlan } from './backup-engine';
@@ -51,6 +53,8 @@ export interface ExecutionContext {
     recordSize?: (bytes: number) => void;
     /** The message of a successful run (or one with warnings), e.g. that its after hook failed. */
     note?: (message: string) => void;
+    /** A cleanup handled the folder of a restore. */
+    cleaned?: (folder: CleanupFolder, outcome: CleanupOutcome) => void;
 }
 export type BackupExecutor = (plan: ExecutionPlan, run: RunRef, signal: AbortSignal, context: ExecutionContext) => Promise<number>;
 export interface EnqueueOptions {
@@ -72,18 +76,18 @@ export interface RunPage {
 
 /** Jobs of this service. Each lane runs one job at a time: backups, index refreshes and initializations in one ... */
 export const BACKUP_LANE: readonly JobKind[] = ['backup', 'index', 'initialize'];
-/** ... and repository maintenance in the other, alongside them (repository locks keep them apart). */
-export const MAINTENANCE_LANE: readonly JobKind[] = ['check', 'compact'];
+/** ... and maintenance in the other, alongside them (repository locks keep them apart). */
+export const MAINTENANCE_LANE: readonly JobKind[] = ['check', 'compact', 'cleanup'];
 export const SERVICE_KINDS: readonly JobKind[] = [...BACKUP_LANE, ...MAINTENANCE_LANE];
 /** Jobs of a destination. */
 export const DESTINATION_KINDS: readonly JobKind[] = ['backup', 'index'];
-export type ServiceAction = 'backup' | 'initialize' | 'check' | 'compact';
+export type ServiceAction = 'backup' | 'initialize' | 'check' | 'compact' | 'cleanup';
 const DAY_MS = 24 * 3600000;
 /** Missed slots are looked for at most this far back, so an old installation does not produce a flood. */
 const MISSED_LOOKBACK_MS = 7 * DAY_MS;
 const CHECKED_UNTIL = 'scheduler_checked_until';
-/** Repository jobs have no configurable timeout; a check with `--verify-data` of a large repository can take days. */
-const REPOSITORY_TIMEOUT_MINUTES: Partial<Record<JobKind, number>> = { initialize: 720, check: 10080, compact: 1440 };
+/** Jobs without a configurable timeout; a check with `--verify-data` of a large repository can take days. */
+const FIXED_TIMEOUT_MINUTES: Partial<Record<JobKind, number>> = { initialize: 720, check: 10080, compact: 1440, cleanup: 720 };
 /** Messages for exit codes 0 and 1 (Borg's warning), and for failures. */
 const OUTCOME: Record<JobKind, [string, string, string]> = {
     backup: ['Backup operation finished', 'Backup operation finished', 'Backup operation failed; see log'],
@@ -92,7 +96,9 @@ const OUTCOME: Record<JobKind, [string, string, string]> = {
     // `borg check` reports problems it found with exit code 1.
     check: ['Repository check passed', 'Repository check found problems; see log', 'Repository check failed; see log'],
     compact: ['Repository compacted', 'Repository compacted', 'Compaction failed; see log'],
-    restore: ['', '', '']
+    cleanup: ['Old restore folders removed', 'Old restore folders removed', 'Some restore folders could not be removed; see log'],
+    restore: ['', '', ''],
+    download: ['', '', '']
 };
 
 function conflict (message: string): Error { return Object.assign (Error (message), { status: 409 }); }
@@ -165,7 +171,17 @@ export class BackupService {
         let plan: ExecutionPlan;
         let destination: DestinationPlan | undefined;
         let details: JobDetails | undefined;
-        if (action === 'backup') {
+        let source: { id: string; name: string } | undefined;
+        if (action === 'cleanup') {
+            const found = document.sources.find (item => item.id === id);
+            if (!found) throw Object.assign (Error ('Unknown source'), { status: 404 });
+            const keepDays = found.restore.keepDays;
+            if (keepDays === 0) throw conflict ('Source ' + id + ' keeps restore folders; set keepDays to remove old ones');
+            source = { id: found.id, name: found.name };
+            const folders = this.state.restoresToClean (id, new Date (now.getTime () - keepDays * DAY_MS).toISOString ())
+                .map (cleanupFolder).filter (folder => folder !== undefined);
+            plan = { kind: 'cleanup', source, keepDays, folders };
+        } else if (action === 'backup') {
             const found = destinationPlan (document, id);
             if (!found) throw Object.assign (Error ('Unknown destination'), { status: 404 });
             if (found.origin.type === 'external' && !found.index) throw conflict ('Destination ' + id + ' keeps no restore index; enable its index to refresh it');
@@ -187,6 +203,7 @@ export class BackupService {
         const job: Job = { id: randomUUID (), kind, target: id, origin, requestedBy: options.requestedBy, state: 'queued', queuedAt: now.toISOString (),
             message: options.message ?? 'Queued', slot, details };
         if (destination) Object.assign (job, { sourceId: destination.sourceId, sourceName: destination.sourceName, destinationName: destination.name });
+        if (source) Object.assign (job, { sourceId: source.id, sourceName: source.name });
         if (kind === 'backup') job.archive = id + '-' + archiveTimestamp (now);
         for (const key of ['requestedBy', 'slot', 'details'] as const) if (job[key] === undefined) delete job[key];
         this.state.transaction (() => {
@@ -205,7 +222,7 @@ export class BackupService {
         });
         const view = jobView (job);
         const run: RunRef = job.archive === undefined ? { id: job.id } : { id: job.id, archive: job.archive };
-        const timeoutMinutes = destination?.timeoutMinutes ?? REPOSITORY_TIMEOUT_MINUTES[kind] ?? 720;
+        const timeoutMinutes = destination?.timeoutMinutes ?? FIXED_TIMEOUT_MINUTES[kind] ?? 720;
         const repository = planRepository (plan);
         const controller = new AbortController ();
         this.controllers.set (job.id, controller);
@@ -215,15 +232,26 @@ export class BackupService {
             let note: string | undefined;
             const timeout = new AbortController ();
             let timer: ReturnType<typeof setTimeout> | undefined;
+            const cleanup = { removed: [] as string[], missing: 0 };
             const finish = (state: JobState, message: string, exitCode?: number) => {
                 const finished = this.state.updateJob (job.id, current => {
                     Object.assign (current, { state, message, exitCode, finishedAt: this.now ().toISOString (), statistics });
+                    if (kind === 'cleanup') current.details = { ...cleanup };
                     // Progress only describes a running create; the statistics replace it.
                     delete current.waitingSince; delete current.retryAt; delete current.progress;
                 });
-                if (kind === 'check' && finished && (state === 'done' || state === 'error')) this.recordCheck (repository.id, repository.location, finished);
+                if (kind === 'check' && repository && finished && (state === 'done' || state === 'error')) this.recordCheck (repository.id, repository.location, finished);
+                if (kind === 'cleanup' && finished && state !== 'cancelled') {
+                    this.state.audit ('system', 'restore.cleanup', id, { job: job.id, removed: cleanup.removed.length, folders: cleanup.removed.slice (0, 100), missing: cleanup.missing });
+                }
             };
-            const secret = repository.credential?.passphrase;
+            const cleaned = (folder: CleanupFolder, outcome: CleanupOutcome) => {
+                if (outcome === 'removed') cleanup.removed.push (folder.directory);
+                if (outcome === 'missing') cleanup.missing++;
+                // Each restore folder is handled once.
+                this.state.updateJob (folder.job, restore => { restore.details = { ...restore.details, cleanedAt: this.now ().toISOString () }; });
+            };
+            const secret = repository?.credential?.passphrase;
             try {
                 if (controller.signal.aborted || this.stopped) { finish ('cancelled', 'Cancelled before starting'); return; }
                 this.update (job.id, { state: 'running', message: 'Running', startedAt: this.now ().toISOString () });
@@ -242,8 +270,8 @@ export class BackupService {
                     progress: value => { this.progressed (job, value, expectedFiles); },
                     stage: report => { this.recordStage (job.id, report); },
                     recordBorgId: borgId => { if (destination) this.recordBorgId (destination, borgId); },
-                    recordSize: bytes => { this.recordSize (repository.id, repository.location, bytes); },
-                    note: message => { note = message; }
+                    recordSize: bytes => { if (repository) this.recordSize (repository.id, repository.location, bytes); },
+                    note: message => { note = message; }, cleaned
                 });
                 const [succeeded, warned, failed] = OUTCOME[kind];
                 if (timeout.signal.aborted) finish ('cancelled', 'Timed out after ' + String (timeoutMinutes) + ' minutes', code);

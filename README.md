@@ -95,6 +95,8 @@ See the [backup-management guide](docs/backup-management.md) for local and SSH p
   A local repository whose file system has less free space (percent) is shown as needing attention (default 10; 0 = never)
 - `sendmail_path`:\
   The MTA's sendmail program for notification emails (default `/usr/sbin/sendmail`)
+- `download_max_bytes`:\
+  Largest selection (by the browser's size estimate) that may be downloaded as a `.tar` file instead of restored; `0` disables downloads (default: no limit)
 - `client_config`: Information sent to client for UI behavior
   - `max_restore_entries_trivial`: User has to explicitly confirm restoration when more files are to be restored
   - `max_restore_size_trivial`: User has to explicitly confirm restoration when larger data is to be restored
@@ -200,7 +202,7 @@ If too many entries are selected (e.g. all but one in a large directory), chance
 
 After selecting the wanted items, one should select the backup date that should be used for restoration and start the process. Back on the entry page the restoration process will show up in the event log, where the requester (and administrators or other users allowed to restore from that backup) can cancel it while it is queued or running.
 
-When the process is finished, the restored entries will show up within the source's restore directory in `DESTINATION/DATE-TIME/USER-REQUEST`, for example `fileserver-local/2024-05-02-031500/alice-3fa94c1e/` (external sources, such as migrated legacy trees, leave out the `DESTINATION` level, as before). Every restore request gets its own folder, so two restores from the same backup never overwrite each other. The entry in the event log shows the full path. It is up to the administrator to [remove leftover restoration directories](#Cleanup-restore-directories).
+A selection can also be downloaded as a `.tar` file instead (when the repository is not busy and the server allows it). When the process is finished, the restored entries will show up within the source's restore directory in `DESTINATION/DATE-TIME/USER-REQUEST`, for example `fileserver-local/2024-05-02-031500/alice-3fa94c1e/` (external sources, such as migrated legacy trees, leave out the `DESTINATION` level, as before). Every restore request gets its own folder, so two restores from the same backup never overwrite each other. The entry in the event log shows the full path. It is up to the administrator to [remove leftover restoration directories](#Cleanup-restore-directories).
 
 
 # Bugs, Testing, Limitations, Contributions
@@ -285,7 +287,7 @@ nohup node --enable-source-maps ./server.js &
 
 ## Cleanup restore directories
 
-Example script for cleaning up restore directory `/local/_RESTORE` of an external source after 14 days; for backed-up sources the archive folders are one level deeper (`/local/_RESTORE/*/[1-9]*`)
+Sources with `restore.keepDays` have their old restore folders removed by the server (see the [backup-management guide](docs/backup-management.md#restores-downloads-and-cleanup)). For other restore directories, an example script for cleaning up restore directory `/local/_RESTORE` of an external source after 14 days; for backed-up sources the archive folders are one level deeper (`/local/_RESTORE/*/[1-9]*`)
 ```Shell
 #!/bin/sh
 tmp=`mktemp /tmp/borg_XXXXXXXXXXXX`

@@ -89,7 +89,7 @@ async function fixture (t) {
     app.use ('/api', statusRoutes ({ access, config, service, state, store, trees }));
     app.use ('/api', overviewRoutes ({ access, config, locks, maintenance: new Maintenance (store, state, service, { config }), service, state, store, trees, clock: () => NOW }));
     app.use ('/api', browseRoutes ({ access, config, trees }));
-    app.use ('/api', restoreRoutes ({ access, restores, state, store, trees }));
+    app.use ('/api', restoreRoutes ({ access, config, restores, state, store, trees }));
     app.use ('/api', jobRoutes ({ access, restores, service, state }));
     app.use ('/api', eventRoutes ({ access, events, service, state, store, heartbeatMs: 1000, logPollMs: 10 }));
     app.use ((error, _req, res, _next) => { res.status (error.name === 'ZodError' ? 400 : error.status ?? 500).json ({ error: error.message }); });
@@ -122,6 +122,8 @@ test ('every route checks the access level of the source', { timeout: 60000 }, a
     assert.deepEqual (await statuses (call, '/api/restore/web-local', 'POST', restore), [403, 403, 200, 200, 200]);
     await restores.idle ();
     assert.deepEqual (await statuses (call, '/api/restore/mail-local', 'POST', restore), [403, 403, 403, 403, 404]);
+    // Downloads need restore, too; the repository does not exist, so Borg fails before sending anything.
+    assert.deepEqual (await statuses (call, '/api/restore/web-local/tar', 'POST', restore), [403, 403, 500, 500, 500]);
     // Running and cancelling backups needs operate.
     assert.deepEqual (await statuses (call, '/api/destinations/web-local/run', 'POST', {}), [403, 403, 403, 202, 409]);
     const running = state.activeJobs (['backup'])[0];
@@ -157,8 +159,9 @@ test ('every route checks the access level of the source', { timeout: 60000 }, a
     // Job lists only contain what the user may see.
     const listed = [];
     for (const level of LEVELS) listed.push ((await (await call (level, '/api/jobs')).json ()).map (item => item.kind).sort ().join (','));
-    // Restore and above see every restore of web; nobody but administrators sees mail's backup or the initialization.
-    assert.deepEqual (listed, ['', 'backup,backup', 'backup,backup,restore,restore,restore', 'backup,backup,restore,restore,restore', 'backup,backup,backup,initialize,restore,restore,restore']);
+    // Restore and above see every restore and download of web; nobody but administrators sees mail's backup or the initialization.
+    assert.deepEqual (listed, ['', 'backup,backup', 'backup,backup,download,download,download,restore,restore,restore', 'backup,backup,download,download,download,restore,restore,restore',
+        'backup,backup,backup,download,download,download,initialize,restore,restore,restore']);
     const filtered = await (await call ('admin', '/api/jobs?kind=restore&destination=web-local')).json ();
     assert.deepEqual (filtered.map (item => item.destinationId), ['web-local', 'web-local', 'web-local']);
     // The main page and the overview.

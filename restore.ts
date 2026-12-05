@@ -14,6 +14,9 @@ import type { RepositoryLocks } from './repository-lock';
 import { permits } from './management-schema';
 import type { ManagedUser } from './management-schema';
 import type { Job, JobState, RestoreParams, StateStore } from './state-store';
+import { restorePatterns } from './restore-patterns';
+import { Downloads } from './download';
+import type { DownloadOptions } from './download';
 
 /** Snapshot taken when a restore is accepted, so later edits cannot redirect it. Never persisted. */
 export interface RestoreContext { repository?: string; args: string[]; env: NodeJS.ProcessEnv }
@@ -39,6 +42,7 @@ export interface RestoreQueueOptions {
     /** Give up when the repository stays locked by another program for this long. */
     maxExternalWaitMs?: number;
     runner?: RestoreRunner;
+    downloads?: DownloadOptions;
 }
 const DEFAULT_RETRY_DELAYS_MS = [60000, 120000, 300000, 600000];
 
@@ -67,7 +71,11 @@ export class RestoreQueue {
     private current = new Map<string, RestoreJob> ();
     private lanes = new Map<string, Promise<void>> ();
     private stopping = false;
-    constructor (private state: StateStore, private locks: RepositoryLocks, private options: RestoreQueueOptions = {}) {}
+    /** Selections sent as tar files; they are cancelled and stopped with the restores. */
+    readonly downloads: Downloads;
+    constructor (private state: StateStore, private locks: RepositoryLocks, private options: RestoreQueueOptions = {}) {
+        this.downloads = new Downloads (state, locks, options.downloads);
+    }
 
     enqueue (request: RestoreRequest, context: RestoreContext): RestoreJob {
         if (this.stopping) throw Object.assign (Error ('The server is stopping'), { status: 503 });
@@ -88,11 +96,12 @@ export class RestoreQueue {
     }
     /**
      * A queued restore leaves its lane at once, one waiting for its repository leaves the lock queue,
-     * and a running `borg extract` is terminated (it ends as cancelled when Borg has exited).
+     * and a running `borg extract` is terminated (it ends as cancelled when Borg has exited). A download
+     * ends its connection.
      */
     cancel (id: string): boolean {
         const entry = this.active.get (id);
-        if (!entry) return false;
+        if (!entry) return this.downloads.cancel (id);
         for (const ids of this.pending.values ()) {
             const index = ids.indexOf (id);
             if (index < 0) continue;
@@ -111,6 +120,7 @@ export class RestoreQueue {
     /** Ends every restore; they are recorded as interrupted. */
     async stop (): Promise<void> {
         this.stopping = true;
+        this.downloads.stop ();
         for (const ids of this.pending.values ()) for (const id of ids.splice (0)) {
             this.active.delete (id);
             this.finish (id, 'interrupted', 'Server stopped before this restore finished');
@@ -215,33 +225,9 @@ export async function extract (q: RestoreJob, context: RestoreContext, lockWait 
         log.write (JSON.stringify (qlog, null, 4));
         log.write ('\n***********\n\n');
 
-        let lastpath = '';
-        for (const e of q.params.list) {
-            // get all paths elements
-            let index = 0;
-            for (; index >= 0 && index < e.length-1; index = e.indexOf ('/', index+1)) {
-                if (lastpath.substring (0, index) !== e.substring (0, index)) {
-                    break;      // found unwalked directory part
-                }
-            }
-            // walk remaining directory parts
-            for (; index >= 0 && index < e.length-1; index = e.indexOf ('/', index+1)) {
-                log.write           ('dir  '+e.substring (0, index)+'\n');
-                await pat.writeFile ('+pf:'+e.substring (0, index)+'\n');
-            }
-            if (index >= 0) {
-                log.write           ('dir! '+e+'\n');
-                await pat.writeFile ('+pf:'+e.substring (0, index)+'\n');
-                await pat.writeFile ('+pp:'+e+'\n');
-            } else {
-                log.write           ('file '+e+'\n');
-                await pat.writeFile ('+pf:'+e+'\n');
-            }
-            lastpath = e;
-        }
-        // don't extract ANYTHING we haven't specifically added to the pattern
-        // that includes directories (so don't recurse here)
-        await pat.writeFile ('!*\n');
+        const selection = restorePatterns (q.params.list);
+        log.write (selection.log);
+        await pat.writeFile (selection.patterns);
         await pat.close();
         pat = undefined;
 

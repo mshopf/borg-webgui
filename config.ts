@@ -63,6 +63,7 @@ export function parseConfigValue (input: unknown): Config {
         maintenance_time: time (value.maintenance_time, 'maintenance_time', '05:00'),
         low_disk_percent: percent (value.low_disk_percent, 'low_disk_percent', 10),
         sendmail_path: absolute (value.sendmail_path, 'sendmail_path', '/usr/sbin/sendmail'),
+        ...value.download_max_bytes === undefined ? {} : { download_max_bytes: number (value.download_max_bytes, 'download_max_bytes') },
         client_config: {
             max_restore_entries_trivial: number (client.max_restore_entries_trivial, 'max_restore_entries_trivial', 1000),
             max_restore_size_trivial: number (client.max_restore_size_trivial, 'max_restore_size_trivial', 100 * 1024 * 1024)

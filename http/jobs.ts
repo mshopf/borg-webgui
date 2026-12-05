@@ -40,16 +40,19 @@ export function jobRoutes ({ access, restores, service, state }: JobDependencies
     router.get ('/jobs', (req, res) => {
         const user = access.principal (req);
         const { kind, destination: destinationId, repository, before, limit } = jobQuery.parse (req.query);
-        // Destination and repository IDs are both job targets, of different kinds.
+        // Destination, repository and (cleanup) source IDs are all job targets, of different kinds.
         const destination = destinationId ?? repository;
-        const scoped = (item: JobKind) => repository !== undefined ? REPOSITORY_KINDS.includes (item) : destinationId === undefined || !REPOSITORY_KINDS.includes (item);
+        const scoped = (item: JobKind) => repository !== undefined ? REPOSITORY_KINDS.includes (item)
+            : destinationId === undefined || (!REPOSITORY_KINDS.includes (item) && item !== 'cleanup');
         const kinds = (kind ?? [...jobKinds]).filter (scoped);
         const only = (targets: string[] | null) => destination === undefined ? targets : targets === null || targets.includes (destination) ? [destination] : [];
         // Each kind has its own rule; the newest `limit` of their union form the page.
         const classes: { kinds: JobKind[]; targets: string[] | null; requestedBy?: string }[] = user.admin
             ? [{ kinds, targets: only (null) }]
             : [{ kinds: kinds.filter (item => item === 'backup' || item === 'index'), targets: only (access.destinationsFor (user, 'browse')) },
-                { kinds: kinds.filter (item => item === 'restore'), targets: only (access.destinationsFor (user, 'restore')), requestedBy: user.id }];
+                { kinds: kinds.filter (item => item === 'restore' || item === 'download'), targets: only (access.destinationsFor (user, 'restore')), requestedBy: user.id },
+                // Cleanups belong to a source, not a destination.
+                ...destination === undefined ? [{ kinds: kinds.filter (item => item === 'cleanup'), targets: access.sourcesFor (user, 'restore') }] : []];
         const found = new Map<string, Job> ();
         for (const query of classes) {
             if (!query.kinds.length) continue;
@@ -77,7 +80,7 @@ export function jobRoutes ({ access, restores, service, state }: JobDependencies
         const { user, job } = visible (req);
         z.strictObject ({}).parse (req.body);
         if (!access.mayOperate (user, job)) return res.status (403).json ({ error: 'Access denied' });
-        if (job.kind === 'restore') {
+        if (job.kind === 'restore' || job.kind === 'download') {
             if (!restores.cancel (job.id)) return res.status (409).json ({ error: 'Job is not active' });
         } else service.cancel (job.id);
         state.audit (user.id, job.kind + '.cancel', job.target, job.handle === undefined ? { job: job.id } : { job: job.id, handle: job.handle });

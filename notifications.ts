@@ -135,6 +135,13 @@ export class Notifier {
             watch (subject, 'failed', compaction && { level: 'error', title: name + ': compaction failed', recovery: name + ': compaction succeeded again',
                 detail: compaction.message, jobId: compaction.id });
         }
+        for (const source of document.sources) {
+            if (source.restore.keepDays === 0) continue;
+            const name = 'Source ' + source.name;
+            const failure = lastFailure (this.state, source.id, ['cleanup']);
+            watch ({ type: 'source', id: source.id, name }, 'failed', failure && { level: 'error', title: name + ': cleanup of restore folders failed',
+                recovery: name + ': cleanup of restore folders succeeded again', detail: failure.message, jobId: failure.id });
+        }
         return { active, watched };
     }
 

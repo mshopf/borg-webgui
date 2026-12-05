@@ -30,7 +30,7 @@ liveUpdates ({
         if (data.kind === 'restore') {
             upsert (activity, data.restore);
             activity.splice (0, Math.max (0, activity.length - ACTIVITY_LIMIT));
-        } else {
+        } else if (data.kind !== 'download') {
             upsert (backupRuns, data.job);
             backupRuns.sort ((a, b) => a.queuedAt < b.queuedAt ? -1 : a.queuedAt > b.queuedAt ? 1 : 0);
             backupRuns.splice (0, Math.max (0, backupRuns.length - RUN_LIMIT));
@@ -134,7 +134,7 @@ function update_scheduled (backups, runs) {
     const log = document.getElementById ('backup-runs'); log.replaceChildren ();
     for (const run of runs.slice ().reverse ().slice (0, RUN_LIMIT)) {
         const row = document.createElement ('p');
-        const label = run.destinationName ? (run.sourceName ? run.sourceName + ' to ' : '') + run.destinationName : run.destinationId ?? run.repositoryId;
+        const label = run.destinationName ? (run.sourceName ? run.sourceName + ' to ' : '') + run.destinationName : run.destinationId ?? run.repositoryId ?? run.sourceName;
         const since = run.state !== 'waiting' ? '' : (run.waitingSince ? ' (since ' + new Date (run.waitingSince).toLocaleTimeString () + ')' : '') +
             (run.retryAt ? ' — next attempt ' + new Date (run.retryAt).toLocaleTimeString () : '');
         const progress = run.state !== 'running' || !run.progress ? '' : ' — ' + (run.progress.percent === undefined ? run.progress.files.toLocaleString () + ' files' : run.progress.percent + '%');

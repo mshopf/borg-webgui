@@ -5,7 +5,7 @@ import path from 'node:path';
 import { z } from 'zod';
 
 
-export const jobKinds = ['backup', 'index', 'initialize', 'restore', 'check', 'compact'] as const;
+export const jobKinds = ['backup', 'index', 'initialize', 'restore', 'check', 'compact', 'download', 'cleanup'] as const;
 export const jobStates = ['queued', 'waiting', 'running', 'done', 'warning', 'error', 'cancelled', 'interrupted', 'skipped'] as const;
 export const jobOrigins = ['manual', 'scheduled', 'catch-up'] as const;
 export type JobKind = typeof jobKinds[number];
@@ -40,9 +40,16 @@ export const restoreParamsSchema = z.strictObject ({
     archive: z.string (), list: z.array (z.string ()).min (1), short: z.string (), directory: z.string ()
 });
 export type RestoreParams = z.infer<typeof restoreParamsSchema>;
-/** What a job did beyond its statistics: e.g. whether a check verified the data. */
+/** What a job did beyond its statistics. */
 export const jobDetailsSchema = z.strictObject ({
-    verifyData: z.boolean ().optional ()
+    /** Checks: whether the data was verified. */
+    verifyData: z.boolean ().optional (),
+    /** Downloads: the selection and the bytes sent. */
+    archive: z.string ().optional (), paths: count.optional (), firstPath: z.string ().optional (), bytes: count.optional (),
+    /** Restores: when the cleanup handled their folder (removed it, or found it gone). */
+    cleanedAt: z.string ().optional (),
+    /** Cleanups: the restore folders removed, and how many were already gone. */
+    removed: z.array (z.string ()).optional (), missing: count.optional ()
 });
 export type JobDetails = z.infer<typeof jobDetailsSchema>;
 /** Runtime facts about a repository, bound to its location: size from `borg create --json` and the last check. */
@@ -288,10 +295,14 @@ export class StateStore {
             since: db.prepare (`SELECT ${JOB_COLUMNS} FROM jobs WHERE kind IN (SELECT value FROM json_each ($kinds)) AND queued_at >= $since
                 ORDER BY queued_at, rowid`),
             lastArchive: db.prepare (`SELECT max (archive) AS archive FROM jobs WHERE target = ? AND kind = 'backup'`),
+            toClean: db.prepare (`SELECT ${JOB_COLUMNS} FROM jobs WHERE kind = 'restore' AND source_id = ? AND finished_at < ?
+                AND state NOT IN ('queued', 'waiting', 'running') AND json_extract (details, '$.cleanedAt') IS NULL ORDER BY finished_at LIMIT 1000`),
             lastFiles: db.prepare (`SELECT json_extract (statistics, '$.files') AS files FROM jobs WHERE target = ? AND kind = 'backup'
                 AND state IN ('done', 'warning') AND json_extract (statistics, '$.files') IS NOT NULL ORDER BY queued_at DESC, rowid DESC LIMIT 1`),
             interrupt: db.prepare (`UPDATE jobs SET state = 'interrupted', finished_at = $now, waiting_since = NULL, retry_at = NULL,
                 message = CASE kind WHEN 'restore' THEN 'Server stopped before this restore finished'
+                    WHEN 'download' THEN 'Server stopped during this download'
+                    WHEN 'cleanup' THEN 'Server stopped before this cleanup finished'
                     ELSE 'Server stopped before this run finished; inspect the repository before retrying' END
                 WHERE state IN ('queued', 'waiting', 'running')`),
             getSlot: db.prepare ('SELECT outcome FROM schedule_slots WHERE destination_id = ? AND slot = ?'),
@@ -414,6 +425,10 @@ export class StateStore {
     /** Every job queued at or after `since`, oldest first. */
     jobsSince (kinds: readonly JobKind[], since: string): Job[] {
         return this.rows (this.statements.since, { kinds: JSON.stringify (kinds), since }).map (toJob);
+    }
+    /** Finished restores of a source whose folders were not removed yet, finished before `before` (at most 1000, oldest first). */
+    restoresToClean (sourceId: string, before: string): Job[] {
+        return this.statements.toClean.all (sourceId, before).map (row => toJob (jobRowSchema.parse (row)));
     }
     lastArchive (target: string): string | undefined {
         const value = this.statements.lastArchive.get (target)?.archive;

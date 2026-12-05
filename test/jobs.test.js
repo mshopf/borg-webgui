@@ -60,6 +60,8 @@ test ('runs persist across a restart, and active backups and restores become int
     const finished = service.enqueue ('web');
     await service.idle ();
     state.putJob (job ({ state: 'running', kind: 'initialize', queuedAt: '2026-12-03T01:00:00.000Z' }));
+    const download = job ({ state: 'running', kind: 'download', requestedBy: 'alice', queuedAt: '2026-12-03T01:30:00.000Z' });
+    state.putJob (download);
     state.putJob (job ({ kind: 'restore', target: 'web', state: 'waiting', handle: 'abcd1234', requestedBy: 'alice', queuedAt: '2026-12-03T02:00:00.000Z',
         waitingSince: '2026-12-03T02:00:01.000Z', params: { archive: '2026-12-01-030000', list: ['etc/'], short: 'etc/...', directory: '/restore/x' } }));
     state.close ();
@@ -72,6 +74,7 @@ test ('runs persist across a restart, and active backups and restores become int
     const initialization = restarted.runs ().find (run => run.kind === 'initialize');
     assert.equal (initialization.state, 'interrupted');
     assert.ok (initialization.finishedAt);
+    assert.deepEqual ([reopened.job (download.id).state, reopened.job (download.id).message], ['interrupted', 'Server stopped during this download']);
     const restore = reopened.jobByHandle ('abcd1234');
     assert.equal (restore.state, 'interrupted');
     assert.equal (restore.message, 'Server stopped before this restore finished');

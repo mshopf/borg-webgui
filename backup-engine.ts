@@ -8,6 +8,8 @@ import { once } from 'node:events';
 import { DEFAULT_RETENTION } from './management-schema';
 import type { Hook } from './management-schema';
 import type { DestinationPlan, RepositoryPlan } from './destinations';
+import { removeRestoreFolders } from './restore-cleanup';
+import type { CleanupPlan } from './restore-cleanup';
 import { backupStatisticsSchema } from './state-store';
 import type { BackupStatistics } from './state-store';
 import type { ExecutionContext, RunRef, StageName } from './backup-runtime';
@@ -169,15 +171,15 @@ function hookProblem (which: 'before' | 'after', result: HookResult, hook: Hook)
     return which + ' hook ' + (result.timedOut ? 'timed out after ' + limit : 'failed with exit code ' + String (result.code));
 }
 const DEFAULT_RETRY_DELAYS_MS = [60000, 120000, 300000, 600000];
-/** What a job does: back up or index a destination, or initialize, check or compact a repository. */
+/** What a job does: back up or index a destination, initialize, check or compact a repository, or remove old restore folders of a source. */
 export type ExecutionPlan = { kind: 'backup'; destination: DestinationPlan } | { kind: 'index'; destination: DestinationPlan }
     | { kind: 'initialize'; repository: RepositoryPlan } | { kind: 'compact'; repository: RepositoryPlan }
-    | { kind: 'check'; repository: RepositoryPlan; verifyData: boolean };
-/** The repository a job works on. */
-export function planRepository (plan: ExecutionPlan): RepositoryPlan {
-    return 'destination' in plan ? plan.destination.repository : plan.repository;
+    | { kind: 'check'; repository: RepositoryPlan; verifyData: boolean } | CleanupPlan;
+/** The repository a job works on; a cleanup has none. */
+export function planRepository (plan: ExecutionPlan): RepositoryPlan | undefined {
+    return 'destination' in plan ? plan.destination.repository : 'repository' in plan ? plan.repository : undefined;
 }
-function label (plan: ExecutionPlan): string {
+function label (plan: Exclude<ExecutionPlan, CleanupPlan>): string {
     if ('destination' in plan) return plan.kind + ' ' + plan.destination.sourceName + ' to ' + plan.destination.name;
     return plan.kind + ' ' + plan.repository.name;
 }
@@ -194,8 +196,9 @@ export function createBackupExecutor (onIndexed: (plan: DestinationPlan) => Prom
     const retryDelays = options.retryDelaysMs ?? DEFAULT_RETRY_DELAYS_MS;
     const minuteMs = options.minuteMs ?? 60000;
     return async (plan: ExecutionPlan, run: RunRef, signal: AbortSignal, context: ExecutionContext = {}): Promise<number> => {
+        if (plan.kind === 'cleanup') return removeRestoreFolders (plan, path.resolve ('log/backups', run.id + '.log'), signal, (folder, outcome) => { context.cleaned?.(folder, outcome); });
         const lockWait = options.lockWaitSeconds?.() ?? DEFAULT_LOCK_WAIT_SECONDS;
-        const repository = planRepository (plan);
+        const repository = 'destination' in plan ? plan.destination.repository : plan.repository;
         await fs.mkdir (path.resolve ('log/backups'), { recursive: true, mode: 0o700 });
         const log = new BackupLog (path.resolve ('log/backups', run.id + '.log'), repository.credential?.passphrase);
         const env = credentialEnvironment (repository.credential);

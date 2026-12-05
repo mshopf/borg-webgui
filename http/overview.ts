@@ -35,7 +35,7 @@ export interface Attention {
     kind: 'failed' | 'missed' | 'stale' | 'check-failed' | 'check-overdue' | 'low-disk' | 'key-not-exported';
     message: string;
     detail: string;
-    target: { sourceId: string; destinationId: string; jobId?: string } | { repositoryId: string; jobId?: string };
+    target: { sourceId: string; destinationId: string; jobId?: string } | { repositoryId: string; jobId?: string } | { sourceId: string; jobId: string };
     /** What the user may do about it: `run` the destination now, read the job's `log`, `check` the repository, export its key. */
     actions: ('run' | 'log' | 'check' | 'key-export')[];
 }
@@ -114,12 +114,19 @@ export function overviewRoutes ({ access, config, locks, maintenance, service, s
         const restores = state.jobs ({ kinds: ['restore'], targets: access.destinationsFor (user, 'restore'), requestedBy: user.id, limit: RESTORES })
             .filter (job => access.mayView (user, job)).reverse ().slice (0, RESTORES)
             .map (job => ({ ...service.present (job), canOperate: access.mayOperate (user, job) }));
+        const limit = config ().download_max_bytes;
         const result: Record<string, unknown> = { user: { id: user.id, admin: user.admin }, serverTimezone: timezone, sources,
+            downloads: { enabled: limit !== 0, maxBytes: limit ?? null },
             attention: attention.sort ((a, b) => (a.level === b.level ? 0 : a.level === 'error' ? -1 : 1)), restores };
         if (user.admin) {
             const health = new Map (document.repositories.map (repository => [repository.id, maintenance.health (repository, now)]));
             result.repositories = repositories (document, locks, store, health);
             attention.push (...repositoryAttention (document, health, state));
+            for (const source of document.sources) {
+                const cleanup = lastFailure (state, source.id, ['cleanup']);
+                if (cleanup) attention.push ({ level: 'error', kind: 'failed', message: 'Source ' + source.name + ': the last cleanup of restore folders failed',
+                    detail: cleanup.message, target: { sourceId: source.id, jobId: cleanup.id }, actions: ['log'] });
+            }
             attention.sort ((a, b) => (a.level === b.level ? 0 : a.level === 'error' ? -1 : 1));
         }
         res.setHeader ('Cache-Control', 'no-store');
