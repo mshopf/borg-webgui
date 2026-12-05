@@ -3,7 +3,7 @@
 import { useEffect, useMemo, useRef, useState } from 'preact/hooks';
 import { errorText, json } from './api.js';
 import { bytes, count, duration, elapsed, when } from './format.js';
-import { active, groupByDay, jobItems, logLevel, matches, progressNote, removedText, restoreTarget, selection, stages, stateLabel, summary, tone, trend } from './jobs-model.js';
+import { active, capLog, groupByDay, jobItems, logLevel, matches, progressNote, removedText, restoreTarget, selection, stages, stateLabel, summary, tone, trend } from './jobs-model.js';
 import { Check, Empty, Notice, Seg, StatusLabel, Toggle, useNow, useStore } from './components.js';
 import { followLog } from './events.js';
 import { formatRoute } from './route.js';
@@ -222,10 +222,9 @@ function Log ({ stream, download }: { stream: string; download: string }) {
         output: data => { setOutput ({ ...data, loaded: true }); },
         append: added => {
             setOutput (current => {
-                const all = current.text + added;
+                const kept = capLog (current.text + added, LOG_LIMIT);
                 // A queued job's log appears once it starts.
-                return all.length > LOG_LIMIT ? { ...current, available: true, text: all.slice (all.indexOf ('\n', all.length - LOG_LIMIT) + 1), truncated: true }
-                    : { ...current, available: true, text: all };
+                return { ...current, available: true, text: kept.text, truncated: current.truncated || kept.truncated };
             });
         },
         end: () => {}

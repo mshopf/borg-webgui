@@ -64,8 +64,8 @@ backup listings, and logs require authentication and are filtered by permissions
 ### Sign-in and sessions
 
 The web UI (`/`) shows its sign-in view whenever the server has no session for the
-browser and continues where it was afterwards; `/?next=PATH` returns to `PATH` after
-signing in. **Sign out** is in the user menu at the top right.
+browser and continues where it was afterwards; `/?next=PATH` returns to `PATH` (a path on
+this server) after signing in. **Sign out** is in the user menu at the top right.
 A sign-in creates a session: the browser receives the cookie `borg_session`
 (`HttpOnly`, `SameSite=Strict`, `Path=/`, and `Secure` when served over HTTPS), and
 `var/state.db` stores only a SHA-256 hash of it with the user, times, client address
@@ -346,9 +346,11 @@ Server-Sent-Events stream, `GET /api/events` (cookie or Basic authentication):
 
 Permissions are checked for every event, with the user's current access levels. A
 comment line every 25 seconds keeps proxies from closing the stream; the stream
-ends when its session ends. After a reconnect the UI reloads its data, and it
-refreshes it every five minutes in case anything was missed; a change of the user's
-own account reloads what the user may see. A reverse proxy must
+ends when its session ends. After a reconnect the UI reloads its data together with
+the session, and it refreshes it every five minutes in case anything was missed; when
+the user's access changed, it drops what it loaded under the old access (jobs, the
+configuration) and shows only what the user may use now. Events that arrive while
+data loads are applied again after it, so an older answer never undoes them. A reverse proxy must
 not buffer these responses (they carry `X-Accel-Buffering: no` for nginx).
 
 ### Progress and stages

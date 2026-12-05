@@ -144,7 +144,7 @@ function UserEditor ({ config, saved, onClose }: { config: AdminConfig; saved?: 
     const short = draft.password !== undefined && draft.password.length < 12;
     return (
         <div class="edg">
-            {editing.stale && <><span /><Notice tone="warn" action={<button type="button" class="btn s" onClick={editing.reload}>Reload</button>}>{CONFLICT}</Notice></>}
+            {editing.stale && <><span /><Notice tone="warn" action={<button type="button" class="btn s" disabled={editing.busy} onClick={() => { void editing.reload (); }}>Reload</button>}>{CONFLICT}</Notice></>}
             {editing.error && <><span /><Notice>{editing.error}</Notice></>}
             {!base && <>
                 <span>User name</span>
@@ -168,11 +168,11 @@ function UserEditor ({ config, saved, onClose }: { config: AdminConfig; saved?: 
             </div>
             <span />
             <div class="line">
-                <button type="button" class="btn s primary" disabled={editing.busy || short || (!base && !draft.password) || (base !== undefined && editing.changed === 0)}
+                <button type="button" class="btn s primary" disabled={editing.busy || editing.stale || short || (!base && !draft.password) || (base !== undefined && editing.changed === 0)}
                     onClick={() => { void editing.save ().then (stored => { if (stored && !base) onClose (); }); }}>Save user</button>
                 <button type="button" class="btn s" onClick={onClose}>{base && editing.changed === 0 ? 'Close' : 'Cancel'}</button>
                 {base && !self && (deleting
-                    ? <><span class="hint">Delete {base.id}? Its sessions end.</span><button type="button" class="btn s danger" onClick={() => { void editing.remove ().then (done => { if (done) onClose (); }); }}>Delete user</button></>
+                    ? <><span class="hint">Delete {base.id}? Its sessions end.</span><button type="button" class="btn s danger" disabled={editing.busy || editing.stale} onClick={() => { void editing.remove ().then (done => { if (done) onClose (); }); }}>Delete user</button></>
                     : <button type="button" class="btn s ghost danger" onClick={() => { setDeleting (true); }}>Delete user</button>)}
             </div>
         </div>

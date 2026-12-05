@@ -180,3 +180,9 @@ test ('symlink targets longer than the read window stay readable in both views',
         assert.deepEqual (Object.keys (snapshot.c).sort (), ['after', 'long']);
     }
 });
+
+test ('the revision of an archive table changes when a prune and a new backup keep the count', () => {
+    const { indexRevision } = require ('../dist/trees');
+    assert.equal (indexRevision ([null, 'a-2024-01-01-120000']), indexRevision ([null, 'a-2024-01-01-120000']));
+    assert.notEqual (indexRevision ([null, 'a-2024-01-01-120000', 'a-2024-01-02-120000']), indexRevision ([null, 'a-2024-01-02-120000', 'a-2024-01-03-120000']));
+});

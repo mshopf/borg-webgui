@@ -137,11 +137,10 @@ test ('access: the audit log, newest first, in words, with older pages on demand
 test ('access: notifications and metrics with write-only tokens, a test message per channel, and conflicts', async t => {
     const puts = [];
     let testAnswer = () => ({ results: [{ channel: 'email', ok: true }, { channel: 'webhook', ok: false, error: 'The webhook answered 500' }] });
-    let conflict = false;
     const page = await open (t, (url, options, body, state) => {
         if (url === '/api/admin/settings' && options.method === 'PUT') {
             puts.push (body);
-            if (conflict) return reply ({ error: 'Settings were changed meanwhile; reload before saving' }, 409);
+            if (body.revision !== state.config.settings.revision) return reply ({ error: 'Settings were changed meanwhile; reload before saving' }, 409);
             const { webhookToken, clearWebhookToken, ...notifications } = body.settings.notifications;
             const { token, clearToken, ...metrics } = body.settings.metrics;
             const previous = state.config.settings;
@@ -195,17 +194,27 @@ test ('access: notifications and metrics with write-only tokens, a test message 
     assert.deepEqual (puts[1].settings.notifications, { email: ['ops@example.org', 'oncall@example.org'], webhook: 'https://hooks.example.org/backup', staleHours: null, warnings: true, clearWebhookToken: true });
     assert.deepEqual (puts[1].settings.metrics, { enabled: true });
     assert.equal (puts[1].revision, 2);
-    // Someone else saves meanwhile: the draft stays until Reload.
+    // Someone else saves meanwhile: the save is refused, the draft stays until Reload.
     await input (control ('Email recipients'), 'me@example.org');
     state.config.settings = { ...state.config.settings, revision: 9, notifications: { ...state.config.settings.notifications, email: ['team@example.org'] } };
-    EventSource.instances[0].emit ('config', { changes: [{ collection: 'settings', id: 'settings', revision: 9 }] });
-    await settle ();
-    assert.match (panel.querySelector ('.notice.warn').textContent, /^Changed by someone else/);
-    conflict = true;
     button (panel, 'Save settings').click (); await settle ();
     assert.equal (puts[2].revision, 3);
     assert.match (panel.querySelector ('[role=alert]').textContent, /^Not saved: Settings were changed meanwhile/);
+    assert.match (panel.querySelector ('.notice.warn').textContent, /^Changed by someone else/);
+    assert.equal (button (panel, 'Save settings').disabled, true);
+    assert.equal (control ('Email recipients').value, 'me@example.org');
+    // Reload reads the stored settings; the change event may not have arrived yet.
     button (panel, 'Reload').click (); await settle ();
     assert.equal (control ('Email recipients').value, 'team@example.org');
     assert.equal (panel.querySelector ('.notice'), null);
+    await input (control ('Email recipients'), 'me@example.org');
+    button (panel, 'Save settings').click (); await settle ();
+    assert.equal (puts[3].revision, 9);
+    // A change event while editing: no saving with the outdated revision.
+    await input (control ('Email recipients'), 'you@example.org');
+    state.config.settings = { ...state.config.settings, revision: 11 };
+    EventSource.instances[0].emit ('config', { changes: [{ collection: 'settings', id: 'settings', revision: 11 }] });
+    await settle ();
+    assert.match (panel.querySelector ('.notice.warn').textContent, /^Changed by someone else/);
+    assert.equal (button (panel, 'Save settings').disabled, true);
 });

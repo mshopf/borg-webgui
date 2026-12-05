@@ -191,24 +191,33 @@ large folders (**Load more entries**).
 
 The right column is the archive timeline. The ruler at the top has one tick per backup,
 oldest on the left; shading marks where backups are daily, weekly or monthly. Each
-row shows when its entry existed: a file's versions alternate between two shades,
-folders are grey. A line marks the **pinned backup**: click the ruler or a bar, use the
+row shows when its entry existed: a file's versions alternate between two shades (a
+file that returns unchanged after a gap keeps its shade), folders are grey. A line marks the **pinned backup**: click the ruler or a bar, use the
 arrow keys on the focused ruler, or **◀ ▶**. Entries that are not in the pinned backup
 are dimmed and tagged "Not in this backup"; entries removed later are tagged "Deleted
 after DATE". **Hide missing entries** hides the dimmed ones. In one-backup mode the
 pinned backup is the one shown.
 
-Tick the files and folders to restore. A ticked folder restores all of it, including
+Tick the files and folders to restore (users who may only browse a source see no
+checkboxes there). A ticked folder restores all of it, including
 entries that are not loaded. A partly ticked folder (a dash) has some ticked entries
 below it. In one-backup mode, ticking every loaded entry of a large folder ticks the
 folder only once its last page is loaded. Switching between the two modes, or to
-another backup, keeps the ticked entries that exist there and says how many do not.
+another backup, keeps the ticked entries that exist there and says how many do not. A
+folder that is ticked only because all its entries are carries over as those entries.
+In a large folder, ticked entries beyond the pages searched stay ticked, tagged "Not
+checked", until a page lists them or the last page shows that the backup lacks them.
+When the backups change while the page is open (a prune, a new backup), the browser loads
+them again and keeps the pinned backup and the ticked entries where they still exist.
 
 The tray at the bottom summarises the selection with upper bounds for the number of
 files and their size. In all-versions mode, **from** lists the backups that hold all
 selected entries; consecutive backups in which nothing selected changed form one
-choice, and you have to choose one. In one-backup mode the pinned backup is used.
-Large restores (see `client_config`) ask for confirmation. After **Restore**, the tray
+choice, and you have to choose one. In one-backup mode the pinned backup is used;
+**Restore** and **Download as .tar** wait until its tree is loaded.
+Large restores (see `client_config`) ask for confirmation. The index keeps only the
+newest size of each entry: when the backup restored from holds older versions, the
+tray says "size unknown for older versions" and always asks. After **Restore**, the tray
 follows the restore job: why it waits, where it wrote the files, and a link to it in
 Jobs. **Download as .tar** (when the server allows downloads, see
 `download_max_bytes`) saves the selection from the same backup as a tar file in the
@@ -216,11 +225,11 @@ browser instead; the selection stays. When the repository is busy or the selecti
 larger than downloads may be, the tray says so and offers **Restore**.
 
 > [!IMPORTANT]
-> Humans consider dates, when they worked on a file, not when a backup is done. As backups are typically done during the night, often past midnight, all backups performed between 12am and 6am are considered to contain the state of the previous date and displayed accordingly. Tooltips and the pinned backup show the true backup times and dates.
+> Humans consider dates, when they worked on a file, not when a backup is done. As backups are typically done during the night, often past midnight, all backups performed between 12am and 6am (local time in the browser) are considered to contain the state of the previous date and displayed accordingly. Tooltips and the pinned backup show the true backup times and dates.
 
 The restored entries appear within the source's restore directory in `DESTINATION/DATE-TIME/USER-REQUEST`, for example `fileserver-local/2024-05-02-031500/alice-3fa94c1e/` (external sources, such as migrated legacy trees, leave out the `DESTINATION` level). Every restore request gets its own folder, so two restores from the same backup never overwrite each other. The restore job shows the full path. Sources with **Remove restores after** remove these folders that many days later (see [cleanup](#downloads-and-cleanup-of-restore-folders)).
 
-Sizes use the latest indexed file metadata and maximum directory totals; they are estimates, not historical sizes. One-backup mode is fast with the indexed `bOt1` format of the restore index; older `bOt0` files are scanned (see [restore index](#restore-index) to upgrade them).
+Sizes use the latest indexed file metadata and maximum directory totals; they are estimates, not historical sizes. In one-backup mode a file's size and time are shown only where that backup holds its newest version. One-backup mode is fast with the indexed `bOt1` format of the restore index; older `bOt0` files are scanned (see [restore index](#restore-index) to upgrade them).
 
 ## Jobs
 
@@ -258,7 +267,9 @@ parts:
 
 **Save source** saves the source and all its destinations; the header counts unsaved
 fields and **Discard** drops them. If someone else saves the same source meanwhile,
-your changes stay and **Reload** shows the saved version. Deleting a source keeps its
+your changes stay but cannot be saved; **Reload** reads the saved version from the
+server and replaces them (the same holds for repositories, credentials, users and
+settings). Deleting a source keeps its
 archives, restore indexes and logs.
 
 ## Repositories

@@ -30,12 +30,15 @@ export function home (user: User): Route {
     return { view: 'jobs' };
 }
 /**
- * `?next=` of pages outside the single-page UI that sent the browser here to sign in. Only paths of
- * this site: `//host` or `/\host` would leave it.
+ * `?next=` of pages outside the single-page UI that sent the browser here to sign in: a path of this
+ * site other than the UI itself. Parsed as the browser would follow it (`/\host`, `/<tab>/host` leave the site).
  */
-export function nextTarget (search: string): string | undefined {
-    const next = new URLSearchParams (search).get ('next') ?? '';
-    return /^\/(?![/\\])/.test (next) && next !== '/' && !next.startsWith ('/?') && !next.startsWith ('/#') ? next : undefined;
+export function nextTarget (search: string, origin: string = window.location.origin): string | undefined {
+    const next = new URLSearchParams (search).get ('next');
+    if (!next) return undefined;
+    let url: URL;
+    try { url = new URL (next, origin); } catch { return undefined; }
+    return url.origin === origin && url.pathname !== '/' ? url.pathname + url.search + url.hash : undefined;
 }
 
 export function App ({ host = window.location.hostname }: { host?: string }) {
