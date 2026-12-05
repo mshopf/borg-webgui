@@ -41,7 +41,8 @@ export function statusRoutes ({ access, config, service, state, store, trees }: 
             if (permits (user, access.sourceOf (name), 'browse')) backups[name] = entry.archives.length - 1;
         }
         // The newest restores plus every active one, oldest first.
-        const restores = state.jobs ({ kinds: ['restore'], targets: access.destinationsFor (user, 'restore'), requestedBy: user.id, limit: config ().max_status_entries });
+        const restores = state.jobs ({ kinds: ['restore'], targets: access.destinationsFor (user, 'restore'), requestedBy: user.id, limit: config ().max_status_entries })
+            .filter (job => access.mayView (user, job));
         const listed = new Set (restores.map (job => job.id));
         restores.push (...state.activeJobs (['restore']).filter (job => !listed.has (job.id) && access.mayView (user, job)));
         restores.sort ((a, b) => a.queuedAt < b.queuedAt ? -1 : a.queuedAt > b.queuedAt ? 1 : 0);

@@ -49,9 +49,13 @@ export function restoreJob (job: Job | undefined): RestoreJob | undefined {
     if (job?.kind !== 'restore' || !job.handle || !job.requestedBy || !job.params) return undefined;
     return { ...job, kind: 'restore', handle: job.handle, requestedBy: job.requestedBy, params: job.params };
 }
-/** Who may see a restore, read its log and cancel it: the requester, administrators, users with `restore` on its source. */
+/**
+ * Who may see a restore, read its log and cancel it: the requester, administrators, users with `restore`
+ * on its source. A requester is only the account that existed then, not a later one of the same name.
+ */
 export function mayAccessRestore (user: ManagedUser, job: Job, sourceId: string | undefined): boolean {
-    return user.enabled && (user.admin || job.requestedBy === user.id || permits (user, sourceId, 'restore'));
+    const requester = job.requestedBy === user.id && (user.createdAt === undefined || Date.parse (job.queuedAt) >= Date.parse (user.createdAt));
+    return user.enabled && (user.admin || requester || permits (user, sourceId, 'restore'));
 }
 function queuedBehind (job: RestoreJob): string {
     return 'Queued until restore ' + job.handle + ' (' + job.requestedBy + ') has finished';

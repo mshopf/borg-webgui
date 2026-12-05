@@ -16,7 +16,7 @@ async function openStore (legacyUsers?: Record<string, { pwd: string }>): Promis
     // The server may be running: its active jobs must not be marked as interrupted.
     const state = await StateStore.open (path.resolve ('var'), new Date (), { recover: false });
     try {
-        return await ManagementStore.open (configurationDirectory (), { legacyUsers, audit: (action, target, detail) => {
+        return await ManagementStore.open (configurationDirectory (), { legacyUsers, removeOrphans: false, audit: (action, target, detail) => {
             state.audit ('system', action, target, detail);
             console.log ('Migrated the configuration: ' + JSON.stringify (detail));
         } });
@@ -57,7 +57,7 @@ async function createAdministrator (id: string): Promise<void> {
     await fs.mkdir (directory, { recursive: true, mode: 0o700 });
     await initializeJsonSettings (directory);
     const store = await openStore ();
-    const user = userSchema.parse ({ id, enabled: true, admin: true, access: {}, passwordHash: await argon2.hash (password) });
+    const user = userSchema.parse ({ id, createdAt: new Date ().toISOString (), enabled: true, admin: true, access: {}, passwordHash: await argon2.hash (password) });
     await store.update (draft => {
         if (draft.users.some (existing => existing.id === id)) throw Error ('User already exists; change it in the access administration');
         draft.users.push (user);

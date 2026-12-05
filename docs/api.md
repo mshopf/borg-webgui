@@ -275,7 +275,10 @@ stored revision (`409` "was changed meanwhile; reload before saving", or "no lon
 exists"); edits of other objects never conflict. A `revision` inside the object is
 ignored, so the object from `GET` can be sent back. The ID in the path must equal the
 object's ID. `changes` lists every object the write changed (deleting a source also
-changes the users that had access to it). Unknown objects in `DELETE` are `404`.
+changes the users that had access to it). Unknown objects in `DELETE` are `404`. An
+object created after a deletion gets a revision above the deleted one's, so a stale
+revision never matches its replacement. Adding a destination whose ID has job history of
+another source is `409`.
 
 **Source**
 
@@ -367,6 +370,10 @@ source host. Deleting a credential in use is `409`.
   "access": { "*": "none", "fileserver": "restore" },   // source IDs (existing) and *
   "password": "…" }                                     // write only, 12–1024 characters; required for new users
 ```
+
+The server records `createdAt` when it creates a user (not returned): restores and
+downloads requested before that time belong to an earlier account of the same name, so
+the new account does not see, read or cancel them as their requester.
 
 Disabling a user ends its sessions; a new password ends its other sessions (sessions
 are bound to the password hash, so this holds even after a crash). The last

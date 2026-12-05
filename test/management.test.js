@@ -67,6 +67,9 @@ test ('version 2 defaults are filled in and unsafe or inconsistent documents are
         [doc => { doc.repositories[0].credential = 'missing'; }, /Unknown credential missing in repository local/],
         [doc => { doc.sources[0].origin = { type: 'ssh-pull', host: 'h', user: 'root', credential: 'missing' }; }, /Unknown credential missing in source files/],
         [doc => { doc.sources[0].destinations.push ({ id: 'files-again', name: 'Again', repository: 'local' }); }, /Two destinations of source files use repository local/],
+        // Another ID for the same location is the same repository.
+        [doc => { doc.repositories.push ({ id: 'alias', name: 'Alias', location: '/backup/./files' }); doc.sources[0].destinations.push ({ id: 'files-again', name: 'Again', repository: 'alias' }); },
+            /Two destinations of source files use repository alias \(\/backup\/files\)/],
         [doc => { doc.sources[0].restore = { extractArgs: ['--sparse', '--exclude-from', '/etc/shadow'] }; }, /Allowed extract arguments/],
         [doc => { doc.sources[0].origin = { type: 'external' }; }, /External source files has no paths/],
         [doc => { doc.sources[0].origin = { type: 'external' }; doc.sources[0].paths = []; doc.sources[0].destinations[0].retention = { daily: 1 }; }, /have no retention or compression/],

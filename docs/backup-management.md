@@ -48,8 +48,14 @@ directories use `0700`. Management saves are serialized, validated, and replaced
 atomically. Every source, repository, credential and user has its own revision: a
 save names the revision it read, so a stale edit gets a conflict instead of silently
 losing another administrator's change, while edits of different objects never
-conflict. Passphrases are plaintext secrets in `etc/secrets`; they are never returned
-by the API, written to logs or recorded in the audit log. Back up `etc` securely.
+conflict. A deleted object's revisions are not reused: `revisionFloor` in
+`management.json` keeps the highest revision of any removed object, and a new object
+starts above it. Passphrases are plaintext secrets in `etc/secrets`; they are never returned
+by the API, written to logs or recorded in the audit log. A save writes new secret files
+before the document and removes deleted ones after it; when the document cannot be
+written, the secrets are put back. Secret files of a save interrupted by a crash
+(`credential-ID` without a credential, temporary files) are removed at the next start.
+Back up `etc` securely.
 
 Set `BORG_WEBGUI_CONFIG_DIR` to use another directory for `server.json`,
 `management.json` and `secrets`. The working directory still determines `var`, `log`,
@@ -119,7 +125,10 @@ the older `X-Borg-Admin: 1` is still accepted.
   ID is the archive prefix (`ID-YYYY-MM-DD-hhmmss`) and the name of its restore index;
   to change it, add a new destination. Destination IDs are unique, and none may be
   another's prefix followed by `-`, so that a prune never matches another
-  destination's archives. Two destinations of one source use different repositories.
+  destination's archives. Two destinations of one source use different repositories
+  (compared by their normalized location). A destination ID that still has job history
+  of another source cannot be added (`409`), so that history never appears under the
+  wrong source; it can be reused once that history is older than `job_history_days`.
 - A **repository** is a Borg repository (`location`: a path, relative to the server's
   working directory, or a Borg SSH address) with an optional credential and
   maintenance settings (scheduled checks, compaction; see

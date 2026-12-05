@@ -299,6 +299,7 @@ export class StateStore {
             since: db.prepare (`SELECT ${JOB_COLUMNS} FROM jobs WHERE kind IN (SELECT value FROM json_each ($kinds)) AND queued_at >= $since
                 ORDER BY queued_at, rowid`),
             lastArchive: db.prepare (`SELECT max (archive) AS archive FROM jobs WHERE target = ? AND kind = 'backup'`),
+            otherSource: db.prepare (`SELECT source_id FROM jobs WHERE target = ? AND kind IN ('backup', 'index', 'restore', 'download') AND source_id IS NOT ? LIMIT 1`),
             toClean: db.prepare (`SELECT ${JOB_COLUMNS} FROM jobs WHERE kind = 'restore' AND source_id = ? AND finished_at < ?
                 AND state NOT IN ('queued', 'waiting', 'running') AND json_extract (details, '$.cleanedAt') IS NULL ORDER BY finished_at LIMIT 1000`),
             lastFiles: db.prepare (`SELECT json_extract (statistics, '$.files') AS files FROM jobs WHERE target = ? AND kind = 'backup'
@@ -435,6 +436,12 @@ export class StateStore {
     /** Finished restores of a source whose folders were not removed yet, finished before `before` (at most 1000, oldest first). */
     restoresToClean (sourceId: string, before: string): Job[] {
         return this.statements.toClean.all (sourceId, before).map (row => toJob (jobRowSchema.parse (row)));
+    }
+    /** A source other than `sourceId` that has jobs of the destination `target` (null: jobs without a source), if any. */
+    otherSourceOf (target: string, sourceId: string): string | null | undefined {
+        const row = this.statements.otherSource.get (target, sourceId);
+        if (row === undefined) return undefined;
+        return typeof row.source_id === 'string' ? row.source_id : null;
     }
     lastArchive (target: string): string | undefined {
         const value = this.statements.lastArchive.get (target)?.archive;
