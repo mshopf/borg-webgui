@@ -92,7 +92,7 @@ Configuration and state files are written `0600`; back up `etc` securely. The [b
 - `sendmail_path`:\
   The MTA's sendmail program for notification emails (default `/usr/sbin/sendmail`)
 - `download_max_bytes`:\
-  Largest selection (by the browser's size estimate) that may be downloaded as a `.tar` file instead of restored; `0` disables downloads (default: no limit)
+  Largest selection (by the browser's size estimate, and by the bytes actually sent) that may be downloaded as a `.tar` file instead of restored; `0` disables downloads (default: no limit)
 - `client_config`: Information sent to the browser
   - `max_restore_entries_trivial`: Restoring more files needs an explicit confirmation
   - `max_restore_size_trivial`: Restoring more bytes needs an explicit confirmation

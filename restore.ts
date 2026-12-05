@@ -1,4 +1,3 @@
-import fs from 'node:fs';
 import { promises as fs_p } from 'node:fs';
 import { promises as stream_p } from 'node:stream';
 import cp from 'node:child_process';
@@ -8,7 +7,7 @@ import path from 'node:path';
 import readline from 'node:readline';
 import { normalizeRepository } from './backup-repository';
 import { DEFAULT_LOCK_WAIT_SECONDS } from './backup-engine';
-import { BORG_TERMINATION_GRACE_MS, sleep, terminate } from './backup-process';
+import { BORG_TERMINATION_GRACE_MS, BackupLog, sleep, terminate } from './backup-process';
 import { describeHolders, externalLockHolder, isLockTimeout } from './repository-lock';
 import type { RepositoryLocks } from './repository-lock';
 import { permits } from './management-schema';
@@ -58,6 +57,7 @@ function queuedBehind (job: RestoreJob): string {
     return 'Queued until restore ' + job.handle + ' (' + job.requestedBy + ') has finished';
 }
 function now (): string { return new Date ().toISOString (); }
+function redact (text: string, secret: string | undefined): string { return secret ? text.replaceAll (secret, '[redacted]') : text; }
 
 /**
  * Restores run one at a time per repository ("lane") and in parallel across repositories. Before Borg
@@ -145,8 +145,9 @@ export class RestoreQueue {
                 this.current.set (lane, job);
                 for (const other of this.pending.get (lane) ?? []) this.state.updateJob (other, item => { item.message = queuedBehind (job); });
                 console.log ('Starting restore process ' + job.handle);
-                const result = await this.runOne (job, entry.context, entry.controller.signal)
+                const outcome = await this.runOne (job, entry.context, entry.controller.signal)
                     .catch ((error: unknown) => ({ error: String (error), lines: 0, target: undefined }));
+                const result = outcome.error === undefined ? outcome : { ...outcome, error: redact (outcome.error, entry.context.env.BORG_PASSPHRASE) };
                 this.active.delete (id);
                 // A cancellation that arrives after Borg completed does not undo the restore.
                 if (result.error === undefined) this.finish (id, 'done', 'finished restoring ' + String (result.lines) + ' entries into ' + String (result.target));
@@ -208,12 +209,9 @@ export async function extract (q: RestoreJob, context: RestoreContext, lockWait 
     // Restore selections can be sensitive: keep the pattern file in a private directory.
     const workDirectory = await fs_p.mkdtemp (path.join (os.tmpdir (), 'borg-restore-'));
     const patternPath = path.join (workDirectory, 'borg-restore-' + q.handle + '.patterns');
-    // Appends: a retried attempt (lock held outside this server) keeps the earlier output.
-    const log = fs.createWriteStream ('log/'+q.handle+'.log', { flags: 'a', mode: 0o600 });
-    // use absolute path for patterns, as borg runs in a directory somewhere else
-    const logFinished = stream_p.finished (log);
-    // Observe write errors immediately, including before Borg's pipelines exist.
-    void logFinished.catch (() => {});
+    // Appends: a retried attempt (lock held outside this server) keeps the earlier output. Borg's
+    // output passes the same passphrase redaction as backup logs.
+    const log = new BackupLog ('log/' + q.handle + '.log', context.env.BORG_PASSPHRASE);
     let pat: fs_p.FileHandle | undefined;
     let killTimer: ReturnType<typeof setTimeout> | undefined;
     let abort: (() => void) | undefined;
@@ -271,8 +269,8 @@ export async function extract (q: RestoreJob, context: RestoreContext, lockWait 
             }
         };
         const linesOf = (input: NodeJS.ReadableStream) => readline.createInterface ({ input, crlfDelay: Infinity });
-        const stdoutDone = stream_p.pipeline (linesOf (borg.stdout), countit (false), log, { end: false });
-        const stderrDone = stream_p.pipeline (linesOf (borg.stderr), countit (true), log, { end: false });
+        const stdoutDone = stream_p.pipeline (linesOf (borg.stdout), countit (false), log.stream, { end: false });
+        const stderrDone = stream_p.pipeline (linesOf (borg.stderr), countit (true), log.stream, { end: false });
 
         const [ { code, signal: exitSignal } ] = await Promise.all ( [ borg_promise, stdoutDone, stderrDone ] ).catch (async (error: unknown) => {
             terminate (borg);
@@ -294,11 +292,7 @@ export async function extract (q: RestoreJob, context: RestoreContext, lockWait 
         if (abort) signal.removeEventListener ('abort', abort);
         if (killTimer) clearTimeout (killTimer);
         await pat?.close ();
-        log.end ();
-        try { await logFinished; }
-        finally {
-            log.destroy ();
-            await fs_p.rm (workDirectory, { recursive: true, force: true });
-        }
+        try { await log.close (); }
+        finally { await fs_p.rm (workDirectory, { recursive: true, force: true }); }
     }
 }

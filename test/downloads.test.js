@@ -46,10 +46,13 @@ const args = process.argv.slice(2);
 fs.writeFileSync('${dir}/export.json', JSON.stringify({ args, patterns: fs.readFileSync(args[args.indexOf('--patterns-from') + 1], 'utf8'), secret: process.env.BORG_PASSPHRASE }));
 const mode = fs.existsSync('${dir}/mode') ? fs.readFileSync('${dir}/mode', 'utf8') : 'ok';
 if (mode === 'locked') { console.error('Failed to create/acquire the lock /repo/web/lock.exclusive (timeout).'); process.exit(2); }
-if (mode === 'missing') { console.error('Archive web-local-x does not exist'); process.exit(2); }
-process.stdout.write('TAR:' + fs.readFileSync(args[args.indexOf('--patterns-from') + 1], 'utf8'));
+if (mode === 'missing') { console.error('Archive web-local-x does not exist (' + process.env.BORG_PASSPHRASE + ')'); process.exit(2); }
+if (mode === 'wait') setInterval(() => {}, 1000);
+else if (mode === 'huge') process.stdout.write('x'.repeat(2000));
+else process.stdout.write('TAR:' + fs.readFileSync(args[args.indexOf('--patterns-from') + 1], 'utf8'));
 if (mode === 'broken') { console.error('Data integrity error'); process.exit(2); }
 if (mode === 'slow') setInterval(() => process.stdout.write('more'), 50);
+if (mode === 'big') setTimeout(() => process.stdout.write('y'.repeat(2000)), 200);
 `, { mode: 0o755 });
     const hash = await argon2.hash (password);
     const store = await ManagementStore.open (path.join (dir, 'etc'));
@@ -152,9 +155,14 @@ test ('a busy repository or a Borg failure is refused before any byte; a failure
     const locked = await download ('restore');
     assert.equal (locked.status, 409);
     assert.equal ((await locked.json ()).error, 'The repository is locked by a program outside this server; request a restore instead');
+    // Borg's words go to the job log, redacted; clients see a fixed text.
     await mode ('missing');
     assert.equal ((await download ('restore')).status, 500);
-    assert.deepEqual (downloads (state).map (job => [job.state, job.message]).slice (1), [['error', 'Borg could not export the selection: Archive web-local-x does not exist']]);
+    const failed = downloads (state).at (-1);
+    assert.deepEqual ([failed.state, failed.message], ['error', 'Borg could not export the selection; see log']);
+    const failure = await fs.readFile ('log/backups/' + failed.id + '.log', 'utf8');
+    assert.match (failure, /Archive web-local-x does not exist \(\[redacted\]\)/);
+    assert.equal (failure.includes ('download-secret'), false);
     // Once streaming, a failure cannot change the status: the tar must not look complete.
     await mode ('broken');
     const broken = await download ('restore');
@@ -190,6 +198,35 @@ test ('downloads can be cancelled or interrupted, and are limited by download_ma
     await until (() => downloads (state).at (-1).state === 'cancelled', 'the interrupted download');
     assert.equal (downloads (state).at (-1).message, 'The download was interrupted');
     assert.equal ((await call ('restore', '/api/jobs/' + job.id + '/cancel', 'POST', {})).status, 409);
+});
+
+test ('download_max_bytes limits the bytes sent, not only the estimate; a cancel before the first byte answers the request', { timeout: 30000 }, async t => {
+    const { call, download, mode, state } = await fixture (t, { download_max_bytes: 1000 });
+    const selection = { archive: ARCHIVE, list: ['etc/hosts'], estimatedBytes: 10 };
+    // Larger than its estimate after the first bytes: Borg is stopped and the tar left incomplete.
+    await mode ('big');
+    const big = await download ('restore', selection);
+    assert.equal (big.status, 200);
+    await assert.rejects (big.text ());
+    await until (() => downloads (state).at (-1)?.state === 'error', 'the download over the limit');
+    const over = downloads (state).at (-1);
+    assert.equal (over.message, 'Over the download limit; request a restore');
+    assert.ok (over.details.bytes <= 1000);
+    // Already the first bytes are too many: refused before the tar starts.
+    await mode ('huge');
+    const huge = await download ('restore', selection);
+    assert.equal (huge.status, 413);
+    assert.equal ((await huge.json ()).error, 'Over the download limit; request a restore');
+    assert.equal (downloads (state).at (-1).state, 'error');
+    // Cancelled while Borg has not sent anything yet: the request is answered, not left open.
+    await mode ('wait');
+    const pending = download ('restore', selection);
+    await until (() => downloads (state).at (-1)?.state === 'running', 'the waiting download');
+    assert.equal ((await call ('other', '/api/jobs/' + downloads (state).at (-1).id + '/cancel', 'POST', {})).status, 200);
+    const cancelled = await pending;
+    assert.equal (cancelled.status, 409);
+    assert.equal ((await cancelled.json ()).error, 'Cancelled');
+    assert.equal (downloads (state).at (-1).state, 'cancelled');
 });
 
 test ('downloads can be disabled; the overview says whether they are allowed', { timeout: 30000 }, async t => {

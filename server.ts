@@ -1,11 +1,9 @@
 import express from 'express';
-import type { Request, Response, NextFunction } from 'express';
 import http from 'node:http';
 import https from 'node:https';
 import path from 'node:path';
 import fs from 'node:fs';
 import type { AddressInfo } from 'node:net';
-import { ZodError } from 'zod';
 import { LiveConfig, readConfig, requireJsonSettings } from './config';
 import { ManagementStore, configurationDirectory } from './management-store';
 import { AccessControl, protectMutation } from './access-control';
@@ -30,21 +28,13 @@ import { eventRoutes } from './http/events';
 import { jobRoutes } from './http/jobs';
 import { overviewRoutes } from './http/overview';
 import { pageRoutes } from './http/pages';
+import { errorHandler } from './http/errors';
 import { EventBus } from './events';
 import type { Config } from './types';
 
 function background (task: Promise<unknown>): void {
     void task.catch ((error: unknown) => { console.error (error); });
 }
-function errorHandler (error: unknown, _req: Request, res: Response, next: NextFunction): void {
-    if (error instanceof ZodError) { res.status (400).json ({ error: error.issues.map (issue => issue.path.join ('.') + ': ' + issue.message).join ('; ') }); return; }
-    console.error (error instanceof Error ? error.message : 'Request failed');
-    if (res.headersSent) { next (error); return; }
-    const status = typeof error === 'object' && error !== null && 'status' in error &&
-        typeof error.status === 'number' && error.status >= 400 && error.status < 600 ? error.status : 500;
-    res.status (status).json ({ error: status < 500 && error instanceof Error ? error.message : 'Request failed' });
-}
-
 /** With both ports configured, plain HTTP only redirects to HTTPS. */
 function listen (app: express.Express, config: Config, started: (server: http.Server) => void): void {
     const announce = (server: http.Server, what: string) => {

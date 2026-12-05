@@ -45,7 +45,7 @@ export function restoreRoutes ({ access, config, restores, state, store, trees }
             if (estimatedBytes === undefined) return res.status (400).json ({ error: 'estimatedBytes is required: downloads are limited to ' + String (limit) + ' bytes' });
             if (estimatedBytes > limit) return res.status (413).json ({ error: 'The selection is larger than downloads may be (' + String (limit) + ' bytes); request a restore instead' });
         }
-        await restores.downloads.serve (res, { plan: withSecrets (found, id => store.passphrase (id)), archive, list, user: user.id });
+        await restores.downloads.serve (res, { plan: withSecrets (found, id => store.passphrase (id)), archive, list, user: user.id, ...limit === undefined ? {} : { maxBytes: limit } });
         return undefined;
     });
     router.post ('/restore/:backup', (req, res) => {

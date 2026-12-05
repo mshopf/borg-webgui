@@ -155,12 +155,18 @@ apply). It takes a shared repository lock: when the repository is busy for 30 se
 (a backup, a check, or a program outside this server), it is refused with `409` and the
 reason ("The repository is in use by …; request a restore instead"). `download_max_bytes`
 in `server.json` limits downloads by the client's `estimatedBytes` (then required; `413`
-when larger, `400` when missing); `0` disables downloads (`403`); the overview's and
-`/api/status`'s `downloads` say so. Errors before the first byte are answered as usual
-(`500` when Borg fails); a failure while streaming ends the connection, so the file is
-incomplete rather than wrong. Each download is a `download` job of the requester (running
-while it streams; `details` has the selection and the bytes sent), audited as
-`restore.download`. Cancelling it, or closing the connection, stops Borg.
+when larger, `400` when missing) and by the bytes actually sent: a larger tar stops Borg,
+ends the connection and leaves the job as an error ("Over the download limit; request a
+restore"). `0` disables downloads (`403`); the overview's and `/api/status`'s `downloads`
+say so. Errors before the first byte are answered as usual (`500` "Borg could not export
+the selection; see log", with Borg's output in the job log; `409` when cancelled first);
+a failure while streaming ends the connection, so the file is incomplete rather than
+wrong. Each download is a `download` job of the requester (running while it streams;
+`details` has the selection and the bytes sent), audited as `restore.download`.
+Cancelling it, or closing the connection, stops Borg. Restore and download logs hide the
+repository passphrase like backup logs.
+
+A request body that is not valid JSON is answered `400` "Invalid JSON".
 
 `GET /api/status`: browsable trees (`backups`: destination → archive count), the client
 limits (`config`), `downloads` (as in the overview; the restore browser offers **Download
