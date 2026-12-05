@@ -60,7 +60,7 @@ export function restoreRoutes ({ access, config, restores, state, store, trees }
         // Repository, arguments and credential environment are fixed now; later edits cannot redirect the restore.
         const plan = withSecrets (found, id => store.passphrase (id));
         const job = restores.enqueue ({ backup: plan.id, sourceId: plan.sourceId, archive, list, user: user.id, directory: plan.restoreRoot },
-            { repository: plan.repository.location, args: [...plan.extractArgs], env: credentialEnvironment (plan.repository.credential) });
+            { repository: plan.repository.location, root: plan.restoreRoot, args: [...plan.extractArgs], env: credentialEnvironment (plan.repository.credential) });
         state.audit (user.id, 'restore.request', req.params.backup, { job: job.id, handle: job.handle, archive, paths: list.length, firstPath: list[0] });
         return res.json (job.handle);
     });

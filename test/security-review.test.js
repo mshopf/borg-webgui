@@ -102,3 +102,111 @@ test ('revisions stay monotonic across deleting and recreating an object', async
     const reopened = await ManagementStore.open (path.join (dir, 'etc'));
     assert.deepEqual ((await reopened.update (draft => { draft.credentials.push ({ id: 'key', name: 'Again' }); })).changes, [{ collection: 'credentials', id: 'key', revision: 4 }]);
 });
+
+const restoreJob = (dir, handle, archive = '2026-12-01-030000') => ({ id: 'job-' + handle, kind: 'restore', target: 'b', origin: 'manual', state: 'running',
+    queuedAt: new Date ().toISOString (), message: '', handle, requestedBy: 'alice',
+    params: { archive, list: ['srv/'], short: 'srv/', directory: path.join (dir, 'restore/b', archive, 'alice-' + handle) } });
+
+test ('a restore does not extract through a symbolic link on the way to its folder', async t => {
+    const dir = await sandbox (t, `require('node:fs').writeFileSync('extracted', 'x');\n`);
+    const outside = path.join (dir, 'outside');
+    await fs.mkdir (outside);
+    await fs.mkdir ('restore/b', { recursive: true });
+    await fs.symlink (outside, 'restore/b/2026-12-01-030000');
+    const job = restoreJob (dir, 'link0001');
+    await assert.rejects (extract (job, { repository: '/repo/b', root: path.join (dir, 'restore/b'), args: [], env: process.env }, 1), /not a plain directory below/);
+    assert.deepEqual (await fs.readdir (outside), []);
+    // A folder outside the restore root is refused as well.
+    const escaping = { ...job, params: { ...job.params, directory: path.join (dir, 'elsewhere/alice-link0001') } };
+    await assert.rejects (extract (escaping, { repository: '/repo/b', root: path.join (dir, 'restore/b'), args: [], env: process.env }, 1), /not a plain directory below/);
+});
+
+test ('restored files lose setuid and setgid bits; device nodes, FIFOs and sockets are removed; the folder stays closed meanwhile', async t => {
+    const probe = path.join (os.tmpdir (), 'borg-mknod-' + process.pid);
+    // Device nodes need CAP_MKNOD, which containers often lack.
+    const devices = require ('node:child_process').spawnSync ('mknod', [probe, 'c', '1', '3']).status === 0;
+    await fs.rm (probe, { force: true });
+    const dir = await sandbox (t, `const fs = require('node:fs'), net = require('node:net'), { spawnSync } = require('node:child_process');
+fs.writeFileSync('mode', (fs.statSync('.').mode & 0o777).toString(8));
+fs.mkdirSync('srv/bin', { recursive: true });
+fs.writeFileSync('srv/bin/setuid', ''); fs.chmodSync('srv/bin/setuid', 0o4755);
+fs.writeFileSync('srv/bin/setgid', ''); fs.chmodSync('srv/bin/setgid', 0o2711);
+fs.writeFileSync('srv/bin/plain', ''); fs.chmodSync('srv/bin/plain', 0o755);
+fs.symlinkSync(process.env.OUTSIDE_FILE, 'srv/bin/link');
+spawnSync('mkfifo', ['srv/fifo']);
+${devices ? "spawnSync('mknod', ['srv/null', 'c', '1', '3']);" : ''}
+net.createServer().listen('srv/socket', () => { console.log('srv/'); process.exit(0); });
+`);
+    const outsideFile = path.join (dir, 'outside-setuid');
+    await fs.writeFile (outsideFile, '');
+    await fs.chmod (outsideFile, 0o4755);
+    process.env.OUTSIDE_FILE = outsideFile;
+    const job = restoreJob (dir, 'priv0001');
+    const result = await extract (job, { repository: '/repo/b', root: path.join (dir, 'restore/b'), args: [], env: process.env }, 1);
+    assert.equal (result.error, undefined);
+    const folder = job.params.directory;
+    assert.equal (await fs.readFile (path.join (folder, 'mode'), 'utf8'), '700');
+    assert.equal ((await fs.stat (folder)).mode & 0o777, 0o777 & ~process.umask ());
+    const mode = async file => ((await fs.lstat (path.join (folder, file))).mode & 0o7777).toString (8);
+    assert.deepEqual ([await mode ('srv/bin/setuid'), await mode ('srv/bin/setgid'), await mode ('srv/bin/plain')], ['755', '711', '755']);
+    assert.deepEqual ((await fs.readdir (path.join (folder, 'srv'))).sort (), ['bin']);
+    // The symbolic link was not followed.
+    assert.equal ((await fs.stat (outsideFile)).mode & 0o7777, 0o4755);
+    const log = await fs.readFile ('log/priv0001.log', 'utf8');
+    assert.match (log, /Removed setuid\/setgid bits: srv\/bin\/setuid \(4755 -> 755\)\n/);
+    assert.match (log, /Removed setuid\/setgid bits: srv\/bin\/setgid \(2711 -> 711\)\n/);
+    assert.match (log, /Removed FIFO: srv\/fifo\n/);
+    assert.match (log, /Removed socket: srv\/socket\n/);
+    if (devices) assert.match (log, /Removed device node: srv\/null\n/);
+});
+
+test ('a reused restore handle never sees an old log; pruning removes the logs of pruned restores but keeps restores awaiting cleanup', async t => {
+    const crypto = require ('node:crypto');
+    const { StateStore } = require ('../dist/state-store');
+    const { RestoreQueue } = require ('../dist/restore');
+    const { RepositoryLocks } = require ('../dist/repository-lock');
+    const { ManagementStore } = require ('../dist/management-store');
+    const { BackupService } = require ('../dist/backup-runtime');
+    const { seed } = require ('./v2');
+    const dir = await sandbox (t);
+    const state = await StateStore.open (path.join (dir, 'var'));
+    t.after (() => state.close ());
+    // A log left by a pruned restore whose handle comes up again.
+    await fs.mkdir ('log');
+    await fs.writeFile ('log/aaaaaaaa.log', 'old restore of someone else\n');
+    const handles = [Buffer.from ('aaaaaaaa', 'hex'), Buffer.from ('bbbbbbbb', 'hex')];
+    const randomBytes = crypto.randomBytes;
+    t.mock.method (crypto, 'randomBytes', size => handles.shift () ?? randomBytes (size));
+    const queue = new RestoreQueue (state, new RepositoryLocks (), { runner: async job => ({ lines: 1, target: job.params.directory }) });
+    const job = queue.enqueue ({ backup: 'b', sourceId: 'web', archive: 'a', list: ['x'], user: 'alice', directory: path.join (dir, 'restore') }, { repository: '/repo', root: path.join (dir, 'restore'), args: [], env: {} });
+    await queue.idle ();
+    t.mock.restoreAll ();
+    assert.equal (job.handle, 'bbbbbbbb');
+    assert.equal (await fs.readFile ('log/bbbbbbbb.log', 'utf8'), '');
+
+    const store = await ManagementStore.open (path.join (dir, 'etc'));
+    await seed (store, { backups: [{ id: 'b', name: 'B', mode: 'local', repository: '/repo/b', sources: ['/srv'], sourceId: 'web' }] });
+    await store.update (draft => { draft.sources[0].restore.keepDays = 3; });
+    const old = (handle, details) => {
+        state.putJob ({ id: 'old-' + handle, kind: 'restore', target: 'b', sourceId: 'web', origin: 'manual', requestedBy: 'alice', state: 'done', handle,
+            queuedAt: '2026-01-01T00:00:00.000Z', finishedAt: '2026-01-01T00:01:00.000Z', message: 'done', details,
+            params: { archive: 'a', list: ['x'], short: 'x', directory: path.join (dir, 'restore/a/alice-' + handle) } });
+        return fs.writeFile ('log/' + handle + '.log', 'log of ' + handle);
+    };
+    await old ('cccccccc', { cleanedAt: '2026-01-05T00:00:00.000Z' });
+    await old ('dddddddd');
+    const service = new BackupService (store, state, async () => 0, { historyDays: () => 30, clock: () => new Date ('2026-06-01T00:00:00Z') });
+    service.tick (new Date ('2026-06-01T00:00:00Z'));
+    await service.stop ();
+    // The cleaned restore and its log are gone; the one whose folder was not removed yet stays.
+    assert.deepEqual ([state.job ('old-cccccccc'), state.job ('old-dddddddd')?.handle], [undefined, 'dddddddd']);
+    for (let i = 0; i < 100 && await fs.access ('log/cccccccc.log').then (() => true, () => false); i++) await new Promise (resolve => { setTimeout (resolve, 10); });
+    await assert.rejects (fs.access ('log/cccccccc.log'));
+    await fs.access ('log/dddddddd.log');
+    // Without keepDays nothing removes the folder, so the restore is pruned like other jobs.
+    await store.update (draft => { draft.sources[0].restore.keepDays = 0; });
+    const later = new BackupService (store, state, async () => 0, { historyDays: () => 30 });
+    later.tick (new Date ('2026-06-02T00:00:00Z'));
+    await later.stop ();
+    assert.equal (state.job ('old-dddddddd'), undefined);
+});

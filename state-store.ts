@@ -317,7 +317,9 @@ export class StateStore {
             audit: db.prepare ('INSERT INTO audit (at, user, action, target, detail) VALUES (?, ?, ?, ?, ?)'),
             listAudit: db.prepare ('SELECT id, at, user, action, target, detail FROM audit WHERE ($before IS NULL OR at < $before) ORDER BY at DESC, id DESC LIMIT $limit'),
             sameAuditTime: db.prepare ('SELECT id, at, user, action, target, detail FROM audit WHERE at = ? AND id < ? ORDER BY id DESC'),
-            pruneJobs: db.prepare (`DELETE FROM jobs WHERE queued_at < ? AND state NOT IN ('queued', 'waiting', 'running')`),
+            pruneJobs: db.prepare (`DELETE FROM jobs WHERE queued_at < $cutoff AND state NOT IN ('queued', 'waiting', 'running')
+                AND NOT (kind = 'restore' AND json_extract (details, '$.cleanedAt') IS NULL AND source_id IN (SELECT value FROM json_each ($sources)))
+                RETURNING kind, handle`),
             pruneSlots: db.prepare ('DELETE FROM schedule_slots WHERE slot < ?'),
             pruneAudit: db.prepare ('DELETE FROM audit WHERE at < ?'),
             putSession: db.prepare ('INSERT INTO sessions (id_hash, user, created, last_seen, expires, address, user_agent, credential) VALUES (?, ?, ?, ?, ?, ?, ?, ?)'),
@@ -490,13 +492,18 @@ export class StateStore {
         return rows.reverse ();
     }
 
-    /** Removes finished jobs, slot records and audit entries older than `cutoff`. */
-    prune (cutoff: Date): void {
+    /**
+     * Removes finished jobs, slot records and audit entries older than `cutoff`. Restores of `cleanupSources`
+     * (sources that remove old restore folders) stay until a cleanup handled their folder. Returns the
+     * handles of the removed restores, whose logs are due for removal.
+     */
+    prune (cutoff: Date, cleanupSources: readonly string[] = []): string[] {
         const time = cutoff.toISOString ();
-        this.transaction (() => {
-            this.statements.pruneJobs.run (time);
+        return this.transaction (() => {
+            const removed = this.statements.pruneJobs.all ({ cutoff: time, sources: JSON.stringify (cleanupSources) });
             this.statements.pruneSlots.run (time);
             this.statements.pruneAudit.run (time);
+            return removed.flatMap (row => row.kind === 'restore' && typeof row.handle === 'string' ? [row.handle] : []);
         });
     }
 

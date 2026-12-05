@@ -41,7 +41,9 @@ copying the files, or use `sqlite3 var/state.db ".backup copy.db"`. Earlier vers
 kept runs in `var/backup-state.json`; it is imported on the first start and renamed
 to `var/backup-state.json.migrated`, which can be deleted afterwards. Jobs,
 slot records and audit entries older than `job_history_days` in `server.json`
-(default 400) are removed; log files stay on disk.
+(default 400) are removed, together with the logs of removed restores (so that a later
+restore with the same handle starts with an empty log); other log files stay on disk.
+Restores of a source with `keepDays` stay until the cleanup handled their folder.
 
 Configuration and state files are written as mode `0600`; newly created private
 directories use `0700`. Management saves are serialized, validated, and replaced
@@ -418,9 +420,18 @@ maintenance time removes the folders of that source's restores that finished mor
 nothing else is left in it; anything else in the restore directory stays. A folder is
 only removed when it lies below the source's current restore directory and every folder
 on the way is a real directory, not a symbolic link. What was removed is listed in the job and the audit log
-(`restore.cleanup`). Restores older than `job_history_days` are no longer known, so their
-folders are not removed; keep `keepDays` below it. The example script in the README
-(`find … -delete`) is not needed for sources with `keepDays`.
+(`restore.cleanup`). Restores of such a source are kept in the job history until the
+cleanup handled their folder, even beyond `job_history_days`. The example script in the
+README (`find … -delete`) is not needed for sources with `keepDays`.
+
+Restores run as root. Borg extracts into a folder that only root can enter (`0700`);
+afterwards the server removes setuid and setgid bits of regular files and deletes device
+nodes, FIFOs and sockets, without following symbolic links, lists each change in the
+restore log, and only then gives the folder its normal mode. File capabilities
+(`security.capability`) and other extended attributes are restored as Borg stored them,
+so mount the restore directory `nosuid,nodev` (with `nosuid`, the kernel ignores file
+capabilities, too). A restore is refused when its folder would not lie below the
+source's restore directory, or when a folder on the way is a symbolic link.
 
 ## Remote/pull mode
 

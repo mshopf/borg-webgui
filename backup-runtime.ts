@@ -1,4 +1,5 @@
 import path from 'node:path';
+import { promises as fs } from 'node:fs';
 import { randomUUID } from 'node:crypto';
 import type { ManagementStore } from './management-store';
 import { destinationPlan, destinationPlans, repositoryPlan, withSecrets } from './destinations';
@@ -397,7 +398,12 @@ export class BackupService {
         this.publishSchedule (now);
         if (now.getTime () - this.prunedAt >= 3600000) {
             this.prunedAt = now.getTime ();
-            this.state.prune (new Date (now.getTime () - (this.options.historyDays?.() ?? 400) * DAY_MS));
+            const cleanupSources = this.store.snapshot ().sources.filter (source => source.restore.keepDays > 0).map (source => source.id);
+            const handles = this.state.prune (new Date (now.getTime () - (this.options.historyDays?.() ?? 400) * DAY_MS), cleanupSources);
+            // A later restore may get the same handle: its log must start empty.
+            for (const handle of handles) {
+                void fs.rm (path.resolve ('log', handle + '.log'), { force: true }).catch ((error: unknown) => { console.error ('Cannot remove a restore log', error); });
+            }
         }
     }
     /** Sends the next run times when they differ from the ones sent last (a slot passed, or the configuration changed). */

@@ -1,4 +1,4 @@
-import { promises as fs_p } from 'node:fs';
+import { closeSync, mkdirSync, openSync, promises as fs_p } from 'node:fs';
 import { promises as stream_p } from 'node:stream';
 import cp from 'node:child_process';
 import { randomBytes, randomUUID } from 'node:crypto';
@@ -14,11 +14,12 @@ import { permits } from './management-schema';
 import type { ManagedUser } from './management-schema';
 import type { Job, JobState, RestoreParams, StateStore } from './state-store';
 import { restorePatterns } from './restore-patterns';
+import { plainBelow, sanitizeRestore } from './restore-folder';
 import { Downloads } from './download';
 import type { DownloadOptions } from './download';
 
-/** Snapshot taken when a restore is accepted, so later edits cannot redirect it. Never persisted. */
-export interface RestoreContext { repository?: string; args: string[]; env: NodeJS.ProcessEnv }
+/** Snapshot taken when a restore is accepted, so later edits cannot redirect it; `root` is the restore folder of its destination. Never persisted. */
+export interface RestoreContext { repository?: string; root: string; args: string[]; env: NodeJS.ProcessEnv }
 export interface RestoreRequest {
     /** Destination ID. */
     backup: string;
@@ -62,6 +63,19 @@ function queuedBehind (job: RestoreJob): string {
 }
 function now (): string { return new Date ().toISOString (); }
 function redact (text: string, secret: string | undefined): string { return secret ? text.replaceAll (secret, '[redacted]') : text; }
+/**
+ * A handle no job has, whose log file is created now (exclusively): a handle of a pruned job may come
+ * again, and its new requester must not read the old log.
+ */
+function newHandle (state: StateStore): string {
+    mkdirSync ('log', { recursive: true });
+    for (;;) {
+        const handle = randomBytes (4).toString ('hex');
+        if (state.jobByHandle (handle)) continue;
+        try { closeSync (openSync (path.join ('log', handle + '.log'), 'wx', 0o600)); return handle; }
+        catch (error) { if (!(error instanceof Error && 'code' in error && error.code === 'EEXIST')) throw error; }
+    }
+}
 
 /**
  * Restores run one at a time per repository ("lane") and in parallel across repositories. Before Borg
@@ -83,8 +97,7 @@ export class RestoreQueue {
 
     enqueue (request: RestoreRequest, context: RestoreContext): RestoreJob {
         if (this.stopping) throw Object.assign (Error ('The server is stopping'), { status: 503 });
-        let handle: string;
-        do handle = randomBytes (4).toString ('hex'); while (this.state.jobByHandle (handle));
+        const handle = newHandle (this.state);
         const lane = context.repository ? normalizeRepository (context.repository) : '';
         const ahead = this.current.get (lane);
         const job: RestoreJob = { id: randomUUID (), kind: 'restore', target: request.backup, sourceId: request.sourceId, origin: 'manual', requestedBy: request.user,
@@ -219,6 +232,8 @@ export async function extract (q: RestoreJob, context: RestoreContext, lockWait 
     let pat: fs_p.FileHandle | undefined;
     let killTimer: ReturnType<typeof setTimeout> | undefined;
     let abort: (() => void) | undefined;
+    /** Checks the extracted files and opens the folder again; set once the folder is closed. */
+    let release: (() => Promise<string | undefined>) | undefined;
     try {
         pat = await fs_p.open (patternPath, 'wx', 0o600);
         // Make log data human readable
@@ -235,7 +250,23 @@ export async function extract (q: RestoreJob, context: RestoreContext, lockWait 
 
         const cwd = q.params.directory;
         log.write (`\n***********\n\nrestore path: ${cwd}\n`);
-        await fs_p.mkdir (cwd, { recursive: true });
+        await fs_p.mkdir (context.root, { recursive: true });
+        if (!(await plainBelow (context.root, cwd, { create: true }))) throw Error ('the restore folder is not a plain directory below ' + context.root);
+        // Nobody else may enter the folder until what Borg extracted is checked.
+        const mode = (await fs_p.stat (cwd)).mode & 0o7777;
+        await fs_p.chmod (cwd, 0o700);
+        release = async () => {
+            release = undefined;
+            try {
+                await sanitizeRestore (cwd, change => { log.write (change + '\n'); });
+                await fs_p.chmod (cwd, mode);
+                return undefined;
+            } catch (error) {
+                const problem = 'cannot check the restored files (the folder stays closed): ' + (error instanceof Error ? error.message : String (error));
+                log.write (problem + '\n');
+                return problem;
+            }
+        };
 
         const repo = context.repository;
         if (!repo) throw Error ('No Borg repository configured');
@@ -288,13 +319,17 @@ export async function extract (q: RestoreJob, context: RestoreContext, lockWait 
         log.write ('\n\n***********\n');
         log.write (`Exit code ${code}, signal ${exitSignal}, lines ${lines}\n`);
         if (signal.aborted) log.write ('Cancelled\n');
+        // Also after a failure or a cancellation: a partial restore may contain such files, too.
+        const problem = await release ();
         if (code !== 0 || exitSignal != null) {
             return { error: `Exit code ${code}, signal ${exitSignal}`, lines, target: cwd, lockTimeout: code === 2 && isLockTimeout (tail.join ('\n')) };
         }
+        if (problem !== undefined) return { error: problem, lines, target: cwd };
         return { lines, target: cwd };
     } finally {
         if (abort) signal.removeEventListener ('abort', abort);
         if (killTimer) clearTimeout (killTimer);
+        await release?.();
         await pat?.close ();
         try { await log.close (); }
         finally { await fs_p.rm (workDirectory, { recursive: true, force: true }); }
