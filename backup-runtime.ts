@@ -3,10 +3,13 @@ import type { ManagementStore } from './management-store';
 import { destinationPlan, destinationPlans, repositoryPlan, withSecrets } from './destinations';
 import type { DestinationPlan } from './destinations';
 import { archiveTimestamp, dueOccurrence, nextOccurrence, slotTime } from './backup-schedule';
-import { activeJob } from './state-store';
-import type { BackupProgress, BackupStatistics, Job, JobKind, JobOrigin, JobState, StateStore } from './state-store';
+import { REPOSITORY_KINDS, activeJob } from './state-store';
+import type { BackupProgress, BackupStatistics, Job, JobDetails, JobKind, JobOrigin, JobState, StateStore } from './state-store';
 import type { CreateProgress } from './borg-log';
+import { cleanupFolder } from './restore-cleanup';
+import type { CleanupFolder, CleanupOutcome } from './restore-cleanup';
 import type { EventBus } from './events';
+import { planRepository } from './backup-engine';
 import type { ExecutionPlan } from './backup-engine';
 import { jobView } from './job-view';
 import type { JobView } from './job-view';
@@ -28,7 +31,7 @@ export interface ServiceOptions {
 
 /** The job an executor works on; `archive` only for backups. */
 export interface RunRef { id: string; archive?: string }
-export type StageName = 'connect' | 'create' | 'prune' | 'compact' | 'index' | 'initialize';
+export type StageName = 'connect' | 'before-hook' | 'create' | 'after-hook' | 'prune' | 'compact' | 'index' | 'initialize' | 'check';
 /** A stage started (no `finished`) or ended. */
 export interface StageReport { name: StageName; at: string; finished?: true; exitCode?: number }
 /** Live state the executor reports while a run is active; "waiting" means it waits for its repository. */
@@ -46,10 +49,18 @@ export interface ExecutionContext {
     stage?: (report: StageReport) => void;
     /** Borg reported the repository's ID and none was recorded yet. */
     recordBorgId?: (id: string) => void;
+    /** Borg reported the repository's deduplicated size after a create. */
+    recordSize?: (bytes: number) => void;
+    /** The message of a successful run (or one with warnings), e.g. that its after hook failed. */
+    note?: (message: string) => void;
+    /** A cleanup handled the folder of a restore. */
+    cleaned?: (folder: CleanupFolder, outcome: CleanupOutcome) => void;
 }
 export type BackupExecutor = (plan: ExecutionPlan, run: RunRef, signal: AbortSignal, context: ExecutionContext) => Promise<number>;
 export interface EnqueueOptions {
     origin?: JobOrigin;
+    /** Checks: read all data (`--verify-data`); default: the repository's setting. */
+    verifyData?: boolean;
     /** Scheduled slot (ISO time) this run claims. */
     slot?: string;
     requestedBy?: string;
@@ -63,20 +74,31 @@ export interface RunPage {
     targets?: readonly string[] | null;
 }
 
-/** Jobs of this service; they run one at a time. */
-export const SERVICE_KINDS: readonly JobKind[] = ['backup', 'index', 'initialize'];
+/** Jobs of this service. Each lane runs one job at a time: backups, index refreshes and initializations in one ... */
+export const BACKUP_LANE: readonly JobKind[] = ['backup', 'index', 'initialize'];
+/** ... and maintenance in the other, alongside them (repository locks keep them apart). */
+export const MAINTENANCE_LANE: readonly JobKind[] = ['check', 'compact', 'cleanup'];
+export const SERVICE_KINDS: readonly JobKind[] = [...BACKUP_LANE, ...MAINTENANCE_LANE];
 /** Jobs of a destination. */
 export const DESTINATION_KINDS: readonly JobKind[] = ['backup', 'index'];
+export type ServiceAction = 'backup' | 'initialize' | 'check' | 'compact' | 'cleanup';
 const DAY_MS = 24 * 3600000;
 /** Missed slots are looked for at most this far back, so an old installation does not produce a flood. */
 const MISSED_LOOKBACK_MS = 7 * DAY_MS;
 const CHECKED_UNTIL = 'scheduler_checked_until';
-const INITIALIZE_TIMEOUT_MINUTES = 720;
-const OUTCOME: Record<JobKind, [string, string]> = {
-    backup: ['Backup operation finished', 'Backup operation failed; see log'],
-    index: ['Restore index refreshed', 'Index refresh failed; see log'],
-    initialize: ['Repository initialized', 'Initialization failed; see log'],
-    restore: ['', '']
+/** Jobs without a configurable timeout; a check with `--verify-data` of a large repository can take days. */
+const FIXED_TIMEOUT_MINUTES: Partial<Record<JobKind, number>> = { initialize: 720, check: 10080, compact: 1440, cleanup: 720 };
+/** Messages for exit codes 0 and 1 (Borg's warning), and for failures. */
+const OUTCOME: Record<JobKind, [string, string, string]> = {
+    backup: ['Backup operation finished', 'Backup operation finished', 'Backup operation failed; see log'],
+    index: ['Restore index refreshed', 'Restore index refreshed', 'Index refresh failed; see log'],
+    initialize: ['Repository initialized', 'Repository initialized', 'Initialization failed; see log'],
+    // `borg check` reports problems it found with exit code 1.
+    check: ['Repository check passed', 'Repository check found problems; see log', 'Repository check failed; see log'],
+    compact: ['Repository compacted', 'Repository compacted', 'Compaction failed; see log'],
+    cleanup: ['Old restore folders removed', 'Old restore folders removed', 'Some restore folders could not be removed; see log'],
+    restore: ['', '', ''],
+    download: ['', '', '']
 };
 
 function conflict (message: string): Error { return Object.assign (Error (message), { status: 409 }); }
@@ -84,7 +106,8 @@ function conflict (message: string): Error { return Object.assign (Error (messag
 interface LiveProgress { progress: BackupProgress; sentAt: number; savedAt: number; timer?: ReturnType<typeof setTimeout> }
 
 export class BackupService {
-    private work: Promise<unknown> = Promise.resolve ();
+    /** One promise chain per lane. */
+    private lanes = new Map<readonly JobKind[], Promise<unknown>> ([[BACKUP_LANE, Promise.resolve ()], [MAINTENANCE_LANE, Promise.resolve ()]]);
     private timer?: ReturnType<typeof setInterval>;
     private controllers = new Map<string, AbortController> ();
     private stopped = false;
@@ -96,10 +119,11 @@ export class BackupService {
     constructor (readonly store: ManagementStore, readonly state: StateStore, private execute: BackupExecutor, private options: ServiceOptions = {}) {}
 
     private now (): Date { return this.options.clock?.() ?? new Date (); }
+    private laneOf (kind: JobKind): readonly JobKind[] { return MAINTENANCE_LANE.includes (kind) ? MAINTENANCE_LANE : BACKUP_LANE; }
 
     /**
-     * The newest backup, index and initialization jobs before `before`, oldest first; the first page also
-     * contains every active one. Queued jobs say which job they wait for, as they execute one at a time.
+     * The newest jobs of this service before `before`, oldest first; the first page also contains every
+     * active one. Queued jobs say which job they wait for, as each lane executes one at a time.
      */
     runs ({ before, limit = 100, targets = null }: RunPage = {}): JobView[] {
         const kinds = targets === null ? SERVICE_KINDS : DESTINATION_KINDS;
@@ -110,63 +134,83 @@ export class BackupService {
             jobs.unshift (...active.filter (job => !ids.has (job.id) && kinds.includes (job.kind) && (!targets || targets.includes (job.target))));
             jobs.sort ((a, b) => a.queuedAt < b.queuedAt ? -1 : a.queuedAt > b.queuedAt ? 1 : 0);
         }
-        const current = active.find (job => job.state === 'running' || job.state === 'waiting');
-        return jobs.map (job => this.present (job, current));
+        return jobs.map (job => this.present (job, active));
     }
     run (id: string): JobView | undefined {
         const job = this.state.job (id);
         return job && SERVICE_KINDS.includes (job.kind) ? this.present (job) : undefined;
     }
-    /** A job as the API shows it: a queued service job says which job it waits for; a running backup has its live progress. */
-    present (job: Job, current = this.state.activeJobs (SERVICE_KINDS).find (item => item.state === 'running' || item.state === 'waiting')): JobView {
+    /** A job as the API shows it: a queued service job says which job of its lane it waits for; a running backup has its live progress. */
+    present (job: Job, active = this.state.activeJobs (SERVICE_KINDS)): JobView {
         const view = jobView (job);
         if (!SERVICE_KINDS.includes (job.kind)) return view;
-        if (current && view.state === 'queued') view.message = 'Queued until ' + (current.destinationName ?? current.target) + ' (' + current.state + ') has finished';
+        const lane = this.laneOf (job.kind);
+        const current = active.find (item => lane.includes (item.kind) && (item.state === 'running' || item.state === 'waiting'));
+        if (current && view.state === 'queued') view.message = 'Queued until ' + (current.destinationName ?? current.kind + ' ' + current.target) + ' (' + current.state + ') has finished';
         const live = this.live.get (job.id);
         if (live && activeJob (job)) view.progress = live.progress;
         return view;
     }
     /** A backup or index refresh of the destination is queued or running. */
     busy (destinationId: string): boolean { return this.state.hasActive (destinationId, DESTINATION_KINDS); }
-    /** An initialization of the repository is queued or running. */
-    initializing (repositoryId: string): boolean { return this.state.hasActive (repositoryId, ['initialize']); }
+    /** An initialization, check or compaction of the repository is queued or running. */
+    repositoryBusy (repositoryId: string): boolean { return this.state.hasActive (repositoryId, REPOSITORY_KINDS); }
     nextRuns (now = this.now ()): Record<string, string | null> {
         return Object.fromEntries (destinationPlans (this.store.snapshot ()).map (plan => [plan.id, plan.enabled ? nextOccurrence (plan.schedule, now).toISOString () : null]));
     }
 
     /**
-     * Queues a run of a destination (a backup, or an index refresh for external sources) or, with
-     * `initialize`, the initialization of a repository. The job keeps the configuration and passphrases of now.
+     * Queues a run of a destination (a backup, or an index refresh for external sources) or a job of a
+     * repository: its initialization, check or compaction. The job keeps the configuration and passphrases of now.
      */
-    enqueue (id: string, action: 'backup' | 'initialize' = 'backup', options: EnqueueOptions = {}): JobView {
+    enqueue (id: string, action: ServiceAction = 'backup', options: EnqueueOptions = {}): JobView {
         if (this.stopped) throw Object.assign (Error ('Backup service is stopping'), { status: 503 });
         const now = options.now ?? this.now ();
         const document = this.store.snapshot ();
         const passphrase = (credential: string) => this.store.passphrase (credential);
         let plan: ExecutionPlan;
         let destination: DestinationPlan | undefined;
-        if (action === 'initialize') {
-            const repository = repositoryPlan (document, id);
-            if (!repository) throw Object.assign (Error ('Unknown repository'), { status: 404 });
-            plan = { kind: 'initialize', repository: withSecrets ({ repository }, passphrase).repository ?? repository };
-        } else {
+        let details: JobDetails | undefined;
+        let source: { id: string; name: string } | undefined;
+        if (action === 'cleanup') {
+            const found = document.sources.find (item => item.id === id);
+            if (!found) throw Object.assign (Error ('Unknown source'), { status: 404 });
+            const keepDays = found.restore.keepDays;
+            if (keepDays === 0) throw conflict ('Source ' + id + ' keeps restore folders; set keepDays to remove old ones');
+            source = { id: found.id, name: found.name };
+            const folders = this.state.restoresToClean (id, new Date (now.getTime () - keepDays * DAY_MS).toISOString ())
+                .map (cleanupFolder).filter (folder => folder !== undefined);
+            plan = { kind: 'cleanup', source, keepDays, folders };
+        } else if (action === 'backup') {
             const found = destinationPlan (document, id);
             if (!found) throw Object.assign (Error ('Unknown destination'), { status: 404 });
             if (found.origin.type === 'external' && !found.index) throw conflict ('Destination ' + id + ' keeps no restore index; enable its index to refresh it');
             destination = withSecrets (found, passphrase);
-            plan = { kind: destination.origin.type === 'external' ? 'index' : 'backup', destination };
+            plan = destination.origin.type === 'external' ? { kind: 'index', destination } : { kind: 'backup', destination };
+        } else {
+            const found = repositoryPlan (document, id);
+            if (!found) throw Object.assign (Error ('Unknown repository'), { status: 404 });
+            const repository = withSecrets ({ repository: found }, passphrase).repository ?? found;
+            if (action === 'check') {
+                const verifyData = options.verifyData ?? document.repositories.find (item => item.id === id)?.maintenance.verifyData ?? false;
+                plan = { kind: 'check', repository, verifyData };
+                details = { verifyData };
+            } else plan = { kind: action, repository };
         }
         const kind = plan.kind;
         const { slot } = options;
         const origin = options.origin ?? (slot ? 'scheduled' : 'manual');
         const job: Job = { id: randomUUID (), kind, target: id, origin, requestedBy: options.requestedBy, state: 'queued', queuedAt: now.toISOString (),
-            message: options.message ?? 'Queued', slot };
+            message: options.message ?? 'Queued', slot, details };
         if (destination) Object.assign (job, { sourceId: destination.sourceId, sourceName: destination.sourceName, destinationName: destination.name });
+        if (source) Object.assign (job, { sourceId: source.id, sourceName: source.name });
         if (kind === 'backup') job.archive = id + '-' + archiveTimestamp (now);
-        if (job.requestedBy === undefined) delete job.requestedBy;
-        if (job.slot === undefined) delete job.slot;
+        for (const key of ['requestedBy', 'slot', 'details'] as const) if (job[key] === undefined) delete job[key];
         this.state.transaction (() => {
-            if (kind === 'initialize' ? this.initializing (id) : this.busy (id)) throw conflict (kind === 'initialize' ? 'This repository is already being initialized' : 'This destination is already queued or running');
+            if (kind === 'backup' || kind === 'index' ? this.busy (id) : this.state.hasActive (id, [kind])) {
+                throw conflict (kind === 'initialize' ? 'This repository is already being initialized' : kind === 'check' ? 'This repository is already being checked'
+                    : kind === 'compact' ? 'This repository is already being compacted' : 'This destination is already queued or running');
+            }
             if (slot && !this.state.claimSlot (id, slot, origin === 'catch-up' ? 'caught-up' : 'queued', job.id)) throw conflict ('Scheduled time already claimed');
             // Archive names have second precision; retain uniqueness for rapid manual runs.
             const last = kind === 'backup' ? this.state.lastArchive (id) : undefined;
@@ -178,21 +222,36 @@ export class BackupService {
         });
         const view = jobView (job);
         const run: RunRef = job.archive === undefined ? { id: job.id } : { id: job.id, archive: job.archive };
-        const timeoutMinutes = destination?.timeoutMinutes ?? INITIALIZE_TIMEOUT_MINUTES;
+        const timeoutMinutes = destination?.timeoutMinutes ?? FIXED_TIMEOUT_MINUTES[kind] ?? 720;
+        const repository = planRepository (plan);
         const controller = new AbortController ();
         this.controllers.set (job.id, controller);
-        this.work = this.work.catch (() => {}).then (async () => {
+        const lane = this.laneOf (kind);
+        const work = (this.lanes.get (lane) ?? Promise.resolve ()).catch (() => {}).then (async () => {
             let statistics: BackupStatistics | undefined;
+            let note: string | undefined;
             const timeout = new AbortController ();
             let timer: ReturnType<typeof setTimeout> | undefined;
+            const cleanup = { removed: [] as string[], missing: 0 };
             const finish = (state: JobState, message: string, exitCode?: number) => {
-                this.state.updateJob (job.id, current => {
+                const finished = this.state.updateJob (job.id, current => {
                     Object.assign (current, { state, message, exitCode, finishedAt: this.now ().toISOString (), statistics });
+                    if (kind === 'cleanup') current.details = { ...cleanup };
                     // Progress only describes a running create; the statistics replace it.
                     delete current.waitingSince; delete current.retryAt; delete current.progress;
                 });
+                if (kind === 'check' && repository && finished && (state === 'done' || state === 'error')) this.recordCheck (repository.id, repository.location, finished);
+                if (kind === 'cleanup' && finished && state !== 'cancelled') {
+                    this.state.audit ('system', 'restore.cleanup', id, { job: job.id, removed: cleanup.removed.length, folders: cleanup.removed.slice (0, 100), missing: cleanup.missing });
+                }
             };
-            const secret = plan.kind === 'initialize' ? plan.repository.credential?.passphrase : plan.destination.repository.credential?.passphrase;
+            const cleaned = (folder: CleanupFolder, outcome: CleanupOutcome) => {
+                if (outcome === 'removed') cleanup.removed.push (folder.directory);
+                if (outcome === 'missing') cleanup.missing++;
+                // Each restore folder is handled once.
+                this.state.updateJob (folder.job, restore => { restore.details = { ...restore.details, cleanedAt: this.now ().toISOString () }; });
+            };
+            const secret = repository?.credential?.passphrase;
             try {
                 if (controller.signal.aborted || this.stopped) { finish ('cancelled', 'Cancelled before starting'); return; }
                 this.update (job.id, { state: 'running', message: 'Running', startedAt: this.now ().toISOString () });
@@ -205,17 +264,22 @@ export class BackupService {
                 const waitUntil = slot && destination ? nextOccurrence (destination.schedule, new Date (Math.max (Date.parse (slot), now.getTime ()))).getTime () : undefined;
                 const code = await this.execute (plan, run, signal, {
                     record: value => { statistics = value; },
-                    repositories: document.repositories.map (repository => repository.location),
+                    repositories: document.repositories.map (item => item.location),
                     report: update => { this.update (job.id, { waitingSince: undefined, retryAt: undefined, ...update }); },
                     started, waitUntil,
                     progress: value => { this.progressed (job, value, expectedFiles); },
                     stage: report => { this.recordStage (job.id, report); },
-                    recordBorgId: borgId => { if (destination) this.recordBorgId (destination, borgId); }
+                    recordBorgId: borgId => { if (destination) this.recordBorgId (destination, borgId); },
+                    recordSize: bytes => { if (repository) this.recordSize (repository.id, repository.location, bytes); },
+                    note: message => { note = message; }, cleaned
                 });
-                const [succeeded, failed] = OUTCOME[kind];
+                const [succeeded, warned, failed] = OUTCOME[kind];
                 if (timeout.signal.aborted) finish ('cancelled', 'Timed out after ' + String (timeoutMinutes) + ' minutes', code);
                 else if (signal.aborted) finish ('cancelled', 'Cancelled', code);
-                else finish (code === 0 ? 'done' : code === 1 ? 'warning' : 'error', code < 2 ? succeeded : failed, code);
+                // A check that found problems failed, even though Borg calls it a warning.
+                else if (code === 0) finish ('done', note ?? succeeded, code);
+                else if (code === 1 && kind !== 'check') finish ('warning', note ?? warned, code);
+                else finish ('error', code === 1 ? warned : failed, code);
             } catch (error) {
                 const message = error instanceof Error ? error.message : 'Job failed';
                 const redacted = secret ? message.replaceAll (secret, '[redacted]') : message;
@@ -229,9 +293,23 @@ export class BackupService {
                 this.controllers.delete (job.id);
             }
         });
+        this.lanes.set (lane, work);
         // Observe persistence failures without allowing an unhandled background rejection.
-        void this.work.catch ((error: unknown) => { console.error ('Backup service failure', error); });
+        void work.catch ((error: unknown) => { console.error ('Backup service failure', error); });
         return view;
+    }
+    /** The latest check of a repository, as the scheduler and the overview see it. */
+    private recordCheck (id: string, location: string, job: Job): void {
+        try {
+            this.state.updateRepositoryStatus (id, location, status => {
+                Object.assign (status, { lastCheckAt: job.finishedAt, lastCheckQueuedAt: job.queuedAt, lastCheckResult: job.state === 'done' ? 'ok' : 'failed', lastCheckJob: job.id });
+            });
+        } catch (error) { console.error ('Cannot record the repository check', error); }
+    }
+    private recordSize (id: string, location: string, bytes: number): void {
+        try {
+            this.state.updateRepositoryStatus (id, location, status => { status.sizeBytes = bytes; status.sizeAt = this.now ().toISOString (); });
+        } catch (error) { console.error ('Cannot record the repository size', error); }
     }
     /** Records Borg's repository ID the first time a backup reports it, unless the repository was changed meanwhile. */
     private recordBorgId (plan: DestinationPlan, borgId: string): void {
@@ -360,7 +438,14 @@ export class BackupService {
         };
         this.timer = setInterval (tick, 10000); this.timer.unref (); tick ();
     }
-    async idle (): Promise<void> { await this.work; await this.recordings; }
+    async idle (): Promise<void> {
+        // A job queued while waiting extends its lane; wait until no lane changes any more.
+        for (let lanes = [...this.lanes.values ()]; ; lanes = [...this.lanes.values ()]) {
+            await Promise.allSettled (lanes);
+            if (lanes.every ((lane, index) => lane === [...this.lanes.values ()][index])) break;
+        }
+        await this.recordings;
+    }
     async stop (): Promise<void> {
         this.stopped = true;
         if (this.timer) clearInterval (this.timer);

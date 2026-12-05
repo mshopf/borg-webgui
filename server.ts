@@ -12,6 +12,9 @@ import { AccessControl, protectMutation } from './access-control';
 import { managementRouter } from './management-api';
 import { BackupService } from './backup-runtime';
 import { createBackupExecutor } from './backup-engine';
+import { Maintenance } from './maintenance';
+import { Notifier, notificationRoutes } from './notifications';
+import { metricsRoutes } from './metrics';
 import { destinationPlans } from './destinations';
 import { RepositoryLocks } from './repository-lock';
 import { RestoreQueue } from './restore';
@@ -90,6 +93,8 @@ async function main (): Promise<void> {
     const service = new BackupService (store, state, createBackupExecutor (() => trees.sync (), { locks, lockWaitSeconds }),
         { historyDays: () => config ().job_history_days, events });
     store.onChange (changes => { events.emit ({ type: 'config', changes }); service.publishSchedule (); });
+    const maintenance = new Maintenance (store, state, service, { config });
+    const notifier = new Notifier (store, state, maintenance, { config });
     const restores = new RestoreQueue (state, locks, { lockWaitSeconds });
     settings.watch ();
     // Trees become browsable once loaded; the server answers meanwhile.
@@ -101,20 +106,22 @@ async function main (): Promise<void> {
     app.use (pageRoutes ());
     app.use (express.static (path.join (__dirname, '..', 'public')));
     app.use (logRoutes ({ access, state }));
+    app.use (metricsRoutes ({ access, config, maintenance, state, store }));
     app.use ('/api', sessionRoutes ({ access }));
     app.use ('/api/', access.authenticate);
     app.use ('/api/', protectMutation);
+    app.use ('/api/admin', notificationRoutes ({ access, notifier, state }));
     app.use ('/api/admin', managementRouter ({ store, service, access, state, onChanged: () => trees.sync () }));
     app.use ('/api', statusRoutes ({ access, config, service, state, store, trees }));
-    app.use ('/api', overviewRoutes ({ access, config, locks, service, state, store, trees }));
+    app.use ('/api', overviewRoutes ({ access, config, locks, maintenance, service, state, store, trees }));
     app.use ('/api', browseRoutes ({ access, config, trees }));
-    app.use ('/api', restoreRoutes ({ access, restores, state, store, trees }));
+    app.use ('/api', restoreRoutes ({ access, config, restores, state, store, trees }));
     app.use ('/api', jobRoutes ({ access, restores, service, state }));
     app.use ('/api', eventRoutes ({ access, events, service, state, store }));
     app.use (errorHandler);
 
     const servers = new Set<http.Server> ();
-    listen (app, config (), server => { servers.add (server); service.start (); });
+    listen (app, config (), server => { servers.add (server); service.start (); maintenance.start (); notifier.start (); });
 
     let shuttingDown = false;
     const shutdown = () => {
@@ -123,7 +130,7 @@ async function main (): Promise<void> {
         background ((async () => {
             for (const server of servers) { server.close (); server.closeIdleConnections (); }
             settings.close ();
-            await Promise.all ([service.stop (), restores.stop ()]);
+            await Promise.all ([notifier.stop (), maintenance.stop (), service.stop (), restores.stop ()]);
             await trees.close ();
             state.close ();
             process.exit (0);

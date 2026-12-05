@@ -9,6 +9,9 @@
   "login_lockout_failures": 10,
   "login_lockout_minutes": 15,
   "stale_hours": 36,
+  "maintenance_time": "05:00",
+  "low_disk_percent": 10,
+  "sendmail_path": "/usr/sbin/sendmail",
   "client_config": {
     "max_restore_entries_trivial": 1000,
     "max_restore_size_trivial": 104857600

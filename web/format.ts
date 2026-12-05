@@ -49,6 +49,11 @@ export function day (date: Date, now: Date = new Date ()): string {
     if (ago === -1) return 'Tomorrow';
     return Math.abs (ago) < 300 ? spaced (weekdayDayMonth, date) : spaced (dayMonthYear, date);
 }
+/** Today, Yesterday, 6 days ago */
+export function ago (date: Date, now: Date = new Date ()): string {
+    const days = daysAgo (date, now);
+    return days <= 0 ? 'Today' : days === 1 ? 'Yesterday' : String (days) + ' days ago';
+}
 /** Today 03:00, Yesterday 16:40, Sun 29 Nov 06:12 */
 export function when (date: Date, now: Date = new Date ()): string { return day (date, now) + ' ' + time (date); }
 /** Joins the parts of a date without the commas some engines put after the weekday. */

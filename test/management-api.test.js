@@ -166,7 +166,7 @@ test ('administrative actions are audited without secrets; only administrators u
     const secret = 'audit-repository-secret';
     await admin ('/credentials/key', 'PUT', { revision: null, credential: { id: 'key', name: 'Key', passphrase: secret } });
     await admin ('/repositories/local', 'PUT', { revision: null, repository: repository ('local', { credential: 'key' }) });
-    await admin ('/sources/files', 'PUT', { revision: null, source: source ('files', [destination ('local', 'local')]) });
+    await admin ('/sources/files', 'PUT', { revision: null, source: source ('files', [destination ('local', 'local')], { hooks: { before: { command: 'snapshot-create /home' } } }) });
     const reader = { id: 'reader', password, enabled: true, admin: false, access: { files: 'browse' } };
     assert.equal ((await admin ('/users/reader', 'PUT', { revision: null, user: reader })).status, 200);
     assert.equal ((await admin ('/users/reader', 'PUT', { revision: 1, user: { ...reader, password: undefined, access: { files: 'operate', '*': 'browse' } } })).status, 200);
@@ -203,13 +203,14 @@ test ('administrative actions are audited without secrets; only administrators u
         ['admin', 'repository.delete', 'local'], ['admin', 'credential.delete', 'key'], ['admin', 'user.delete', 'reader']]);
     const detail = index => audit[index].detail;
     assert.deepEqual (detail (1), { created: true, location: '/repo/local', credential: 'key', borgIdCleared: false });
-    assert.deepEqual (detail (2), { created: true, destinations: ['local'], added: ['local'], removed: [] });
+    // Hooks are commands run as root: that they changed is recorded, the command is not.
+    assert.deepEqual (detail (2), { created: true, destinations: ['local'], added: ['local'], removed: [], hooksChanged: true });
     assert.deepEqual (detail (3), { created: true, admin: false, enabled: true, passwordChanged: true, accessAdded: ['files: browse'], accessRemoved: [] });
     assert.deepEqual (detail (4), { created: false, admin: false, enabled: true, passwordChanged: false, accessAdded: ['files: operate', '*: browse'], accessRemoved: ['files: browse'] });
     assert.deepEqual (detail (5), { job: run.id });
     assert.deepEqual (detail (9), { destinations: ['local'] });
     const text = JSON.stringify (audit);
-    for (const value of [secret, password, '$argon2']) assert.equal (text.includes (value), false, value);
+    for (const value of [secret, password, '$argon2', 'snapshot-create']) assert.equal (text.includes (value), false, value);
     assert.equal (JSON.stringify (await config ()).includes ('$argon2'), false);
     const latest = await (await admin ('/audit?limit=2')).json ();
     assert.deepEqual (latest.map (entry => entry.action), ['credential.delete', 'user.delete']);

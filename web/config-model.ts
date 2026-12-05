@@ -18,6 +18,8 @@ export interface Destination {
     extraPatterns: string[];
     indexFile?: string;
 }
+/** A shell command around `borg create`, run as root on the host that is backed up. */
+export interface Hook { command: string; timeoutMinutes: number }
 export interface Source {
     id: string;
     name: string;
@@ -26,8 +28,8 @@ export interface Source {
     paths: string[];
     exclude: { templates: string[]; patterns: string[] };
     options: { oneFileSystem: boolean; excludeCaches: boolean };
-    /** Kept as read; edited by a later phase. */
-    hooks?: unknown;
+    hooks?: { before: Hook | null; after?: Hook | null };
+    /** `keepDays`: restore folders are removed that many days after the restore; 0 keeps them. */
     restore: { directory: string; keepDays?: number; extractArgs: string[] };
     destinations: Destination[];
 }
@@ -38,7 +40,7 @@ export interface Repository {
     location: string;
     credential?: string;
     borgId?: string | null;
-    maintenance: { compact: 'never' | 'after-prune'; checkEveryDays?: number; verifyData?: boolean };
+    maintenance: { compact: 'never' | 'after-prune' | 'weekly'; checkEveryDays: number; verifyData: boolean };
     keyExportedAt?: string | null;
 }
 export interface Credential {
@@ -51,6 +53,23 @@ export interface Credential {
     passphrase?: string;
     /** Write only: removes the stored passphrase. */
     clearPassphrase?: boolean;
+}
+/** Notifications and `/metrics`; tokens are write only like passphrases. */
+export interface Settings {
+    revision: number;
+    notifications: {
+        email: string[];
+        webhook: string | null;
+        /** Null: `stale_hours` of server.json. */
+        staleHours: number | null;
+        warnings: boolean;
+        hasWebhookToken?: boolean;
+        /** Write only: sets the webhook's bearer token. */
+        webhookToken?: string;
+        /** Write only: removes it. */
+        clearWebhookToken?: boolean;
+    };
+    metrics: { enabled: boolean; hasToken?: boolean; token?: string; clearToken?: boolean };
 }
 export interface Template { id: string; name: string; description: string; patterns: string[] }
 export interface ConfigUser {
@@ -68,6 +87,7 @@ export interface AdminConfig {
     repositories: Repository[];
     credentials: Credential[];
     users: ConfigUser[];
+    settings: Settings;
     templates: Template[];
     serverTimezone: string;
 }
@@ -85,7 +105,7 @@ export const ID_PATTERN = /^[a-zA-Z0-9][a-zA-Z0-9._%-]{0,63}$/;
 
 export function newSource (): Source {
     return { id: '', name: '', origin: { type: 'local' }, paths: [], exclude: { templates: [...DEFAULT_TEMPLATES], patterns: [] },
-        options: { oneFileSystem: true, excludeCaches: true }, restore: { directory: './restore', extractArgs: [] }, destinations: [] };
+        options: { oneFileSystem: true, excludeCaches: true }, hooks: { before: null, after: null }, restore: { directory: './restore', keepDays: 0, extractArgs: [] }, destinations: [] };
 }
 /** A destination on the first repository the source does not use yet; scheduling starts disabled. */
 export function newDestination (source: Source, repositories: readonly Repository[], timezone: string): Destination {
@@ -99,10 +119,11 @@ export function newDestination (source: Source, repositories: readonly Repositor
 export function destinationId (sourceId: string, repositoryId: string): string {
     return ((sourceId || 'source') + '-' + repositoryId).slice (0, 64);
 }
-/** External destinations have no retention and compression; managed ones always have them. */
+/** External sources have no hooks, and their destinations no retention and compression; managed ones always have them. */
 export function withOrigin (source: Source, origin: Origin): Source {
     const external = origin.type === 'external';
-    return { ...source, origin, paths: external ? [] : source.paths, destinations: source.destinations.map (destination => {
+    const hooks = external && (source.hooks?.before || source.hooks?.after) ? { ...source.hooks, before: null, after: null } : source.hooks;
+    return { ...source, origin, paths: external ? [] : source.paths, ...hooks ? { hooks } : {}, destinations: source.destinations.map (destination => {
         if (external) {
             const rest = { ...destination };
             delete rest.retention;
@@ -226,10 +247,11 @@ export function span (days: number): string {
 
 export interface AuditEntry { id: number; at: string; user: string; action: string; target: string; detail: Record<string, unknown> }
 const auditObjects: Record<string, string> = { source: 'source', repository: 'repository', credential: 'credential', user: 'user', backup: 'backup',
-    index: 'index refresh', initialize: 'initialization', restore: 'restore' };
+    index: 'index refresh', initialize: 'initialization', check: 'check', compact: 'compaction', restore: 'restore', download: 'download', cleanup: 'cleanup', settings: 'settings' };
 const auditVerbs: Record<string, string> = { save: 'Saved', delete: 'Deleted', run: 'Started', cancel: 'Cancelled', request: 'Requested' };
 const auditSpecial: Record<string, string> = { 'session.login': 'Signed in', 'session.logout': 'Signed out', 'session.failed': 'Sign-in failed',
-    'session.lockout': 'Locked out', 'config.migrate': 'Migrated the configuration' };
+    'session.lockout': 'Locked out', 'config.migrate': 'Migrated the configuration', 'repository.key-export': 'Exported key', 'restore.download': 'Downloaded',
+    'restore.cleanup': 'Removed old restores', 'notification.test': 'Sent test notification', 'notification.failed': 'Notification failed' };
 /** "Saved source", "Cancelled restore", "Signed in"; unknown actions as they are. */
 export function auditAction (action: string): string {
     if (Object.hasOwn (auditSpecial, action)) return auditSpecial[action] ?? action;
@@ -245,7 +267,7 @@ export function auditDetail (detail: Record<string, unknown>): string {
     for (const [key, value] of Object.entries (detail)) {
         if (value === false || value === null || value === undefined || (Array.isArray (value) && !value.length)) continue;
         if (value === true) parts.push (words (key));
-        else if (Array.isArray (value)) parts.push (words (key) + ': ' + value.map (String).join (', '));
+        else if (Array.isArray (value)) parts.push (words (key) + ': ' + value.map (item => typeof item === 'object' && item !== null ? JSON.stringify (item) : String (item)).join (', '));
         else if (typeof value === 'string' || typeof value === 'number') parts.push (words (key) + ': ' + String (value));
         else parts.push (words (key) + ': ' + JSON.stringify (value));
     }

@@ -1,7 +1,7 @@
 // Restore browser: one backup destination's tree, either with all versions of every entry or as one
-// backup, an archive timeline per entry, and the restore tray.
+// backup, an archive timeline per entry, and the restore tray (restore, or download as a tar file).
 import { useEffect, useMemo, useRef, useState } from 'preact/hooks';
-import { ApiError, errorText, json, pathUrl } from './api.js';
+import { ApiError, errorText, json, pathUrl, request, saveFile } from './api.js';
 import { parseArchives, workingDay } from './archives.js';
 import { bytes, count, date } from './format.js';
 import { restoreTarget, stateLabel, tone } from './jobs-model.js';
@@ -290,21 +290,29 @@ function Tray ({ model, destination, config, onPin }: { model: RestoreModel; des
     const [submitting, setSubmitting] = useState (false);
     const [error, setError] = useState<string> ();
     const [handle, setHandle] = useState<string> ();
+    const [downloading, setDownloading] = useState (false);
+    /** Why the server refused a download (busy repository, too large): a restore is the alternative. */
+    const [refused, setRefused] = useState<string> ();
     const summary = model.summary ();
     const paths = model.selectedPaths ();
     const options = model.mode === 'all' ? model.options (summary) : [];
     const archive = model.archive (model.restoreArchive ());
     const job = handle ? store.restoreByHandle (handle) : undefined;
     const large = summary.count > config.max_restore_entries_trivial || summary.size > config.max_restore_size_trivial;
+    const downloads = store.status?.downloads;
+    const maxBytes = downloads?.maxBytes ?? null;
+    const tooLarge = maxBytes !== null && summary.size > maxBytes;
     const amount = (summary.count === 1 ? '1 file' : 'up to ' + count (summary.count) + ' files') + ', ' + bytes (summary.size);
     // Any change of the selection or the backup ends a pending confirmation.
     const key = paths.join ('\n') + '|' + String (archive?.index);
-    useEffect (() => { setConfirming (false); setError (undefined); }, [key]);
+    useEffect (() => { setConfirming (false); setError (undefined); setRefused (undefined); }, [key]);
+    const unavailable = (reason: unknown) => reason instanceof ApiError && reason.status === 404 ? 'this backup is no longer available. Reload the page.' : errorText (reason);
 
     const restore = async () => {
         if (!archive) return;
         if (large && !confirming) { setConfirming (true); return; }
         setConfirming (false);
+        setRefused (undefined);
         setSubmitting (true);
         setError (undefined);
         try {
@@ -312,8 +320,24 @@ function Tray ({ model, destination, config, onPin }: { model: RestoreModel; des
             setHandle (created);
             model.clearSelection ();
         } catch (reason) {
-            setError ('Restore not started: ' + (reason instanceof ApiError && reason.status === 404 ? 'this backup is no longer available. Reload the page.' : errorText (reason)));
+            setError ('Restore not started: ' + unavailable (reason));
         } finally { setSubmitting (false); }
+    };
+    // The browser receives the whole file before saving it; the selection stays for a restore instead.
+    const download = async () => {
+        if (!archive) return;
+        setConfirming (false);
+        setRefused (undefined);
+        setDownloading (true);
+        setError (undefined);
+        try {
+            const response = await request ('/api/restore/' + encodeURIComponent (destination) + '/tar',
+                { method: 'POST', body: { archive: archive.name, list: paths, estimatedBytes: summary.size } });
+            await saveFile (response, destination + '-' + archive.name + '.tar');
+        } catch (reason) {
+            if (reason instanceof ApiError && (reason.status === 409 || reason.status === 413)) setRefused (reason.message);
+            else setError ('Not downloaded: ' + unavailable (reason));
+        } finally { setDownloading (false); }
     };
     const cancel = async (id: string) => {
         try { await json ('/api/jobs/' + encodeURIComponent (id) + '/cancel', { method: 'POST', body: {} }); }
@@ -355,8 +379,14 @@ function Tray ({ model, destination, config, onPin }: { model: RestoreModel; des
             {confirming && <span class="tag gone">Large restore: {amount}</span>}
             <div class="acts">
                 <button type="button" class="btn" onClick={() => { if (confirming) setConfirming (false); else model.clearSelection (); }}>{confirming ? 'Cancel' : 'Clear'}</button>
+                {downloads?.enabled && !confirming && (
+                    <button type="button" class="btn" disabled={!archive || downloading || tooLarge}
+                        title={tooLarge && maxBytes !== null ? 'Downloads may be up to ' + bytes (maxBytes) + '; restore instead' : 'Save the selection as a tar file'}
+                        onClick={() => { void download (); }}>{downloading ? 'Downloading…' : 'Download as .tar'}</button>
+                )}
                 <button type="button" class="btn primary" disabled={!archive || submitting} onClick={() => { void restore (); }}>{confirming ? 'Restore anyway' : 'Restore'}</button>
             </div>
+            {refused && <Notice tone="warn" action={<button type="button" class="btn s" onClick={() => { void restore (); }}>Restore</button>}>Not downloaded: {refused}</Notice>}
             {error && <Notice>{error}</Notice>}
         </div>
     );

@@ -60,6 +60,8 @@ test ('runs persist across a restart, and active backups and restores become int
     const finished = service.enqueue ('web');
     await service.idle ();
     state.putJob (job ({ state: 'running', kind: 'initialize', queuedAt: '2026-12-03T01:00:00.000Z' }));
+    const download = job ({ state: 'running', kind: 'download', requestedBy: 'alice', queuedAt: '2026-12-03T01:30:00.000Z' });
+    state.putJob (download);
     state.putJob (job ({ kind: 'restore', target: 'web', state: 'waiting', handle: 'abcd1234', requestedBy: 'alice', queuedAt: '2026-12-03T02:00:00.000Z',
         waitingSince: '2026-12-03T02:00:01.000Z', params: { archive: '2026-12-01-030000', list: ['etc/'], short: 'etc/...', directory: '/restore/x' } }));
     state.close ();
@@ -72,6 +74,7 @@ test ('runs persist across a restart, and active backups and restores become int
     const initialization = restarted.runs ().find (run => run.kind === 'initialize');
     assert.equal (initialization.state, 'interrupted');
     assert.ok (initialization.finishedAt);
+    assert.deepEqual ([reopened.job (download.id).state, reopened.job (download.id).message], ['interrupted', 'Server stopped during this download']);
     const restore = reopened.jobByHandle ('abcd1234');
     assert.equal (restore.state, 'interrupted');
     assert.equal (restore.message, 'Server stopped before this restore finished');
@@ -217,9 +220,10 @@ test ('an older state.db is migrated in place and a newer one is refused', async
     const first = await open ();
     first.putJob (job ({}));
     first.close ();
-    // Version 1 had no sessions table and no job progress or stages.
+    // Version 1 had no sessions table, no job progress, stages or details, and no repository status.
     const db = new DatabaseSync (path.join (dir, 'var/state.db'));
-    db.exec ("DROP TABLE sessions; ALTER TABLE jobs DROP COLUMN progress; ALTER TABLE jobs DROP COLUMN stages; UPDATE meta SET value = '1' WHERE key = 'schema_version'");
+    db.exec (`DROP TABLE sessions; ALTER TABLE jobs DROP COLUMN progress; ALTER TABLE jobs DROP COLUMN stages; ALTER TABLE jobs DROP COLUMN details;
+        DROP TABLE repository_status; DROP TABLE notifications; UPDATE meta SET value = '1' WHERE key = 'schema_version'`);
     db.close ();
     const migrated = await open ();
     assert.equal (runs (migrated).length, 1);
@@ -227,8 +231,10 @@ test ('an older state.db is migrated in place and a newer one is refused', async
     assert.equal (migrated.session ('h').user, 'alice');
     migrated.updateJob (runs (migrated)[0].id, item => { item.stages = [{ name: 'create', startedAt: 's', finishedAt: 'f', exitCode: 0 }]; });
     assert.deepEqual (runs (migrated)[0].stages, [{ name: 'create', startedAt: 's', finishedAt: 'f', exitCode: 0 }]);
+    migrated.updateRepositoryStatus ('repo', '/backup/repo', status => { status.sizeBytes = 5; });
+    assert.equal (migrated.repositoryStatus ('repo', '/backup/repo').sizeBytes, 5);
     const version = Number (migrated.meta ('schema_version'));
-    assert.equal (version, 3);
+    assert.equal (version, 5);
     migrated.setMeta ('schema_version', String (version + 1));
     migrated.close ();
     await assert.rejects (open (), /schema version \d+; this server supports up to version \d+/);

@@ -1,9 +1,9 @@
-// Jobs: backups, repository initializations and restores, grouped by day, with the details, live
-// progress and log of the selected one.
+// Jobs: backups, maintenance, restores and downloads, grouped by day, with the details, live progress
+// and log of the selected one.
 import { useEffect, useMemo, useRef, useState } from 'preact/hooks';
 import { errorText, json } from './api.js';
 import { bytes, count, duration, elapsed, when } from './format.js';
-import { active, groupByDay, jobItems, logLevel, matches, progressNote, restoreTarget, selection, stages, stateLabel, summary, tone, trend } from './jobs-model.js';
+import { active, groupByDay, jobItems, logLevel, matches, progressNote, removedText, restoreTarget, selection, stages, stateLabel, summary, tone, trend } from './jobs-model.js';
 import { Check, Empty, Notice, Seg, StatusLabel, Toggle, useNow, useStore } from './components.js';
 import { followLog } from './events.js';
 import { formatRoute } from './route.js';
@@ -89,7 +89,9 @@ function JobDetail ({ item, now }: { item: JobItem; now: number }) {
     const messageTone = ['error', 'interrupted'].includes (job.state) ? 'fail' : ['skipped', 'waiting'].includes (job.state) ? 'warn' : undefined;
     const showMessage = job.state !== 'done' && job.state !== 'warning' && job.state !== 'running';
     const target = restoreTarget (job);
-    const restore = job.kind === 'restore';
+    const requested = job.kind === 'restore' || job.kind === 'download';
+    const archive = job.archive ?? job.restore?.archive ?? job.details?.archive;
+    const picked = selection (job);
     const url = '/api/jobs/' + encodeURIComponent (job.id) + '/log';
     return (
         <>
@@ -98,10 +100,11 @@ function JobDetail ({ item, now }: { item: JobItem; now: number }) {
                     <h2>{item.title}</h2>
                     <div class="meta">
                         <StatusLabel tone={tone (job.state)}>{stateLabel (job, now)}</StatusLabel>
-                        {(job.archive ?? job.restore?.archive) && <span class="mono">{job.archive ?? job.restore?.archive}</span>}
-                        {restore ? job.requestedBy && <span class="muted">Requested by {job.requestedBy}</span>
+                        {archive && <span class="mono">{archive}</span>}
+                        {requested ? job.requestedBy && <span class="muted">Requested by {job.requestedBy}</span>
                             : <span class="muted">{origins[job.origin]}{job.requestedBy ? ' by ' + job.requestedBy : ''}</span>}
-                        {job.restore && <span class="mono" title={job.restore.firstPath}>{selection (job)}</span>}
+                        {job.kind === 'check' && job.details?.verifyData && <span class="muted">With data verification</span>}
+                        {picked && <span class="mono" title={job.restore?.firstPath ?? job.details?.firstPath}>{picked}</span>}
                         <Times job={job} now={now} />
                     </div>
                 </div>
@@ -115,6 +118,7 @@ function JobDetail ({ item, now }: { item: JobItem; now: number }) {
             <Stages job={job} now={now} />
             {job.progress && job.state === 'running' && <Progress id={job.id} progress={job.progress} />}
             {!active (job.state) && job.statistics && <Statistics job={job} />}
+            {!active (job.state) && <Outcome job={job} />}
             {/* Missed and skipped slots never ran, so they have no log. */}
             {job.canOperate && job.state !== 'skipped' && <Log key={job.id} stream={url + '/stream'} download={url} />}
             {(job.kind === 'backup' || job.kind === 'index') && job.destinationId && <Trend destinationId={job.destinationId} current={job.id} />}
@@ -188,6 +192,24 @@ function Statistics ({ job }: { job: Job }) {
             </div>
         </div>
     );
+}
+
+/** What a finished download sent, and which folders a cleanup removed. */
+function Outcome ({ job }: { job: Job }) {
+    const details = job.details;
+    if (job.kind === 'download' && details?.bytes) {
+        return <div class="stats"><div class="kv"><div><span>Sent</span><b>{bytes (details.bytes)}</b></div></div></div>;
+    }
+    if (job.kind === 'cleanup' && details && (details.removed?.length || details.missing)) {
+        const removed = details.removed ?? [];
+        return (
+            <div class="stats">
+                <div class="muted">{removedText (details)}</div>
+                {removed.length > 0 && <pre class="patterns" aria-label="Removed folders">{removed.join ('\n')}</pre>}
+            </div>
+        );
+    }
+    return null;
 }
 
 /** A job's log, followed live until the job has finished. */

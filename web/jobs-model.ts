@@ -5,7 +5,7 @@ import type { Job, JobKind, JobStage, JobState } from './types.js';
 
 export type Tone = 'ok' | 'warn' | 'fail' | 'run' | 'idle';
 export type JobFilter = 'all' | 'backups' | 'restores' | 'maintenance';
-/** Display names of a job's source and destination (or repository, for initializations). */
+/** Display names of a job's source and destination (or repository, for initializations, checks and compactions). */
 export interface JobNames { source?: string; destination?: string }
 
 export interface JobItem {
@@ -26,7 +26,11 @@ export function jobTitle (job: Job, names: JobNames): string {
     const both = names.source && names.source !== destination ? names.source + ', ' + destination : destination;
     switch (job.kind) {
     case 'initialize': return 'Initialize ' + destination;
+    case 'check': return 'Check ' + destination;
+    case 'compact': return 'Compact ' + destination;
     case 'restore': return 'Restore from ' + both;
+    case 'download': return 'Download from ' + both;
+    case 'cleanup': return 'Remove old restores of ' + (names.source ?? job.sourceId ?? '');
     case 'index': return 'Index of ' + both;
     case 'backup': return names.source && names.source !== destination ? names.source + ' to ' + destination : destination;
     }
@@ -47,9 +51,9 @@ export function matches (item: JobItem, filter: JobFilter, problemsOnly: boolean
     if (problemsOnly && !problem (item)) return false;
     switch (filter) {
     case 'all': return true;
-    case 'backups': return item.kind === 'backup' || item.kind === 'index';
-    case 'restores': return item.kind === 'restore';
-    case 'maintenance': return item.kind === 'initialize';
+    case 'backups': return item.kind === 'backup';
+    case 'restores': return item.kind === 'restore' || item.kind === 'download';
+    case 'maintenance': return item.kind === 'index' || item.kind === 'initialize' || item.kind === 'check' || item.kind === 'compact' || item.kind === 'cleanup';
     }
 }
 /** Jobs under day headings ("Today", "Yesterday", "Mon 30 Nov"); active jobs come first under "Now". */
@@ -74,29 +78,42 @@ export function tone (state: JobState): Tone {
     case 'queued': case 'cancelled': return 'idle';
     }
 }
-/** "Running 18 min", "Missed", "Indexed", "Succeeded". */
+/** "Running 18 min", "Missed", "Indexed", "Passed", "Succeeded". */
 export function stateLabel (job: Pick<Job, 'state' | 'kind' | 'message' | 'startedAt'>, now: number = Date.now ()): string {
     if (job.state === 'skipped' && job.message.startsWith ('Missed')) return 'Missed';
     if (job.state === 'running' && job.startedAt) return 'Running ' + duration (elapsed (job.startedAt, undefined, now) ?? 0);
     if (job.state === 'done' && job.kind === 'index') return 'Indexed';
+    if (job.state === 'done' && job.kind === 'check') return 'Passed';
     return stateLabels[job.state];
 }
 
-/** "thesis/chapter-3.tex", "projects/cad/ +1" */
+/** "thesis/chapter-3.tex", "projects/cad/ +1": what a restore or download selected. */
 export function selection (job: Job): string {
-    const restore = job.restore;
-    if (!restore) return '';
-    return restore.firstPath + (restore.paths > 1 ? ' +' + count (restore.paths - 1) : '');
+    const picked = job.restore ?? (job.kind === 'download' ? job.details : undefined);
+    if (picked?.firstPath === undefined) return '';
+    const paths = picked.paths ?? 1;
+    return picked.firstPath + (paths > 1 ? ' +' + count (paths - 1) : '');
 }
-const what: Record<JobKind, string> = { backup: 'Backup', index: 'Index refresh', initialize: 'Initialization', restore: 'Restore' };
+const what: Record<JobKind, string> = { backup: 'Backup', index: 'Index refresh', initialize: 'Initialization', check: 'Check', compact: 'Compaction',
+    restore: 'Restore', download: 'Download', cleanup: 'Cleanup' };
+/** "Check", "Check with data verification", "Backup". */
+function kindText (job: Job): string {
+    return job.kind === 'check' && job.details?.verifyData ? 'Check with data verification' : what[job.kind];
+}
+/** "3 folders removed", "1 folder removed, 2 gone already". */
+export function removedText (details: Job['details']): string {
+    const removed = details?.removed?.length ?? 0, missing = details?.missing ?? 0;
+    return (removed === 1 ? '1 folder' : count (removed) + ' folders') + ' removed' + (missing ? ', ' + count (missing) + ' gone already' : '');
+}
 /** The line under a job's title. */
 export function summary (item: Pick<JobItem, 'job'>, now: number = Date.now ()): string {
     const job = item.job;
     const took = elapsed (job.startedAt, job.finishedAt, now);
-    if (job.kind === 'restore') {
+    if (job.kind === 'restore' || job.kind === 'download') {
         const by = job.requestedBy ? ', by ' + job.requestedBy : '';
+        const sent = job.kind === 'download' && job.details?.bytes !== undefined ? ', ' + bytes (job.details.bytes) : '';
         switch (job.state) {
-        case 'done': return selection (job) + (took === undefined ? '' : ', ' + duration (took)) + by;
+        case 'done': return selection (job) + sent + (took === undefined ? '' : ', ' + duration (took)) + by;
         case 'running': return selection (job) + ', running ' + duration (took ?? 0) + by;
         default: return job.message;
         }
@@ -104,11 +121,11 @@ export function summary (item: Pick<JobItem, 'job'>, now: number = Date.now ()):
     const created = job.statistics?.deduplicatedBytes;
     const size = created === undefined ? '' : ', ' + bytes (created) + ' new';
     switch (job.state) {
-    case 'running': return what[job.kind] + ', running ' + duration (took ?? 0) + (job.progress?.percent !== undefined ? ', about ' + String (job.progress.percent) + '%'
+    case 'running': return kindText (job) + ', running ' + duration (took ?? 0) + (job.progress?.percent !== undefined ? ', about ' + String (job.progress.percent) + '%'
         : job.progress ? ', ' + count (job.progress.files) + ' files' : '');
-    case 'done': return what[job.kind] + (took === undefined ? '' : ', ' + duration (took)) + size;
-    case 'warning': return what[job.kind] + ' with warnings' + (took === undefined ? '' : ', ' + duration (took)) + size;
-    case 'error': return what[job.kind] + ' failed' + (took === undefined ? '' : ' after ' + duration (took)) + ': ' + job.message;
+    case 'done': return job.kind === 'cleanup' ? 'Cleanup, ' + removedText (job.details) : kindText (job) + (took === undefined ? '' : ', ' + duration (took)) + size;
+    case 'warning': return kindText (job) + ' with warnings' + (took === undefined ? '' : ', ' + duration (took)) + size;
+    case 'error': return kindText (job) + ' failed' + (took === undefined ? '' : ' after ' + duration (took)) + ': ' + job.message;
     default: return job.message;
     }
 }
@@ -117,8 +134,8 @@ export function restoreTarget (job: Job): string | undefined {
     return job.state === 'done' ? job.restore?.directory : undefined;
 }
 
-const stageNames: Record<string, string> = { connect: 'Connect to source', create: 'Create archive', prune: 'Prune', compact: 'Compact',
-    index: 'Update restore index', initialize: 'Initialize repository' };
+const stageNames: Record<string, string> = { connect: 'Connect to source', 'before-hook': 'Before hook', create: 'Create archive', 'after-hook': 'After hook',
+    prune: 'Prune', compact: 'Compact', index: 'Update restore index', initialize: 'Initialize repository', check: 'Check repository' };
 export interface StageView { label: string; state: 'done' | 'warn' | 'fail' | 'now' | 'stopped'; took?: string }
 export function stages (job: Job, now: number = Date.now ()): StageView[] {
     return (job.stages ?? []).map ((stage: JobStage) => {

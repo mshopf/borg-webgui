@@ -3,7 +3,7 @@
 import { request } from './api.js';
 import type { BackupProgress, Job, JobKind, LogOutput } from './types.js';
 
-export interface ConfigChange { collection: 'sources' | 'repositories' | 'credentials' | 'users'; id: string; revision: number | null }
+export interface ConfigChange { collection: 'sources' | 'repositories' | 'credentials' | 'users' | 'settings'; id: string; revision: number | null }
 export interface EventMap {
     job: { kind: JobKind; job: Job };
     progress: { id: string; destinationId: string; progress: BackupProgress };

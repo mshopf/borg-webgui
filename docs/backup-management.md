@@ -27,8 +27,9 @@ The primary files, relative to the server's working directory, are:
 | `etc/server.json` | Ports, cache limits, history retention, session and lockout settings, `stale_hours`, client confirmation thresholds |
 | `etc/management.json` | Version 2: sources with their destinations, repositories, credentials (without passphrases) and users with their access levels |
 | `etc/secrets/credential-ID` | The passphrase of a credential, exactly as entered (directory `0700`, files `0600`) |
+| `etc/secrets/webhook-token`, `etc/secrets/metrics-token` | Bearer tokens of the notification webhook and of `/metrics` |
 | `etc/management.v1.json`, `etc/server.v1.json` | The originals of a migrated configuration |
-| `var/state.db` | SQLite database: backup, index, initialization and restore jobs, scheduled-slot records, the audit log and web sessions |
+| `var/state.db` | SQLite database: jobs (backups, index refreshes, repository initializations, checks and compactions, restores), scheduled-slot records, repository sizes and check results, what notifications reported, the audit log and web sessions |
 | `log/backups/JOB_ID.log` | Readable Borg/SSH output (one progress summary a minute) and JSON statistics, with the passphrase redacted |
 | `log/HANDLE.log` | Output of a restore request (`borg extract --list`) |
 | `data/managed/ID-data-tree.bin` | Restore index of a destination (`TREE.repository.json` binds it to its repository) |
@@ -112,7 +113,8 @@ the older `X-Borg-Admin: 1` is still accepted.
   destination's archives. Two destinations of one source use different repositories.
 - A **repository** is a Borg repository (`location`: a path, relative to the server's
   working directory, or a Borg SSH address) with an optional credential and
-  maintenance settings (`compact` after pruning). Several sources may share one.
+  maintenance settings (scheduled checks, compaction; see
+  [repository maintenance](#repository-maintenance)). Several sources may share one.
 - A **credential** holds a passphrase and/or an SSH identity file. A repository's
   credential provides the Borg passphrase (and the SSH key for remote repositories); an
   SSH pull source's credential provides the key for the source host.
@@ -123,8 +125,9 @@ New destinations start with scheduling disabled. **Run now**
 configuration. Repository initialization is a separate action on the repository
 (`POST /api/admin/repositories/ID/initialize`) and requires a stored passphrase; new
 repositories use `repokey-blake2` encryption. Existing repositories, including ones
-with another encryption mode, are used without reinitialization. Repository keys must
-be exported and kept separately according to your Borg recovery procedures.
+with another encryption mode, are used without reinitialization. Export the key of an
+encrypted repository (**Export key**, see [repository maintenance](#repository-maintenance))
+and keep it separately according to your Borg recovery procedures.
 
 Administrators edit this model in the web UI: **Sources** (each source with its
 destinations, schedules and retention), **Repositories** (repositories, Initialize and
@@ -151,7 +154,8 @@ The local/active workflow replaces `borg.sh`:
    archive per scheduled day, Borg's rules applied newest first): how many archives
    and how far back.
 5. Optionally compact the repository to reclaim space (repository setting
-   `maintenance.compact: "after-prune"`, off by default).
+   `maintenance.compact: "after-prune"`, off by default; `"weekly"` compacts at the
+   maintenance time on Sundays instead).
 6. Refresh the binary restore tree through `tree.js -c -a`; newly indexed backups
    appear in both restore views. Index failure makes the run fail even if the
    archive itself was created successfully. Logs distinguish these stages.
@@ -159,6 +163,37 @@ The local/active workflow replaces `borg.sh`:
 Local mode reads the filesystem on the server, or a filesystem already mounted
 there. A repository's SSH host key must already be trusted by the service account.
 Repository initialization is never automatic during a backup.
+
+### Hooks
+
+A source can run a command before and after `borg create` (`hooks.before`,
+`hooks.after`, each `{ command, timeoutMinutes }`), e.g. to create and mount a snapshot
+and to remove it again. Hooks are shell commands (`sh -c`) run as the service account,
+usually root, so only administrators edit them (**Before backup** and **After backup** in
+the source editor, each with its time limit; an empty command means no hook); the audit
+log records that they changed, not the commands.
+
+- **before** runs once the run holds its repository, right before `borg create`. A
+  non-zero exit, or its time limit, ends the run as failed ("The before hook failed
+  with exit code 3; nothing was backed up"); the after hook does not run then.
+- **after** runs after `borg create` whenever the before hook succeeded (or there is
+  none), also after a failed or cancelled create, so it can undo what the before hook
+  did. Its failure turns a successful run into a warning ("Backup operation finished,
+  but the after hook failed with exit code 1"); prune, compact and index still run.
+- When Borg finds the repository locked by another program and the create is retried
+  later, both hooks run again for each attempt.
+
+Hooks get `BORG_WEBGUI_SOURCE`, `BORG_WEBGUI_DESTINATION`, `BORG_WEBGUI_ARCHIVE`,
+`BORG_WEBGUI_HOOK` (`before` or `after`) and, after, `BORG_WEBGUI_CREATE_EXIT` (Borg's
+exit code); never the repository passphrase. Their output appears in the run's log, and
+they are stages of the run (`before-hook`, `after-hook`) with their durations and exit
+codes. A hook that exceeds `timeoutMinutes` (default 10) is terminated.
+
+Local sources run hooks on this server in a new private directory (`0700`, removed
+afterwards). SSH pull sources run them on the source host, in the same SSH session as
+the remote `borg create`: they are part of the script sent on SSH's stdin, read
+`/dev/null` as their stdin, write their output to stderr, and run under `timeout`, which
+the source host must provide (GNU coreutils or BSD). External sources have no hooks.
 
 ### External sources
 
@@ -182,6 +217,76 @@ clear the repository's Borg ID (`borgId: null`); changing the location clears it
 Index jobs of external sources do not check it. Restore indexes are bound to the
 repository location separately, as before.
 
+### Repository maintenance
+
+Repository jobs run at the **maintenance time**, `maintenance_time` in `server.json`
+(`HH:MM`, server timezone, default `05:00`): choose a time after the nightly backups.
+They run one at a time, beside backups, and wait for the repository like any other job
+(an exclusive lock, so a backup into the same repository waits for them and vice versa).
+A maintenance time missed while the server was not running is not caught up; the jobs
+run at the next one.
+
+- **Checks**: with `maintenance.checkEveryDays` (0 = off), `borg check` runs once that
+  many calendar days passed since the last check started; `verifyData` adds
+  `--verify-data` (reads and decrypts every chunk: slow, but it finds corrupted data).
+  Borg reports problems it found with exit code 1; such a check fails ("Repository check
+  found problems; see log"). **Run check** (`POST /api/admin/repositories/ID/check`) starts
+  one now (in the repository's editor, or from the overview's attention list). The result
+  is recorded per repository (`lastCheckAt`, `lastCheckResult` in the overview, **Last
+  check** in Repositories) and counts as the last check for the schedule. Checks time out after 7
+  days.
+- **Compaction**: `maintenance.compact: "weekly"` runs `borg compact` at the maintenance
+  time on Sundays.
+- **Size**: every backup records the repository's deduplicated size (`unique_csize` of
+  `borg create --json`).
+- **Free space**: the free space of the file system holding a local repository is read
+  every 10 minutes (remote repositories have none).
+- **Key export**: **Export key** (`POST /api/admin/repositories/ID/key-export`) downloads
+  the output of `borg key export` as `ID.key` and records `keyExportedAt` (audited as
+  `repository.key-export`). For `repokey` repositories the key is still protected by the
+  passphrase; keep both, separately.
+
+The overview shows administrators what needs attention: a failed check, a check overdue
+by more than a day (`checkEveryDays` + 1 days since the last check, or since checks were
+enabled), less than `low_disk_percent` (`server.json`, default 10; 0 = off) free space,
+and an encrypted repository (its credential has a passphrase) whose key was never
+exported. Changing a repository's location starts afresh: its recorded size, check
+result and key export belong to the old location.
+
+### Notifications
+
+Administrators set up notifications in the **Notifications** panel of **Access** (the
+settings, `PUT /api/admin/settings`, see [api.md](api.md#configuration)): email
+recipients, a webhook URL with an optional bearer token, the stale hours and whether
+runs with warnings are reported. **Send test notification**
+(`POST /api/admin/notifications/test`) shows whether each channel works.
+
+Mail goes through the local MTA: `sendmail -t -oi` (path `sendmail_path` in
+`server.json`, default `/usr/sbin/sendmail`), so the server's mail setup decides relays
+and the sender. The webhook gets a JSON POST.
+
+Notifications report changes: the first failure of a destination, not every failed run;
+its recovery when a run succeeds again; a destination that becomes stale; a missed or
+skipped slot; warnings (when enabled); a failed compaction; a check that fails or
+becomes overdue; low disk space; each with a message when it is over. A condition gets
+at most one message an hour; what changed within that hour is sent when it is over, if
+it still holds. Conditions are evaluated after every finished job and once a minute, and
+what was reported is kept in `var/state.db`, so restarts do not repeat messages.
+Problems that existed before a channel was configured are not reported later.
+Deliveries that fail are logged and appear in the audit log (`notification.failed`);
+they never stop a job. `stale_hours` of `server.json` is the default for the stale hours
+of the settings.
+
+### Metrics
+
+`GET /metrics` serves Prometheus metrics once enabled in the settings
+(`metrics.enabled`, **Serve Prometheus metrics** in the same panel): per destination the last success time, last result and duration
+and the statistics of the last backup; per repository its size, free space and last
+check; and the number of running and waiting jobs. Prometheus authenticates with the
+metrics token (`bearer_token` / `authorization` in its scrape configuration) or with a
+user (`basic_auth`) that may operate at least one source; such users only see their
+sources' destinations. See [api.md](api.md#metrics) for the metrics.
+
 ### Run history
 
 Every job has a log; `GET /api/jobs/JOB_ID/log/stream` sends the last 64 KiB and
@@ -190,11 +295,12 @@ file. History includes job status, timing, archive size, compressed and deduplic
 bytes, and file count when Borg reports them. `GET /api/jobs?before=ISO-TIME&limit=N`
 (at most 500) pages through it. `GET /api/overview` summarizes each destination: next
 run, last job, last success, a 30-day grid and what needs attention (a failed last
-run, a missed slot, or no success for `stale_hours`, default 36).
+run, a missed slot, or no success for the stale hours of the notification settings,
+else `stale_hours`, default 36).
 
 Exit code 1 appears as a warning. A failed run leaves other queued destinations
 eligible to run. The server executes one backup, index refresh or initialization at
-a time.
+a time, and one check or compaction at a time beside them.
 
 ### Repository locks and waiting jobs
 
@@ -266,18 +372,44 @@ and saved to the job every 30 seconds. Lock timeouts are recognized by Borg's
 `msgid` `LockTimeout` (plain text as a fallback).
 
 Each run records its `stages` (`{ name, startedAt, finishedAt, exitCode }`):
-`connect` (pull mode, until the source host's Borg reaches the repository),
-`create`, `prune`, `compact`, `index`, or `initialize`; an index refresh of an
-external source has only `index`. **Jobs** shows a running backup's progress bar,
-numbers and current path, the stages with their durations once it has finished,
-and the log followed live with a Warnings tab; the overview shows the percentage.
+`connect` (pull mode, until the source host's Borg reaches the repository or starts
+the before hook), `before-hook`, `create`, `after-hook`, `prune`, `compact`, `index`,
+`initialize` or `check`; an index refresh of an external source has only `index`.
+**Jobs** shows a running backup's progress bar, numbers and current path, the stages
+with their durations once it has finished, and the log followed live with a Warnings
+tab; the overview shows the percentage.
+
+### Restores: downloads and cleanup
+
+Besides a restore into the restore directory, a selection can be **downloaded as a
+`.tar` file** (`POST /api/restore/DESTINATION/tar`): `borg export-tar` streams it to the
+browser with the same selection rules, while a shared lock keeps backups from changing
+the repository meanwhile. When the repository stays busy for 30 seconds (a backup or
+check, or a program outside this server holding Borg's lock), the download is refused
+with the reason, and a restore is the alternative: it waits for the repository. Each
+download is a job (the requester, the selection, the bytes sent) and audited.
+`download_max_bytes` in `server.json` limits downloads by the size the browser
+estimates for the selection; `0` turns downloads off. Downloads hold their lock and Borg
+process while the browser receives the file; closing the browser or cancelling the job
+ends them.
+
+With `restore.keepDays` of a source (0 = keep forever; **Remove restores after** in the
+source editor), a daily **cleanup** job at the
+maintenance time removes the folders of that source's restores that finished more than
+`keepDays` ago. It only removes folders that restore jobs created (as recorded in
+`var/state.db`): `…/ARCHIVE/USER-HANDLE` of each restore, and the archive folder when
+nothing else is left in it; anything else in the restore directory stays, and symlinks
+are not followed. What was removed is listed in the job and the audit log
+(`restore.cleanup`). Restores older than `job_history_days` are no longer known, so their
+folders are not removed; keep `keepDays` below it. The example script in the README
+(`find … -delete`) is not needed for sources with `keepDays`.
 
 ## Remote/pull mode
 
 Pull mode replaces `borgpull.sh` and the remote `borg.sh` invocation with
 server-managed Borg commands. The source host needs:
 
-- Borg 1.x and `socat` in the remote account's PATH;
+- Borg 1.x and `socat` in the remote account's PATH (and `timeout` for hooks);
 - SSH key authentication from the server and permission to read the source paths;
 - an SSH daemon that permits remote Unix-domain socket forwarding;
 - sufficient remote Borg cache/config space and any required repository key.

@@ -95,6 +95,12 @@ export class LiveStore {
         this.config = { ...config, [collection]: next };
         this.changed ();
     }
+    /** Puts saved settings into the configuration at once. */
+    savedSettings (settings: AdminConfig['settings']): void {
+        if (!this.config) return;
+        this.config = { ...this.config, settings };
+        this.changed ();
+    }
     /** The next page of older jobs. */
     async loadOlderJobs (): Promise<void> {
         const oldest = this.sortedJobs ()[0];
@@ -180,9 +186,9 @@ export class LiveStore {
         }
         return { running, queued };
     }
-    /** "File server" and "Local array" for a job: its own names, or the overview's for restores and initializations. */
+    /** "File server" and "Local array" for a job: its own names, or the overview's (repository jobs: the repository's name). */
     names (job: Job): { source?: string; destination?: string } {
-        if (job.kind === 'initialize') {
+        if (job.kind === 'initialize' || job.kind === 'check' || job.kind === 'compact') {
             const repository = this.overview?.repositories?.find (item => item.id === job.repositoryId);
             return { destination: repository?.name ?? job.repositoryId };
         }
@@ -190,6 +196,7 @@ export class LiveStore {
             const destination = source.destinations.find (item => item.id === job.destinationId);
             if (destination) return { source: job.sourceName ?? source.name, destination: job.destinationName ?? destination.name };
         }
+        if (job.kind === 'cleanup') return { source: job.sourceName ?? this.overview?.sources.find (source => source.id === job.sourceId)?.name ?? job.sourceId };
         return { source: job.sourceName, destination: job.destinationName ?? job.destinationId };
     }
 }

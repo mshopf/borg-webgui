@@ -68,3 +68,22 @@ export function pathUrl (path: string): string {
 export function errorText (error: unknown): string {
     return error instanceof Error ? error.message : 'Something went wrong.';
 }
+/** Saves the body of a successful response as a file, named as the server says (else `fallback`); returns its size. */
+export async function saveFile (response: Response, fallback: string): Promise<number> {
+    const blob = await response.blob ();
+    const name = /filename="([^"/\\]+)"/.exec (response.headers.get ('Content-Disposition') ?? '')?.[1] ?? fallback;
+    const url = URL.createObjectURL (blob);
+    const link = document.createElement ('a');
+    link.href = url;
+    link.download = name;
+    document.body.append (link);
+    link.click ();
+    link.remove ();
+    // The browser may still read the object URL after the click returns.
+    window.setTimeout (() => { URL.revokeObjectURL (url); }, 60000);
+    return blob.size;
+}
+/** `POST /api/admin/repositories/ID/key-export`: the key as a file. */
+export async function exportKey (repository: string): Promise<void> {
+    await saveFile (await request ('/api/admin/repositories/' + encodeURIComponent (repository) + '/key-export', { method: 'POST', body: {} }), repository + '.key');
+}

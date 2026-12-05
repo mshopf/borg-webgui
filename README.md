@@ -72,7 +72,9 @@ Use `npm run setup -- admin` to create the first administrator, open the server'
 
 A **source** is what is backed up: local paths, paths on another host pulled over SSH, or archives written elsewhere (an *external* source, of which the server only keeps the restore index). Each source has one or more **destinations**, each with its own **repository**, schedule, retention and compression. Users get an access level per source: browse, restore or operate. Pages update live from a server event stream instead of polling. Jobs, missed or skipped schedule slots and an audit log of administrative actions and restore requests are kept in `var/state.db`; keep it with the server's persistent data.
 
-See the [backup-management guide](docs/backup-management.md) for local and SSH pull backups, external sources, retention, scheduling, exclusions, access levels, migration and operational details, and the [API reference](docs/api.md) for scripts and the UI.
+Sources can run hook commands before and after `borg create` (for example to take and remove a snapshot); repositories can be checked and compacted on a schedule; problems are reported by email or webhook, and `/metrics` serves Prometheus metrics.
+
+See the [backup-management guide](docs/backup-management.md) for local and SSH pull backups, external sources, hooks, repository maintenance, notifications, metrics, retention, scheduling, exclusions, access levels, migration and operational details, and the [API reference](docs/api.md) for scripts and the UI.
 
 ## Configuration
 
@@ -93,12 +95,20 @@ See the [backup-management guide](docs/backup-management.md) for local and SSH p
 - `login_lockout_failures`, `login_lockout_minutes`:\
   Failed sign-ins of one user that lock it (default 10), and for how long (default 15 minutes)
 - `stale_hours`:\
-  An enabled destination without a successful run for this many hours is shown as needing attention (default 36)
+  An enabled destination without a successful run for this many hours is shown as needing attention (default 36); the notification settings can override it
+- `maintenance_time`:\
+  Time of day (`HH:MM`, server timezone) at which scheduled repository checks and weekly compactions start (default `05:00`)
+- `low_disk_percent`:\
+  A local repository whose file system has less free space (percent) is shown as needing attention (default 10; 0 = never)
+- `sendmail_path`:\
+  The MTA's sendmail program for notification emails (default `/usr/sbin/sendmail`)
+- `download_max_bytes`:\
+  Largest selection (by the browser's size estimate) that may be downloaded as a `.tar` file instead of restored; `0` disables downloads (default: no limit)
 - `client_config`: Information sent to client for UI behavior
   - `max_restore_entries_trivial`: User has to explicitly confirm restoration when more files are to be restored
   - `max_restore_size_trivial`: User has to explicitly confirm restoration when larger data is to be restored
 
-Everything else — sources, repositories, credentials and users — is edited through the administration API (`/api/admin`, see [docs/api.md](docs/api.md)) and stored in `etc/management.json`.
+Everything else — sources, repositories, credentials, users, notifications (email, webhook) and the Prometheus endpoint `/metrics` — is edited through the administration API (`/api/admin`, see [docs/api.md](docs/api.md)) and stored in `etc/management.json`.
 
 ### Upgrading from `config.js`
 
@@ -109,7 +119,7 @@ npm run setup -- migrate              # refuses when config.js contains hooks
 npm run setup -- migrate --drop-hooks # leaves the hooks out
 ```
 
-This writes `etc/server.json`, imports the users of `auth` (the account `admin`, or else the first one, becomes administrator; the others may browse and restore everything) and then migrates `etc/management.json`. JavaScript hooks (`hook_preroutes`, `hook_postroutes`, `hook_poststartup`) are no longer supported. `config.js` stays where it is and can be deleted afterwards.
+This writes `etc/server.json`, imports the users of `auth` (the account `admin`, or else the first one, becomes administrator; the others may browse and restore everything) and then migrates `etc/management.json`. JavaScript hooks (`hook_preroutes`, `hook_postroutes`, `hook_poststartup`) are no longer supported (sources have shell-command hooks around `borg create` instead). `config.js` stays where it is and can be deleted afterwards.
 
 The legacy restore trees (`data`, with `borg_repo`) become *external sources*: one per tree, named after the tree, with its restore directory and `borg_args` as extract arguments (only `--sparse`, `--numeric-ids` and `--strip-components N` are allowed; anything else stops the migration with a message). Their index files stay where they are. The external backup log (`borg_backup_log`) is no longer shown. The server does this at every start for keys it still finds in `server.json`, keeps the original as `etc/server.v1.json` and removes the keys; see the [migration notes](docs/backup-management.md#migration-to-configuration-version-2).
 
@@ -172,13 +182,17 @@ the sources and jobs their access level allows. Addresses of the former pages, s
 
 The start page first lists what needs attention: a destination whose last run failed
 (**Open log**, **Run again**), missed scheduled runs, and destinations without a
-successful backup for `stale_hours`. Below, every destination is listed under its
+successful backup for the stale hours. Administrators also see repositories whose check
+failed or is overdue (**Run check**), that have little disk space left, or whose key
+was never exported (**Export key**), and failed compactions or removals of old restore
+folders. Below, every destination is listed under its
 source with its last result, a strip of the last 30 days (one cell per day: succeeded,
 warnings, failed, missed, running, no run), the next run, the number of archives and
 the size of the last backup. **Run now** (**Refresh index** for external sources)
 needs the operate level; while a job runs, its progress shows with **Watch** and
 **Cancel**; **Browse** opens the restore browser. Recent restores and, for
-administrators, the repositories and whether a job uses them follow.
+administrators, the repositories follow: their size, free disk space, last check and
+whether a job uses them.
 
 ## Restore
 
@@ -209,12 +223,15 @@ selected entries; consecutive backups in which nothing selected changed form one
 choice, and you have to choose one. In one-backup mode the pinned backup is used.
 Large restores (see `client_config`) ask for confirmation. After **Restore**, the tray
 follows the restore job: why it waits, where it wrote the files, and a link to it in
-Jobs.
+Jobs. **Download as .tar** (when the server allows downloads, see
+`download_max_bytes`) saves the selection from the same backup as a tar file in the
+browser instead; the selection stays. When the repository is busy or the selection is
+larger than downloads may be, the tray says so and offers **Restore**.
 
 > [!IMPORTANT]
 > Humans consider dates, when they worked on a file, not when a backup is done. As backups are typically done during the night, often past midnight, all backups performed between 12am and 6am are considered to contain the state of the previous date and displayed accordingly. Tooltips and the pinned backup show the true backup times and dates.
 
-The restored entries appear within the source's restore directory in `DESTINATION/DATE-TIME/USER-REQUEST`, for example `fileserver-local/2024-05-02-031500/alice-3fa94c1e/` (external sources, such as migrated legacy trees, leave out the `DESTINATION` level). Every restore request gets its own folder, so two restores from the same backup never overwrite each other. The restore job shows the full path. It is up to the administrator to [remove leftover restoration directories](#Cleanup-restore-directories).
+The restored entries appear within the source's restore directory in `DESTINATION/DATE-TIME/USER-REQUEST`, for example `fileserver-local/2024-05-02-031500/alice-3fa94c1e/` (external sources, such as migrated legacy trees, leave out the `DESTINATION` level). Every restore request gets its own folder, so two restores from the same backup never overwrite each other. The restore job shows the full path. Sources with **Remove restores after** remove these folders that many days later; otherwise it is up to the administrator to [remove leftover restoration directories](#Cleanup-restore-directories).
 
 Sizes use the latest indexed file metadata and maximum directory totals; they are estimates, not historical sizes. One-backup mode needs the indexed `bOt1` tree format; older `bOt0` files remain readable but are scanned. Upgrade once, without accessing Borg, using:
 
@@ -226,9 +243,11 @@ Back up the data tree before upgrading if you need to run an older server: older
 
 ## Jobs
 
-Jobs lists backups, index refreshes, repository initializations and restores, the
-active ones first, then by day. Filter by kind or show only problems (failures,
-warnings, missed or skipped runs, timeouts). A job's page shows its state and why it waits, the stages
+Jobs lists backups, restores, downloads and maintenance (index refreshes, repository
+initializations, checks, compactions and removals of old restore folders), the active
+ones first, then by day. Filter by kind (**Backups**, **Restores** with downloads,
+**Maintenance**) or show only problems (failures, warnings, missed or skipped runs,
+timeouts). A job's page shows its state and why it waits, the stages
 with their durations, a running backup's progress (files, sizes, rate, current path,
 and a percentage estimated from the previous backup), and the log, followed live
 while the backup runs, with a **Warnings** tab and **Download log**. **Cancel** stops a
@@ -244,8 +263,10 @@ parts:
   (SSH pull)** with host, user, port and SSH key, or **External writer** for archives
   another program writes, of which the server only keeps the restore index), paths,
   exclusion templates with their number of patterns, other patterns, **Show effective
-  patterns** (what `borg create` will exclude), the restore folder, extract options and
-  the Borg options.
+  patterns** (what `borg create` will exclude), commands to run **Before backup** and
+  **After backup** with their time limits (for example to take and remove a snapshot;
+  not for external writers), the restore folder, after how many days old restore
+  folders are removed (`0` keeps them), extract options and the Borg options.
 - **Where and when**: one row per destination with an **On** switch for its schedule.
   **Edit** opens the destination: repository, archive prefix (it names the archives and
   cannot change once saved; add a new destination instead), runs (every day, on
@@ -262,22 +283,36 @@ archives, restore indexes and logs.
 ## Repositories
 
 **Repositories** lists each Borg repository with its location, credential, the
-destinations using it, the Borg ID recorded from its first backup and whether a job
-uses it now. **Edit** changes name, location, credential and compaction after pruning,
-can forget the recorded Borg ID, and offers **Initialize** (`borg init --encryption
-repokey-blake2`; needs a credential with a passphrase). **Credentials** on the same page
+destinations using it, its size (all archives after deduplication, from the last
+backup), the free space of its disk (local repositories), when it was last checked and
+whether a job uses it now. **Edit** changes name, location and credential, compaction
+(never, after pruning, or weekly) and scheduled checks (every so many days, optionally
+verifying all data; `0` checks only when started), can forget the recorded Borg ID,
+and offers **Initialize** (`borg init --encryption repokey-blake2`; needs a credential
+with a passphrase), **Run check** and **Export key**, which downloads the output of
+`borg key export`: keep it apart from the backups. **Credentials** on the same page
 hold a passphrase and/or an SSH key file. The passphrase is write-only: an empty field
 keeps the stored one, **Remove passphrase** deletes it, and it is never shown again.
 
 ## Access
 
 **Access** shows users against sources, one level per cell: **None**, **Browse** (file
-names), **Restore** (and restoring files) or **Operate** (and starting and cancelling
+names), **Restore** (and restoring or downloading files) or **Operate** (and starting and cancelling
 backups). **All sources** applies to every source, including future ones; where it gives
 more than a source's own entry, the inherited level shows in italics. Choosing a level
 saves it at once. **Add user** and **Edit** set the password (at least 12 characters),
-whether the user can sign in and the administrator flag. The audit log below lists
-configuration changes, sign-ins, runs and restore requests, newest first.
+whether the user can sign in and the administrator flag.
+
+**Notifications** sets who hears about problems: email recipients (sent with the
+server's sendmail), a webhook URL with an optional token, after how many hours without
+a successful backup a destination is stale (empty: `stale_hours`), and whether runs with
+warnings are reported. **Send test notification** shows each channel's result. The
+switch **Serve Prometheus metrics at /metrics** turns the endpoint on, with an optional
+token for Prometheus. Tokens are write-only like passphrases. **Save settings** saves
+all of them.
+
+The audit log below lists configuration changes, sign-ins, runs, restore requests,
+downloads and notification failures, newest first.
 
 # Bugs, Testing, Limitations, Contributions
 
@@ -361,7 +396,7 @@ nohup node --enable-source-maps ./server.js &
 
 ## Cleanup restore directories
 
-Example script for cleaning up restore directory `/local/_RESTORE` of an external source after 14 days; for backed-up sources the archive folders are one level deeper (`/local/_RESTORE/*/[1-9]*`)
+Sources with `restore.keepDays` have their old restore folders removed by the server (see the [backup-management guide](docs/backup-management.md#restores-downloads-and-cleanup)). For other restore directories, an example script for cleaning up restore directory `/local/_RESTORE` of an external source after 14 days; for backed-up sources the archive folders are one level deeper (`/local/_RESTORE/*/[1-9]*`)
 ```Shell
 #!/bin/sh
 tmp=`mktemp /tmp/borg_XXXXXXXXXXXX`

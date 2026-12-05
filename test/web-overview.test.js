@@ -103,7 +103,62 @@ test ('overview: attention in plain words, destinations by source, live jobs, re
     const restore = [...document.querySelectorAll ('.two section:first-child tbody td')].map (cell => cell.textContent);
     assert.deepEqual (restore.slice (1), ['jmeyer', 'Web, 24 Nov', 'thesis/chapter-3.tex +1', 'Succeeded']);
     assert.equal (document.querySelector ('.two .ph a').getAttribute ('href'), '#/jobs?filter=restores');
-    assert.deepEqual (texts (document, '.two section:last-child tbody td').slice (1), ['1', 'In use']);
+    assert.deepEqual (texts (document, '.two section:last-child tbody td').slice (1), ['Unknown', 'Not reported', 'Never', 'In use']);
+});
+
+test ('overview: repository problems with Run check and Export key, and sizes, free space and checks of repositories', async t => {
+    const DAY = 86400000;
+    const repository = (id, name, fields) => ({ id, name, location: '/backup/' + id, credential: 'key', hasPassphrase: true, borgId: null, destinations: [], lock: { holders: [], waiting: [] },
+        maintenance: { compact: 'weekly', checkEveryDays: 30, verifyData: false }, keyExportedAt: null, lastCheckAt: null, lastCheckResult: null, lastCheckJob: null,
+        sizeBytes: null, freeBytes: null, totalBytes: null, ...fields });
+    const answer = { ...emptyOverview, sources: [webSource ()],
+        repositories: [repository ('local', 'Local array', { sizeBytes: 2540000000000, freeBytes: 410000000000, totalBytes: 4000000000000, lastCheckAt: new Date (Date.now () - 2 * DAY).toISOString (),
+            lastCheckResult: 'failed', lastCheckJob: 'chk-1' }),
+        repository ('off', 'Offsite', { sizeBytes: 1640000000000, lastCheckAt: new Date (Date.now () - 41 * DAY).toISOString (), lastCheckResult: 'ok' })],
+        attention: [
+            { level: 'error', kind: 'check-failed', message: 'Repository Local array: the last check failed', detail: 'Checked …; see the log', target: { repositoryId: 'local', jobId: 'chk-1' }, actions: ['check', 'log'] },
+            { level: 'error', kind: 'failed', message: 'Repository Offsite: the last compaction failed', detail: 'Compaction failed; see log', target: { repositoryId: 'off', jobId: 'cmp-1' }, actions: ['log'] },
+            { level: 'error', kind: 'failed', message: 'Source Web: the last cleanup of restore folders failed', detail: 'Cannot remove 1 folder; see log', target: { sourceId: 'web', jobId: 'cln-1' }, actions: ['log'] },
+            { level: 'warning', kind: 'check-overdue', message: 'Repository Offsite: check overdue', detail: 'Checked every 30 days', target: { repositoryId: 'off' }, actions: ['check'] },
+            { level: 'warning', kind: 'low-disk', message: 'Repository Local array: 10% disk space free', detail: '410 GB of 4 TB free', target: { repositoryId: 'local' }, actions: [] },
+            { level: 'warning', kind: 'key-not-exported', message: 'Repository Offsite: key never exported', detail: 'Without the key …', target: { repositoryId: 'off' }, actions: ['key-export'] }] };
+    let checks = 0;
+    const page = await open (t, admin, answer, url => {
+        if (url === '/api/admin/repositories/off/check') { checks++; return reply ({ error: 'This repository is already being checked' }, 409); }
+        if (url === '/api/admin/repositories/local/check') { checks++; return reply ({ id: 'chk-2', kind: 'check', repositoryId: 'local', state: 'queued', queuedAt: '2026-12-04T12:00:00Z', origin: 'manual', message: 'Queued' }, 202); }
+        if (url === '/api/admin/repositories/off/key-export') return new Response ('KEY', { headers: { 'Content-Disposition': 'attachment; filename="off.key"' } });
+        throw Error ('Unexpected ' + url);
+    });
+    const { document, window } = page;
+    const saved = [];
+    window.HTMLAnchorElement.prototype.click = function () { saved.push (this.download); };
+    const items = [...document.querySelectorAll ('.attn .a')];
+    const shown = items.map (item => [item.querySelector ('b').textContent, item.querySelector ('p').textContent, texts (item, '.acts a, .acts button')]);
+    assert.match (shown[0][0], /^Repository Local array failed its last check on .+ at \d\d:\d\d\.$/);
+    assert.deepEqual (shown.map (([title, ...rest], index) => [index ? title : '', ...rest]), [
+        ['', 'Borg found problems or could not finish; see the log.', ['Open log', 'Run check']],
+        ['Compacting Offsite failed.', 'Compaction failed; see log', ['Open log']],
+        ['Removing old restores of Web failed.', 'Cannot remove 1 folder; see log', ['Open log']],
+        ['Repository Offsite was last checked 41 days ago.', 'Checks are due every 30 days.', ['Run check']],
+        ['Repository Local array has 10% disk space left.', '410 GB of 4 TB free.', []],
+        ['The key of Offsite was never exported.', 'If the key in the repository is lost, only an exported copy and the passphrase can open it.', ['Export key']]]);
+    assert.equal (items[0].querySelector ('a').getAttribute ('href'), '#/jobs/chk-1');
+    assert.equal (items[2].querySelector ('a').getAttribute ('href'), '#/jobs/cln-1');
+    button (items[0], 'Run check').click (); await settle ();
+    assert.equal (document.querySelector ('.notice'), null);
+    button (items[3], 'Run check').click (); await settle ();
+    assert.equal (checks, 2);
+    assert.equal (document.querySelector ('.notice').textContent, 'Check not started: This repository is already being checked');
+    button (items[5], 'Export key').click (); await settle ();
+    assert.deepEqual (saved, ['off.key']);
+    // Repositories: size, free space (low here), and when they were last checked.
+    const rows = [...document.querySelectorAll ('.two section:last-child tbody tr')];
+    assert.deepEqual (rows.map (row => [...row.cells].map (cell => cell.textContent)), [
+        ['Local array /backup/local', '2.54 TB', '410 GB', 'Failed 2 days ago', 'Idle'],
+        ['Offsite /backup/off', '1.64 TB', 'Not reported', '41 days ago', 'Idle']]);
+    assert.equal (rows[0].querySelector ('.disk').className, 'disk low');
+    assert.equal (rows[0].querySelector ('.disk i').style.width, '90%');
+    assert.equal (rows[1].querySelector ('.st').className, 'st warn');
 });
 
 test ('overview: users who may only browse see no run actions and no repositories', async t => {

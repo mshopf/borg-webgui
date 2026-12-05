@@ -12,9 +12,10 @@ export interface Status {
     backups: Record<string, number>;
     config: ClientConfig;
     admin: boolean;
+    downloads?: Downloads;
 }
 
-export type JobKind = 'backup' | 'index' | 'initialize' | 'restore';
+export type JobKind = 'backup' | 'index' | 'initialize' | 'check' | 'compact' | 'restore' | 'download' | 'cleanup';
 export type JobState = 'queued' | 'waiting' | 'running' | 'done' | 'warning' | 'error' | 'cancelled' | 'interrupted' | 'skipped';
 export interface BackupStatistics { originalBytes?: number; compressedBytes?: number; deduplicatedBytes?: number; files?: number }
 export interface BackupProgress {
@@ -28,14 +29,16 @@ export interface BackupProgress {
     percent?: number;
 }
 export interface JobStage { name: string; startedAt: string; finishedAt?: string; exitCode?: number }
+/** Checks: `verifyData`; downloads: the selection and the bytes sent; cleanups: the folders removed and how many were gone already. */
+export interface JobDetails { verifyData?: boolean; archive?: string; paths?: number; firstPath?: string; bytes?: number; cleanedAt?: string; removed?: string[]; missing?: number }
 export interface RestoreDetails { handle: string; archive: string; paths: number; firstPath: string; directory: string }
 /** A job of `/api/jobs`; events carry it without `canOperate`. */
 export interface Job {
     id: string;
     kind: JobKind;
-    /** Backups, index refreshes and restores. */
+    /** Backups, index refreshes, restores and downloads. */
     destinationId?: string;
-    /** Repository initializations. */
+    /** Repository initializations, checks and compactions. */
     repositoryId?: string;
     sourceId?: string;
     sourceName?: string;
@@ -56,6 +59,7 @@ export interface Job {
     progress?: BackupProgress;
     stages?: JobStage[];
     restore?: RestoreDetails;
+    details?: JobDetails;
     /** The user may cancel it (while active) and read its log. */
     canOperate?: boolean;
 }
@@ -93,13 +97,15 @@ export interface OverviewSource {
     access: AccessLevel;
     destinations: OverviewDestination[];
 }
+export type AttentionTarget = { sourceId: string; destinationId: string; jobId?: string } | { repositoryId: string; jobId?: string } | { sourceId: string; jobId: string };
 export interface Attention {
     level: 'error' | 'warning';
-    kind: 'failed' | 'missed' | 'stale';
+    kind: 'failed' | 'missed' | 'stale' | 'check-failed' | 'check-overdue' | 'low-disk' | 'key-not-exported';
     message: string;
     detail: string;
-    target: { sourceId: string; destinationId: string; jobId?: string };
-    actions: ('run' | 'log')[];
+    /** A destination, a repository (administrators) or a source whose cleanup of restore folders failed (administrators). */
+    target: AttentionTarget;
+    actions: ('run' | 'log' | 'check' | 'key-export')[];
 }
 export interface OverviewRepository {
     id: string;
@@ -108,15 +114,28 @@ export interface OverviewRepository {
     credential: string | null;
     hasPassphrase: boolean;
     borgId: string | null;
+    maintenance?: { compact: 'never' | 'after-prune' | 'weekly'; checkEveryDays: number; verifyData: boolean };
+    keyExportedAt?: string | null;
+    lastCheckAt?: string | null;
+    lastCheckResult?: 'ok' | 'failed' | null;
+    lastCheckJob?: string | null;
+    /** Deduplicated size of all archives, from the last backup. */
+    sizeBytes?: number | null;
+    /** Local repositories: their file system. */
+    freeBytes?: number | null;
+    totalBytes?: number | null;
     destinations: { id: string; sourceId: string }[];
     lock: { holders: string[]; waiting: string[] };
 }
+/** Whether selections may be downloaded as tar files, and the largest estimate allowed. */
+export interface Downloads { enabled: boolean; maxBytes: number | null }
 export interface Overview {
     user: { id: string; admin: boolean };
     serverTimezone: string;
     sources: OverviewSource[];
     attention: Attention[];
     restores: Job[];
+    downloads?: Downloads;
     /** Administrators only. */
     repositories?: OverviewRepository[];
 }

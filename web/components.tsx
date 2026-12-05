@@ -130,12 +130,17 @@ export function NumberInput ({ value, onChange, min, max, label, width = 56 }: {
     );
 }
 
-/** Words separated by spaces (command-line arguments); the text stays as typed while it means the same words. */
-export function WordsInput ({ value, onChange, label }: { value: readonly string[]; onChange: (words: string[]) => void; label?: string }) {
-    const [text, setText] = useState (value.join (' '));
-    const parsed = (input: string) => input.split (/\s+/).filter (Boolean);
-    useEffect (() => { if (parsed (text).join (' ') !== value.join (' ')) setText (value.join (' ')); }, [value]);
-    return <input class="input mono" aria-label={label} spellcheck={false} value={text} onInput={event => { const input = event.currentTarget.value; setText (input); onChange (parsed (input)); }} />;
+/**
+ * Words separated by spaces (command-line arguments), or by commas and spaces (`commas`, e.g. addresses);
+ * the text stays as typed while it means the same words.
+ */
+export function WordsInput ({ value, onChange, label, commas, placeholder }: { value: readonly string[]; onChange: (words: string[]) => void; label?: string; commas?: boolean; placeholder?: string }) {
+    const separator = commas ? ', ' : ' ';
+    const [text, setText] = useState (value.join (separator));
+    const parsed = (input: string) => input.split (commas ? /[\s,;]+/ : /\s+/).filter (Boolean);
+    useEffect (() => { if (parsed (text).join (' ') !== value.join (' ')) setText (value.join (separator)); }, [value]);
+    return <input class="input mono" aria-label={label} placeholder={placeholder} spellcheck={false} value={text}
+        onInput={event => { const input = event.currentTarget.value; setText (input); onChange (parsed (input)); }} />;
 }
 
 /** Several controls under one label. */

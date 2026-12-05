@@ -1,5 +1,5 @@
 // Access: users × sources with one level per cell (saved when chosen), the "All sources" column with
-// inherited levels in italics, the user editor and the audit log.
+// inherited levels in italics, the user editor, notifications and metrics, and the audit log.
 import { useEffect, useRef, useState } from 'preact/hooks';
 import { errorText, json } from './api.js';
 import { entry, higher, LEVELS } from './access.js';
@@ -7,6 +7,7 @@ import { auditAction, auditDetail } from './config-model.js';
 import { CONFLICT, useEditing } from './editing.js';
 import { Check, Empty, Notice, Seg, useConfig, useNow, useSession, useStore } from './components.js';
 import { when } from './format.js';
+import { NotificationsPanel } from './notifications.js';
 import type { AdminConfig, AuditEntry, ConfigUser } from './config-model.js';
 import type { AccessLevel } from './types.js';
 
@@ -32,7 +33,7 @@ export function AccessView () {
             <div class="head">
                 <div>
                     <h1>Access</h1>
-                    <p class="sub">Browse shows file names. Restore adds restoring files. Operate adds starting and cancelling backups.</p>
+                    <p class="sub">Browse shows file names. Restore adds restoring and downloading. Operate adds starting and cancelling backups.</p>
                 </div>
                 <div class="acts"><button type="button" class="btn primary" onClick={() => { setCell (undefined); setEditing ('new'); }}>Add user</button></div>
             </div>
@@ -64,6 +65,7 @@ export function AccessView () {
                     </div>
                     {!sources.length && <Empty>Levels are set per source; add a source to grant access to it.</Empty>}
                 </section>
+                <NotificationsPanel config={config} />
                 <AuditLog config={config} />
             </div>
         </div>

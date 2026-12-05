@@ -1,6 +1,6 @@
 // What the overview says about sources and destinations: labels, result lines, the attention list
 // and the next run. No DOM.
-import { day, daysAgo, duration, elapsed, time, when } from './format.js';
+import { bytes, day, daysAgo, duration, elapsed, time, when } from './format.js';
 import { stateLabel } from './jobs-model.js';
 import type { Attention, DayStatus, Job, Overview, OverviewDestination, OverviewSource } from './types.js';
 
@@ -47,13 +47,49 @@ export function at (date: Date, now: Date): string {
     const ago = daysAgo (date, now);
     return (ago === 0 ? '' : ago === 1 ? 'yesterday ' : 'on ' + day (date, now) + ' ') + 'at ' + time (date);
 }
+/** The repository an attention item is about, if any. */
+export function attentionRepository (item: Attention): string | undefined {
+    return 'repositoryId' in item.target ? item.target.repositoryId : undefined;
+}
+/** The destination an attention item is about, if any. */
+export function attentionDestination (item: Attention): string | undefined {
+    return 'destinationId' in item.target ? item.target.destinationId : undefined;
+}
+/** A repository's problem in the UI's words; the server's text when the repository is unknown. */
+function repositoryText (item: Attention, overview: Overview, today: Date): { title: string; detail: string } {
+    const repository = overview.repositories?.find (entry => entry.id === attentionRepository (item));
+    if (!repository) return { title: item.message, detail: item.detail };
+    const name = 'Repository ' + repository.name;
+    const checked = repository.lastCheckAt ? new Date (repository.lastCheckAt) : undefined;
+    switch (item.kind) {
+    case 'check-failed':
+        return { title: name + ' failed its last check' + (checked ? ' ' + at (checked, today) : '') + '.', detail: 'Borg found problems or could not finish; see the log.' };
+    case 'check-overdue': {
+        const every = repository.maintenance?.checkEveryDays;
+        const days = checked ? daysAgo (checked, today) : undefined;
+        return { title: days === undefined ? name + ' has not been checked yet.' : name + ' was last checked ' + (days === 1 ? 'yesterday' : String (days) + ' days ago') + '.',
+            detail: every ? 'Checks are due every ' + (every === 1 ? 'day' : String (every) + ' days') + '.' : item.detail };
+    }
+    case 'low-disk': {
+        const { freeBytes, totalBytes } = repository;
+        if (freeBytes === null || freeBytes === undefined || !totalBytes) return { title: item.message, detail: item.detail };
+        return { title: name + ' has ' + String (Math.floor (freeBytes * 100 / totalBytes)) + '% disk space left.', detail: bytes (freeBytes) + ' of ' + bytes (totalBytes) + ' free.' };
+    }
+    case 'key-not-exported':
+        return { title: 'The key of ' + repository.name + ' was never exported.', detail: 'If the key in the repository is lost, only an exported copy and the passphrase can open it.' };
+    default:
+        return { title: 'Compacting ' + repository.name + ' failed.', detail: item.detail };
+    }
+}
 /** An attention item in the UI's words: what happened (bold) and the detail. */
 export function attentionText (item: Attention, overview: Overview, now: number): { title: string; detail: string } {
-    const source = overview.sources.find (entry => entry.id === item.target.sourceId);
-    const destination = source?.destinations.find (entry => entry.id === item.target.destinationId);
+    const today = new Date (now);
+    if (attentionRepository (item) !== undefined) return repositoryText (item, overview, today);
+    const source = overview.sources.find (entry => 'sourceId' in item.target && entry.id === item.target.sourceId);
+    const destination = source?.destinations.find (entry => entry.id === attentionDestination (item));
+    if (source && !destination && item.kind === 'failed') return { title: 'Removing old restores of ' + source.name + ' failed.', detail: item.detail };
     if (!source || !destination) return { title: item.message, detail: item.detail };
     const label = destinationLabel (source, destination);
-    const today = new Date (now);
     switch (item.kind) {
     case 'failed': {
         const job = destination.lastJob?.id === item.target.jobId ? destination.lastJob : undefined;
@@ -68,7 +104,14 @@ export function attentionText (item: Attention, overview: Overview, now: number)
         return { title: since ? label + ' has not been backed up since ' + day (new Date (since), today).replace (/^(Today|Yesterday)$/, value => value.toLowerCase ()) + '.'
             : label + ' has not been backed up yet.', detail: since ? 'Last success ' + when (new Date (since), today) + '.' : 'No successful run since it was added.' };
     }
+    default: return { title: item.message, detail: item.detail };
     }
+}
+
+/** Problems of a repository the attention list reports: a check is overdue, little disk space is left. */
+export function repositoryFlags (overview: Overview, id: string): { overdue: boolean; low: boolean } {
+    const kinds = new Set (overview.attention.filter (item => attentionRepository (item) === id).map (item => item.kind));
+    return { overdue: kinds.has ('check-overdue'), low: kinds.has ('low-disk') };
 }
 
 /** The next scheduled run of all destinations. */

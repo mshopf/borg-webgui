@@ -1,5 +1,5 @@
 // End to end: the real server serves the shell, and the compiled UI (in jsdom) signs in, follows the
-// real event stream and uses the real API for the overview, sources, jobs and access.
+// real event stream and uses the real API for the overview, sources, jobs, access and settings.
 const { test } = require ('node:test');
 const assert = require ('node:assert/strict');
 const fs = require ('node:fs/promises');
@@ -59,7 +59,7 @@ async function until (predicate, what) {
     throw Error ('Timed out waiting for ' + what);
 }
 
-test ('the real server: shell, sign-in, overview, sources, jobs and access through the UI', { timeout: 60000 }, async t => {
+test ('the real server: shell, sign-in, overview, sources, jobs, access and settings through the UI', { timeout: 60000 }, async t => {
     const dir = await fs.mkdtemp (path.join (os.tmpdir (), 'borg-e2e-'));
     t.after (() => fs.rm (dir, { recursive: true, force: true }));
     await fs.mkdir (path.join (dir, 'etc'));
@@ -145,6 +145,35 @@ test ('the real server: shell, sign-in, overview, sources, jobs and access throu
     window.location.hash = '#/access';
     await until (() => document.querySelectorAll ('.audit tbody tr').length >= 2, 'the audit log');
     assert.deepEqual ([...document.querySelectorAll ('.audit tbody tr')].map (row => row.cells[2].textContent).slice (0, 2), ['Saved source', 'Signed in']);
+
+    // The settings panel saves with the real revision; the metrics token it sets opens /metrics.
+    const settings = [...document.querySelectorAll ('section.panel')].find (section => section.querySelector ('.ph')?.textContent === 'Notifications');
+    const type = async (label, value) => {
+        const field = settings.querySelector ('[aria-label="' + label + '"]');
+        field.value = value;
+        field.dispatchEvent (new window.Event ('input', { bubbles: true }));
+        await settle ();
+    };
+    await type ('Stale after so many hours', '48');
+    button (settings, 'Serve Prometheus metrics at /metrics').click ();
+    await settle ();
+    await type ('Metrics token', 'e2e-metrics-token-0123456789');
+    button (settings, 'Save settings').click ();
+    await until (() => settings.querySelector ('[aria-live]')?.textContent === 'Saved', 'the saved settings');
+    const metrics = await fetch (base + '/metrics', { headers: { Authorization: 'Bearer e2e-metrics-token-0123456789' } });
+    assert.equal (metrics.status, 200);
+    assert.match (await metrics.text (), /^borg_webgui_jobs_running 0$/m);
+    assert.equal ((await (await fetch (base + '/api/admin/config', { headers: { Cookie: cookie } })).json ()).settings.notifications.staleHours, 48);
+    // Without a channel, the test message is refused with the reason.
+    button (settings, 'Send test notification').click ();
+    await until (() => settings.querySelector ('[role=alert]'), 'the refused test message');
+    assert.equal (settings.querySelector ('[role=alert]').textContent, 'Not sent: No email recipient or webhook is configured');
+
+    // Repositories show the health fields of the real overview.
+    window.location.hash = '#/repositories';
+    await until (() => document.querySelector ('.dests tbody tr .nm'), 'the repositories');
+    const repository = [...document.querySelector ('.dests tbody tr').cells].map (cell => cell.textContent);
+    assert.deepEqual ([repository[0], repository[4], repository[6]], ['Local arraylocal', 'Unknown', 'Never']);
 
     // Sign out ends the session on the server.
     document.querySelector ('.user > button').click ();
