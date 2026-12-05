@@ -258,7 +258,9 @@ parts:
 
 **Save source** saves the source and all its destinations; the header counts unsaved
 fields and **Discard** drops them. If someone else saves the same source meanwhile,
-your changes stay and **Reload** shows the saved version. Deleting a source keeps its
+your changes stay but cannot be saved; **Reload** reads the saved version from the
+server and replaces them (the same holds for repositories, credentials, users and
+settings). Deleting a source keeps its
 archives, restore indexes and logs.
 
 ## Repositories

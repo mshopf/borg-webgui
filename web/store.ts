@@ -140,11 +140,15 @@ export class LiveStore {
         this.configWanted = true;
         await this.refreshConfig ().catch (() => {});
     }
-    /** The configuration as stored now (also kept as `config`); throws when it cannot be loaded. */
-    async refreshConfig (): Promise<AdminConfig> {
+    /**
+     * The configuration as stored now, kept as `config`; throws when it cannot be loaded. `use` gets it
+     * before the views see it, so an editor can take it as its new base in the same render.
+     */
+    async refreshConfig (use?: (config: AdminConfig) => void): Promise<AdminConfig> {
         const sequence = ++this.configs;
         try {
             const config = await json<AdminConfig> ('/api/admin/config');
+            use?.(config);
             if (sequence === this.configs) { this.config = config; this.configError = undefined; }
             return config;
         } catch (error) {

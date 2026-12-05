@@ -94,7 +94,15 @@ export function NotificationsPanel ({ config }: { config: AdminConfig }) {
         });
     };
     const reset = (settings: Settings) => { setBase (settings); setDraft (structuredClone (settings)); setStale (false); setError (undefined); };
+    // The settings as the server stores them now: the cached configuration may lag behind a refused save.
+    const reload = async () => {
+        setBusy (true);
+        try { await store.refreshConfig (stored => { reset (stored.settings); }); }
+        catch (reason) { setError ('Not reloaded: ' + errorText (reason)); }
+        finally { setBusy (false); }
+    };
     const save = async () => {
+        if (stale) return;
         setBusy (true);
         setError (undefined);
         try {
@@ -121,7 +129,7 @@ export function NotificationsPanel ({ config }: { config: AdminConfig }) {
         <section class="panel">
             <h2 class="ph">Notifications</h2>
             <div class="edg settings">
-                {stale && <><span /><Notice tone="warn" action={<button type="button" class="btn s" onClick={() => { reset (config.settings); }}>Reload</button>}>{CONFLICT}</Notice></>}
+                {stale && <><span /><Notice tone="warn" action={<button type="button" class="btn s" disabled={busy} onClick={() => { void reload (); }}>Reload</button>}>{CONFLICT}</Notice></>}
                 {error && <><span /><Notice>{error}</Notice></>}
                 <span>Email to</span>
                 <div class="line">
@@ -162,7 +170,7 @@ export function NotificationsPanel ({ config }: { config: AdminConfig }) {
                 </>}
                 <span />
                 <div class="line">
-                    <button type="button" class="btn s primary" disabled={busy || changed === 0} onClick={() => { void save (); }}>Save settings</button>
+                    <button type="button" class="btn s primary" disabled={busy || changed === 0 || stale} onClick={() => { void save (); }}>Save settings</button>
                     {changed > 0 && <button type="button" class="btn s" onClick={() => { reset (config.settings); }}>Discard</button>}
                     <button type="button" class="btn s" disabled={testing || changed > 0} title={changed > 0 ? 'Save the settings first' : undefined} onClick={() => { void test (); }}>
                         {testing ? 'Sending…' : 'Send test notification'}
