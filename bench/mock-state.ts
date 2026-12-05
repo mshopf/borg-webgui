@@ -287,20 +287,25 @@ export class MockState {
         const dirs = this.dirCount;
 
         // Files per directory: Pareto weights, explicit wide directories, empty leaves.
-        const eligible: number[] = [];
         const leaves: number[] = [];
         for (let slot = 1; slot < dirs; slot++) {
-            if (((this.kind[this.dirEntry[slot] ?? 0] ?? 0) & PROBE) !== 0) continue;
-            const leaf = (subdirs[slot] ?? 0) === 0;
-            if (leaf) leaves.push (slot);
-            if (leaf && rng.chance (profile.emptyLeafShare)) continue;
-            if (!leaf && profile.leafFilesOnly) continue;
+            if (((this.kind[this.dirEntry[slot] ?? 0] ?? 0) & PROBE) === 0 && (subdirs[slot] ?? 0) === 0) leaves.push (slot);
+        }
+        // At least one empty directory per space.
+        const empty = new Set<number> ();
+        const emptyCount = leaves.length > 1 ? Math.max (1, Math.round (profile.emptyLeafShare * leaves.length)) : 0;
+        while (empty.size < emptyCount) empty.add (rng.pick (leaves));
+        const eligible: number[] = [];
+        for (let slot = 1; slot < dirs; slot++) {
+            if (((this.kind[this.dirEntry[slot] ?? 0] ?? 0) & PROBE) !== 0 || empty.has (slot)) continue;
+            if (profile.leafFilesOnly && (subdirs[slot] ?? 0) > 0) continue;
             eligible.push (slot);
         }
         if (eligible.length === 0) eligible.push (0);
         const fileCounts = new Uint32Array (dirs);
         let remaining = space.files;
-        const widePool = leaves.length > space.wide.length ? leaves : eligible;
+        const fullLeaves = leaves.filter (slot => !empty.has (slot));
+        const widePool = fullLeaves.length > space.wide.length ? fullLeaves : eligible;
         for (const n of space.wide) {
             const slot = widePool[rng.int (0, widePool.length - 1)] ?? 0;
             if ((fileCounts[slot] ?? 0) > 0) continue;
@@ -840,7 +845,8 @@ export class MockState {
         const ok = (id: number): boolean => ((this.kind[id] ?? 0) & POOL) !== 0 && !stepDeleted.has (id)
             && this.visible (this.parent[id] ?? 0) && !this.inTouched (id);
         let index = -1;
-        if (rng.chance (this.favorProbability)) {
+        // Which deleted file comes back is arbitrary; favored (sampled) ones make re-creations visible in the truth.
+        if (rng.chance (0.75)) {
             const favored: number[] = [];
             this.pool.forEach ((id, i) => { if (this.favored.has (id) && ok (id)) favored.push (i); });
             if (favored.length > 0) index = rng.pick (favored);
@@ -962,7 +968,8 @@ export class MockState {
                 this.truth.set (path, record);
             }
             const size = type === TYPE_FILE ? this.size (id) : null;
-            const mtime = type === TYPE_DIR ? null : (this.mtime[id] ?? 0) * 1000;
+            // As tree.js stores it: size and mtime for files, only the target for links.
+            const mtime = type === TYPE_FILE ? (this.mtime[id] ?? 0) * 1000 : null;
             const link = type === TYPE_LINK ? this.linkTarget (id) : null;
             const last = record.archives[record.archives.length - 1];
             // tree.js: a new version where (size, mtime, link) differ from the last stored ones; directories: presence runs.
