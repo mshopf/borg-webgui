@@ -122,6 +122,8 @@ systemctl daemon-reload
 systemctl enable --now borg-webgui
 journalctl -u borg-webgui -f
 ```
+Restores run as root, too. Before users can enter a restore folder, the server removes setuid and setgid bits and deletes device nodes, FIFOs and sockets in it (the restore log lists each change). File capabilities are restored as Borg stored them: mount the restore directories `nosuid,nodev`.
+
 After an update, run `npm ci && npm run build` and `systemctl restart borg-webgui`. Stopping gives running Borg processes 60 seconds to release their repository locks; jobs that were still active show as **Interrupted** after the next start.
 
 ## Certificates
@@ -220,8 +222,6 @@ larger than downloads may be, the tray says so and offers **Restore**.
 > Humans consider dates, when they worked on a file, not when a backup is done. As backups are typically done during the night, often past midnight, all backups performed between 12am and 6am are considered to contain the state of the previous date and displayed accordingly. Tooltips and the pinned backup show the true backup times and dates.
 
 The restored entries appear within the source's restore directory in `DESTINATION/DATE-TIME/USER-REQUEST`, for example `fileserver-local/2024-05-02-031500/alice-3fa94c1e/` (external sources, such as migrated legacy trees, leave out the `DESTINATION` level). Every restore request gets its own folder, so two restores from the same backup never overwrite each other. The restore job shows the full path. Sources with **Remove restores after** remove these folders that many days later (see [cleanup](#downloads-and-cleanup-of-restore-folders)).
-
-Restores run as root. Before users can enter a restore folder, the server removes setuid and setgid bits and deletes device nodes, FIFOs and sockets in it (the restore log lists each change). File capabilities are restored as Borg stored them: mount the restore directories `nosuid,nodev`.
 
 Sizes use the latest indexed file metadata and maximum directory totals; they are estimates, not historical sizes. One-backup mode is fast with the indexed `bOt1` format of the restore index; older `bOt0` files are scanned (see [restore index](#restore-index) to upgrade them).
 
