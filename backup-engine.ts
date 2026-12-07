@@ -48,7 +48,11 @@ async function sameArchives (botFile: string, sqlite: string): Promise<boolean> 
 /** Size of an index file plus its companions (SQLite: `-wal`); null when the file does not exist. */
 async function indexSize (file: string, companions: readonly string[] = []): Promise<number | null> {
     let size: number;
-    try { size = (await fs.stat (file)).size; } catch { return null; }
+    try {
+        const stat = await fs.stat (file);
+        if (!stat.isFile ()) return null;
+        size = stat.size;
+    } catch { return null; }
     for (const suffix of companions) {
         try { size += (await fs.stat (file + suffix)).size; } catch { /* none */ }
     }
