@@ -305,6 +305,8 @@ export async function buildReport (dir: string, options: { title?: string } = {}
 
     // Fetching
     const warmSteps = new Map<string, { ms: Buckets; sync: Buckets }> (), coldSteps = new Map<string, Buckets> ();
+    // Maximum event-loop delay of the cold passes over W1–W5 (one UI request at a time). W6 is left out: its selection
+    // rebuild and exact-count walk do not yield, so its delay mixes the tool's work with the reader's.
     const eld = new Map<string, number> ();
     const fetchCsv: (string | number | null)[][] = [];
     for (const space of spaces) {
@@ -320,8 +322,9 @@ export async function buildReport (dir: string, options: { title?: string } = {}
         }
         for (const record of (fetch ?? []).filter (r => r.space === space && r.mode === 'cold')) {
             const f = str ((record.formats as unknown[] | undefined)?.[0]);
-            const loops = Object.values (obj (obj (record.summary).workflows)).map (w => num (obj (obj (w).eventLoop).max) ?? 0);
-            eld.set (space + ':' + f, Math.max (0, ...loops));
+            const workflows = Object.entries (obj (obj (record.summary).workflows));
+            const max = (list: [string, unknown][]) => Math.max (0, ...list.map (([, w]) => num (obj (obj (w).eventLoop).max) ?? 0));
+            eld.set (space + ':' + f, max (workflows.filter (([w]) => w !== 'W6')));
         }
     }
     if (warmSteps.size || coldSteps.size) {
@@ -357,7 +360,7 @@ export async function buildReport (dir: string, options: { title?: string } = {}
                 return `${fmtMs (d.p99)} / ${fmtMs (d.max)} · ${fmtMs (eld.get (space + ':' + f) || null)}`;
             })]);
         }
-        out.push ('Event-loop blocking (ms): synchronous part of a warm call p99 / max (the SQLite reader is synchronous, so this is its whole call; bOt reads asynchronously) · maximum event-loop delay of a cold pass (`monitorEventLoopDelay`, includes the tool\'s own work):\n');
+        out.push ('Event-loop blocking (ms): synchronous part of a warm call p99 / max (the SQLite reader is synchronous, so this is its whole call; bOt reads asynchronously) · maximum event-loop delay of the cold pass over W1–W5 (`monitorEventLoopDelay`; select-sim yields after every request, as a server does between requests) . W6 is left out: its exact-count walk reads up to 20 000 entries without yielding, so the `exact` latency above is its blocking time. `–`: not measured (a pass run before select-sim yielded between steps).\n');
         out.push (table (['Space', ...formats], blockRows));
         const rssRows = (fetch ?? []).filter (r => r.mode === 'cold').map (r => {
             const p = obj (obj (r.summary).process);

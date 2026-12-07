@@ -295,8 +295,10 @@ Every workflow runs `--runs` times (W5 a tenth of it) with random choices from `
   `dd if=FILE iflag=nocache count=0` per file (POSIX_FADV_DONTNEED; no root needed). The summary
   names the method (`evict`).
 - **Event loop**: each in-process call records `sync`, the time until the call first yields. The
-  SQLite reader is synchronous, so that is its whole call. `monitorEventLoopDelay` gives p50/p99/max
-  per workflow; it includes the tool's own work (truth and parity checks).
+  SQLite reader is synchronous, so that is its whole call. select-sim yields to the event loop after
+  every reader call, as a server does between requests. `monitorEventLoopDelay` then gives
+  p50/p99/max per workflow. It includes the tool's own work (truth and parity checks), and for W6
+  the unyielding exact-count walk.
 - **Loop mode** (`--loop-until FILE`, `--duration S`, with `--pause-ms` between runs and `--follow`
   to reopen replaced bOt files) is used by the harness during index writes. A run whose archive
   table changed under it ends with `revision changed`.

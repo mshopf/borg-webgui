@@ -854,3 +854,46 @@ plan left open:
   crash. In WAL mode (the default, now actually used), a fresh read-only connection opens a killed
   file and sees the state before the add, also with several MB of uncommitted frames in the WAL.
   Keep WAL for production indexes.
+- **Event-loop delay needs a yield between requests.** The SQLite reader answers with settled
+  promises, so a whole workflow ran as one macrotask: no timer fired, and `monitorEventLoopDelay`
+  reported 0. select-sim now yields (`setImmediate`) after every reader call, as a server does
+  between requests. The first reduced run measured S1 before this fix (its cold event-loop delay is
+  "not measured" in the report). From S2 on, the fixed `select-sim.js` was swapped into the run's
+  copy of the build (commit 5beb9be).
+- **W6 blocks the event loop.** The exact-count walk (up to 20 000 entries of backup-first pages,
+  synchronously in SQLite) took up to 118–379 ms per space (S2–S4, cold, all SQLite formats), all of
+  it on the event loop. An exact count in the server must run in a worker thread, as §4.6 already
+  proposes. The report leaves W6 out of the event-loop delay because its untimed selection rebuild
+  does not yield either.
+- **Crash window.** At these scales an add's dirty pages fit in SQLite's 256 MiB cache until the
+  commit, so every kill of stage 7 hit before the first WAL frame (`-wal` 0 bytes). A manual test
+  (S3 at scale 0.01, first add, `--cache-kib 1024`, killed with 2.9 and 7.6 MB of uncommitted WAL
+  frames) showed a fresh read-only open and the state before the add. The full run exercises this
+  path naturally (transactions larger than the cache). A stage-7 variant with a small cache would
+  cover it at small scale too; it is not implemented.
+
+### Results on the development machine
+
+Full tables: `docs/sqlite-index-results-2026-12-07-reduced.md`. Runs on 2026-12-07: stage 1 (smoke)
+and two reduced profiles. The first is S1 0.1, S2 0.02, S3 0.01, S4 0.005 (10 k–251 k entries per
+archive), with 40 archives plus 10 appended days with pruning, in 1 h 15 min. The second has twice
+those scales, in 2 h 9 min. Both cover stages 0 and 2–7 (stage 5 not available here; stage 6 bOt
+only). **Reduced profiles do not decide the question (§10–11)**; they show the following tendencies:
+
+- Correctness: every check equal. The checks were exhaustive `compare` in the smoke stage,
+  `compare` of every directory after pruning, and select-sim parity and truth on all workflows.
+  There were 0 differences and 0 truth mismatches, and the sq2d listing fallback was never needed.
+- sq2 is 0.54–0.75 × bOt in size at 40 archives and does not grow with archives. sq1 is
+  1.21–1.63 × (fails 1.25 × in S1 and S4).
+- Append with daily pruning (S2–S4): sq2 ≤ 0.12 × bOt's time and ≤ 0.10 × its bytes, sq2d ≤ 0.04 × time.
+  bOt pays a full rewrite for every add and every removal (S4 ×1: 9 s per add, 5 s per removal, 60 MB).
+- Fetch: sq2/sq2d files-first p95 2–7 ms warm or cold, against up to 190 ms for bOt in directories
+  with many children. W5 pages are 0.05–0.13 × bOt. sq1 stays within the criteria but is 10× slower
+  than sq2 when cold.
+- The synchronous reader blocks the event loop for at most 5–30 ms per request (sq2). The W6 exact
+  count blocks for up to 0.4 s and needs a worker thread.
+- Crash safety: 32 kills, all unchanged and recoverable (the kills hit before any WAL frame; see the
+  V4 notes). Memory limits: not tested (no systemd/cgroups in this container).
+- Open for the full run: memory limits, indexes larger than RAM (cold reads against real disks),
+  the SQLite server path (phase V5), crashes during WAL writes, and whether costs stay linear (×1 → ×2:
+  1.75–2.0× for 2× entries).
