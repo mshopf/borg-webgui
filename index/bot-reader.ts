@@ -48,9 +48,9 @@ export class BotReader implements IndexReader {
     archives (): (string | null)[] { return [...this.entry.archives]; }
     revision (): string { return this.entry.revision; }
 
-    filesFirst (path: string, options?: ReadOptions): Promise<PublicNode | null> {
+    async filesFirst (path: string, options?: ReadOptions): Promise<PublicNode | null> {
         this.check (options);
-        return withTree (this.entry, () => browseFiles (this.entry, path, this.maxCacheEntries));
+        return await withTree (this.entry, () => browseFiles (this.entry, path, this.maxCacheEntries));
     }
 
     async snapshotPage (path: string, archive: number, cursor: string | null = null, limit = PAGE_LIMIT, options?: ReadOptions): Promise<ArchivePage | null> {
@@ -60,9 +60,9 @@ export class BotReader implements IndexReader {
         return page && { c: page.c, next: page.next === null ? null : String (page.next) };
     }
 
-    history (path: string, options?: ReadOptions): Promise<PublicNode | null> {
+    async history (path: string, options?: ReadOptions): Promise<PublicNode | null> {
         this.check (options);
-        return withTree (this.entry, async () => {
+        return await withTree (this.entry, async () => {
             const parts = path.split ('/');
             const directory = path === '' || path.endsWith ('/');
             const last = directory ? undefined : parts.pop ();

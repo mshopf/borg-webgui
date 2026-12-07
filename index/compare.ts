@@ -146,3 +146,43 @@ export async function compareReaders (a: IndexReader, b: IndexReader, options: C
     }
     return result;
 }
+
+/**
+ * Every response of an index as JSON strings, keyed by request: the archive table, files-first listings
+ * of every directory, the merged backup-first children of every directory in every archive (keys
+ * sorted), and the history of every entry. Meant for small indexes (tests); `diffDumps` compares two.
+ */
+export async function dumpIndex (reader: IndexReader, limit?: number): Promise<Map<string, string>> {
+    const dump = new Map<string, string> ();
+    const archives = reader.archives ();
+    dump.set ('archives', apiJson (archives));
+    const queue = [''];
+    for (let path = queue.shift (); path !== undefined; path = queue.shift ()) {
+        const node = await reader.filesFirst (path);
+        dump.set ('files:' + path, apiJson (node));
+        if (!node) continue;
+        const keys = Object.keys (node.c ?? {});
+        for (let archive = 1; archive < archives.length; archive++) {
+            const pages = await allPages (reader, path, archive, limit);
+            if (!pages) { dump.set (`page:${path}:${archive}`, 'null'); continue; }
+            const sorted = Object.keys (pages.children).sort ().map (key => [key, pages.children[key]]);
+            dump.set (`page:${path}:${archive}`, apiJson ({ children: sorted, duplicates: pages.duplicates }));
+        }
+        for (const key of keys) {
+            const target = childPath (path, key) + (key.startsWith ('/') ? '/' : '');
+            dump.set ('history:' + target, apiJson (await reader.history (target)));
+            if (key.startsWith ('/')) queue.push (childPath (path, key));
+        }
+    }
+    return dump;
+}
+
+/** Differences between two dumps of {@link dumpIndex}, at most `max`. */
+export function diffDumps (a: Map<string, string>, b: Map<string, string>, max = 20): { key: string; a?: string; b?: string }[] {
+    const result: { key: string; a?: string; b?: string }[] = [];
+    for (const key of new Set ([...a.keys (), ...b.keys ()])) {
+        if (a.get (key) !== b.get (key)) result.push ({ key, a: a.get (key), b: b.get (key) });
+        if (result.length >= max) break;
+    }
+    return result;
+}

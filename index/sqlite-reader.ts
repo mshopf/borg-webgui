@@ -16,6 +16,12 @@ interface Row {
 }
 interface Entry extends Row { history: History }
 
+/** The result of a synchronous call as a promise; exceptions become rejections. */
+function settle<T> (action: () => T): Promise<T> {
+    try { return Promise.resolve (action ()); }
+    catch (error) { return Promise.reject (error instanceof Error ? error : Error (String (error))); }
+}
+
 /** Encodes a page cursor (the last name of a page). */
 export function encodeCursor (name: string): string { return Buffer.from (name, 'utf8').toString ('base64url'); }
 /** Decodes a page cursor; throws for anything a reader did not produce. */
@@ -187,7 +193,7 @@ export class SqliteReader implements IndexReader {
     }
 
     filesFirst (path: string, options?: ReadOptions): Promise<PublicNode | null> {
-        return Promise.resolve (this.read (() => {
+        return settle (() => this.read (() => {
             const row = this.directory (path);
             if (!row) return null;
             const entries = this.queries.children (row.container);
@@ -200,8 +206,8 @@ export class SqliteReader implements IndexReader {
     }
 
     snapshotPage (path: string, archive: number, cursor: string | null = null, limit = PAGE_LIMIT, options?: ReadOptions): Promise<ArchivePage | null> {
-        const after = cursor === null ? null : decodeCursor (cursor);
-        return Promise.resolve (this.read (() => {
+        return settle (() => this.read (() => {
+            const after = cursor === null ? null : decodeCursor (cursor);
             const row = this.directory (path);
             if (!row) return null;
             const ordinal = this.live.ordinal (archive);
@@ -221,7 +227,7 @@ export class SqliteReader implements IndexReader {
     }
 
     history (path: string, options?: ReadOptions): Promise<PublicNode | null> {
-        return Promise.resolve (this.read (() => {
+        return settle (() => this.read (() => {
             const parts = path.split ('/');
             const directory = path === '' || path.endsWith ('/');
             const last = directory ? undefined : parts.pop ();

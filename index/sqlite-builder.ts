@@ -18,6 +18,18 @@ import { applyOptions, createSchema, isDir, Kind, readSchema, ROOT, ROOT_PARENT,
 import { createStore, insertSorted, newNode, type NodeState, type Store } from './sqlite-store';
 import type { ArchiveRef, BuildStats, ChangeEntry, ChangeSource, IndexBuilder, ListingEntry, ListingSource } from './types';
 
+/**
+ * A change list cannot be applied: entries present in the latest archive lost their latest metadata when
+ * the archive after it was removed (bOt clears `s/t/l`, and tree.js starts a new version at their next
+ * occurrence), and the change list has no record with their metadata. Add the archive from a full
+ * listing instead (or include `modify` records for {@link paths}).
+ */
+export class ChangeListIncompleteError extends Error {
+    constructor (readonly paths: string[]) {
+        super (`the change list lacks the metadata of ${paths.length} entries whose latest version was in a removed archive (e.g. ${paths.slice (0, 3).join (', ')}); add this archive from a full listing`);
+    }
+}
+
 export interface SqliteBuilderOptions extends SqliteOptions {
     /** Schema of a new file; must match an existing file when given. Default `v2`. */
     schema?: SqliteSchema;
@@ -240,6 +252,8 @@ interface Pending { node: NodeState; depth: number; count: number; size: number 
 
 /** Change-list ingest: point updates for the changed paths; unchanged entries keep their open runs. */
 class ChangeIngest extends Ingest {
+    /** Entries without latest metadata that the change list must cover: [container, key]. */
+    unknown: [number, string][] = [];
     private nodes = new Map<string, NodeState> ();
     private directories = new Map<number, { node: NodeState; depth: number }> ();
     private sums = new Map<number, Pending> ();
@@ -337,6 +351,12 @@ class ChangeIngest extends Ingest {
     }
 
     finish (): void {
+        const missing: string[] = [];
+        for (const [container, key] of this.unknown) {
+            const node = this.get (container, key);
+            if (node?.open && !node.seen) missing.push (container + ':' + key);
+        }
+        if (missing.length) throw new ChangeListIncompleteError (missing);
         let depth = 0;
         for (const sum of this.sums.values ()) depth = Math.max (depth, sum.depth);
         for (; depth >= 1; depth--) {
@@ -403,6 +423,14 @@ export class SqliteBuilder implements IndexBuilder {
     private savePending (pending: number[]): void {
         this.db.prepare ("INSERT OR REPLACE INTO meta (key, value) VALUES ('root_pending', ?)").run (JSON.stringify (pending));
     }
+    /** Present entries whose latest metadata a removal cleared (see {@link ChangeListIncompleteError}). */
+    private unknownMetadata (): [number, string][] {
+        const row = this.db.prepare ("SELECT value FROM meta WHERE key = 'unknown_metadata'").get () as { value: string } | undefined;
+        return JSON.parse (row?.value ?? '[]') as [number, string][];
+    }
+    private saveUnknownMetadata (entries: [number, string][]): void {
+        this.db.prepare ("INSERT OR REPLACE INTO meta (key, value) VALUES ('unknown_metadata', ?)").run (JSON.stringify (entries));
+    }
     private async transaction (action: () => Promise<void>): Promise<void> {
         this.db.exec ('BEGIN IMMEDIATE');
         this.store.reset ();
@@ -449,6 +477,8 @@ export class SqliteBuilder implements IndexBuilder {
             for await (const entry of listingEntries (source, counters)) ingest.entry (entry);
             ingest.finish ();
             this.savePending (pending);
+            // A full listing carries the metadata of every present entry.
+            this.saveUnknownMetadata ([]);
         });
         return this.stats (start, rows, counters);
     }
@@ -466,9 +496,11 @@ export class SqliteBuilder implements IndexBuilder {
             const ordinal = this.newArchive (archive);
             const pending = this.pending ();
             const ingest = new ChangeIngest (this.store, ordinal, previous, this.options.strict ?? false, pending);
+            ingest.unknown = this.unknownMetadata ();
             for await (const change of changeEntries (changes, counters)) ingest.apply (change);
             ingest.finish ();
             this.savePending (pending);
+            this.saveUnknownMetadata ([]);
         });
         return this.stats (start, rows, counters);
     }
@@ -485,6 +517,7 @@ export class SqliteBuilder implements IndexBuilder {
             const live = this.live ();
             const pending = this.pending ().filter (ordinal => ordinal !== removed);
             const affected = this.store.affectedByRemoval (removed, wasLatest ? live.latest : null);
+            const unknown = this.unknownMetadata ();
             const sizes = new Map<number, number> ();
             const writes: { node: NodeState; before: History; meta: boolean }[] = [];
             for (const node of affected) {
@@ -507,6 +540,8 @@ export class SqliteBuilder implements IndexBuilder {
                         if (node.size) sizes.set (node.parent, (sizes.get (node.parent) ?? 0) - node.size);
                         node.size = node.mtime = node.link = null;
                         meta = true;
+                        // Still present (the removed archive was the latest): its metadata is unknown until the next full listing.
+                        if (history.runs.at (-1)?.last === null) unknown.push ([node.parent, node.key]);
                     }
                 }
                 if (!changed) continue;
@@ -528,6 +563,7 @@ export class SqliteBuilder implements IndexBuilder {
             for (const [container, delta] of sizes) this.store.adjustCurSize (container, delta);
             this.store.forgetOrdinal (removed);
             this.savePending (pending);
+            this.saveUnknownMetadata (unknown);
             await Promise.resolve ();
         });
         return this.stats (start, rows, null);
