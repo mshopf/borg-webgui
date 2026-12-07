@@ -17,3 +17,6 @@ etc/server.v1.json
 public/app/
 public/vendor/
 public/fonts/
+
+# Benchmark results (bench/run); summaries worth keeping go to docs/
+results/
