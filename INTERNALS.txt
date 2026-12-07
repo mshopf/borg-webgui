@@ -120,3 +120,37 @@ children and exclude internal offsets, history arrays, and latest symlink target
 The index order is stable by presence start and name; the UI sorts loaded entries
 by name. Counts/sizes retain their original estimated semantics. Shared DBuffer
 reads are serialized because its cursor/cache are mutable.
+
+
+## Restore index modules (index/, index-cli.ts)
+
+Experimental, for VALIDATE_SQLITE_FOR_INDEX.md; production still uses tree.js and the bOt reader directly.
+
+index/types.ts        IndexReader / IndexBuilder interfaces and the parity contract with bOt (doc comment)
+index/listing.ts      listing input: borg list --json-lines, NAME.json[.gz|.zst], NAME.changes.json[.gz|.zst]
+index/bot-reader.ts   DBuffer + archive-browse.ts behind IndexReader (withTree serialization, numeric cursor as string)
+index/bot-builder.ts  runs tree.js (-c -i +LISTING, -i -NAME, -c -m, -c -a /REGEX) via run-metered.ts for its metrics
+index/sqlite-*.ts     SQLite schemas (sqlite-schema), row access per schema (sqlite-store), ingest and removal
+                      shared by both schemas (sqlite-builder), reader (sqlite-reader)
+index/history.ts      presence runs and version starts over stable ordinals, positional a arrays, V2 hist encoding
+index/convert.ts      bOt file -> SQLite index without Borg
+index/sync.ts         tree.js /REGEX semantics for any builder; compare.ts parity walk; open.ts format detection
+
+SQLite files: tables meta (format, version, schema, root_pending, unknown_metadata) and archive (ordinal never
+reused, live flag; archive numbers are positions among live ordinals). Schema v1 (sq1): entry, presence
+(runs, last NULL = open), version_start, each with indexes for removal. Schema v2 (sq2): node WITHOUT ROWID
+keyed (parent, name) with the history packed in hist, dir (id -> parent, name), changed (ordinal, parent):
+directories whose children changed at an ordinal, which removal visits. Names are bOt keys ('/' prefix
+for directories); the root is parent -1, name '', container 0. Directories store no version starts (all
+archives are negative in bOt) except the root, whose signs are sticky (kind 3).
+
+hist (v2): LEB128 varints. header = runCount*4 + mode (0: every present archive starts a version, 1: an
+explicit list follows, 2: one start at the first run's start); per run first - previousEnd and
+0 (open) or last - first + 1; explicit starts: count, then deltas. A file that never changed: 3 bytes.
+
+Ingest of a full listing keeps only the directories of the current path with their children (Borg lists a
+directory before its contents), like tree.js -i; an add or removal is one transaction (WAL; readers keep a
+consistent view per call). Change lists (v2, sq2d) touch only changed paths; open runs carry unchanged entries.
+
+  node dist/index-cli.js COMMAND --index FILE [--format bot|sqlite] [--schema v1|v2] [--metrics]
+  commands: build, add, remove, sync, archives, ls, history, stats, compare, convert (no arguments: usage)
