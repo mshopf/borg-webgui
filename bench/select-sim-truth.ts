@@ -124,7 +124,10 @@ export class TruthView {
 
     /** Checks a files-first listing of `directory` (listing path, no trailing `/`): every sampled child and completeness. */
     checkListing (directory: string, children: Record<string, PublicNode>, tally: TruthTally): void {
+        const latest = this.generations ().at (-1) ?? 0;
         for (const record of this.truth.byParent.get (directory) ?? []) {
+            // A truth file written after a later archive also lists paths the index cannot know yet.
+            if ((record.archives[0] ?? Infinity) > latest) continue;
             const name = record.path.slice (directory === '' ? 0 : directory.length + 1);
             const key = record.type === 'd' ? '/' + name : name;
             const node = Object.hasOwn (children, key) ? children[key] : undefined;

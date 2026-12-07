@@ -77,6 +77,8 @@ export interface SimOptions {
     wide?: string[];
     /** Repeat the workflows until this returns true (loop mode, e.g. during index writes). */
     until?: () => boolean;
+    /** Loop mode: pause between runs (ms), so the queries load a writer like a user, not a stress test. */
+    pauseMs?: number;
     /** Each step record. */
     record?: (record: StepRecord) => void;
     /** Pages loaded at most per directory larger than `bigDirectory` entries in W4 (default 3 and 5000). */
@@ -661,7 +663,10 @@ export async function simulate (targets: Target[], options: SimOptions): Promise
         if (options.cold && options.concurrency === 1) {
             evict (targets.flatMap (target => target.files));
             for (const target of targets) await target.reopen ();
-        } else if (options.until) for (const target of targets) await target.refresh ();
+        } else if (options.until) {
+            if (options.pauseMs) await new Promise (resolve => { setTimeout (resolve, options.pauseMs); });
+            for (const target of targets) await target.refresh ();
+        }
         const run = new Run (simulation, w, index, seededRandom (runSeed (options.seed, w, index)));
         try {
             if (w === 'W6') await w6 (run, replay);
@@ -742,7 +747,7 @@ const USAGE = `Usage:
   node dist/bench/select-sim.js --index FILE [--format bot|sqlite] [--label L]
         [--other-index FILE [--other-format F] [--other-label L]]...   (parity: every step on every reader)
         [--truth FILE] [--workflow W1,…,W6|all] [--runs 200] [--seed 1] [--cold] [--concurrency 1|4|16]
-        [--out results.jsonl] [--wide PATH]... [--bot-cache 5000] [--loop-until FILE [--follow]]
+        [--out results.jsonl [--append]] [--wide PATH]... [--bot-cache 5000] [--loop-until FILE | --duration S] [--pause-ms MS] [--follow]
   node dist/bench/select-sim.js --http URL --backup DESTINATION [--label L] …   (BENCH_USER / BENCH_PASSWORD from the environment)`;
 
 function labelFor (format: string, schema: string, used: Set<string>): string {
@@ -809,7 +814,7 @@ export async function main (argv: string[]): Promise<number> {
         const until = untilFile !== undefined ? () => fs.existsSync (untilFile) : deadline !== undefined ? () => Date.now () >= deadline : undefined;
         const summary = await simulate (targets, {
             workflows: workflows as Workflow[], runs: number ('runs', 200), seed: number ('seed', 1), cold: options.has ('cold'), concurrency,
-            truth, wide: options.get ('wide'), until,
+            truth, wide: options.get ('wide'), until, pauseMs: number ('pause-ms', 0),
             record: out ? step => { out.write (JSON.stringify (step) + '\n'); } : undefined
         });
         if (out) await new Promise<void> ((resolve, reject) => { out.end ((error?: Error | null) => error ? reject (error) : resolve ()); });

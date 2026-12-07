@@ -92,7 +92,9 @@ export function readSchema (db: DatabaseSync): SqliteSchema {
 
 /** Applies connection settings of a builder. */
 export function applyOptions (db: DatabaseSync, options: SqliteOptions, created: boolean): void {
-    const settings = { ...DEFAULT_OPTIONS, ...options };
+    // Options left undefined (e.g. CLI flags not given) keep the defaults.
+    const given = Object.fromEntries (Object.entries (options).filter (([, value]) => value !== undefined)) as SqliteOptions;
+    const settings = { ...DEFAULT_OPTIONS, ...given };
     if (created) db.exec ('PRAGMA page_size = ' + String (Math.trunc (settings.pageSize)));
     db.exec ('PRAGMA cache_size = ' + String (-Math.trunc (settings.cacheKiB)));
     db.exec ('PRAGMA temp_store = FILE');
