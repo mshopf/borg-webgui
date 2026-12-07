@@ -6,7 +6,7 @@ import { destinationPlan, destinationPlans, repositoryPlan, scheduled, withSecre
 import type { DestinationPlan } from './destinations';
 import { archiveTimestamp, dueOccurrence, nextOccurrence, slotTime } from './backup-schedule';
 import { INTERRUPTED, REPOSITORY_KINDS, activeJob } from './state-store';
-import type { BackupProgress, BackupStatistics, Job, JobDetails, JobKind, JobOrigin, JobState, StateStore } from './state-store';
+import type { BackupProgress, BackupStatistics, IndexCost, Job, JobDetails, JobKind, JobOrigin, JobState, StateStore } from './state-store';
 import type { CreateProgress } from './borg-log';
 import { cleanupFolder } from './restore-cleanup';
 import type { CleanupFolder, CleanupOutcome } from './restore-cleanup';
@@ -33,7 +33,7 @@ export interface ServiceOptions {
 
 /** The job an executor works on; `archive` only for backups. */
 export interface RunRef { id: string; archive?: string }
-export type StageName = 'connect' | 'before-hook' | 'create' | 'after-hook' | 'prune' | 'compact' | 'index' | 'initialize' | 'check';
+export type StageName = 'connect' | 'before-hook' | 'create' | 'after-hook' | 'prune' | 'compact' | 'index' | 'index-sqlite' | 'initialize' | 'check';
 /** A stage started (no `finished`) or ended. */
 export interface StageReport { name: StageName; at: string; finished?: true; exitCode?: number }
 /** Live state the executor reports while a run is active; "waiting" means it waits for its repository. */
@@ -57,6 +57,8 @@ export interface ExecutionContext {
     note?: (message: string) => void;
     /** A cleanup handled the folder of a restore. */
     cleaned?: (folder: CleanupFolder, outcome: CleanupOutcome) => void;
+    /** Shadow mode: what updating one restore-index format cost. */
+    indexCost?: (format: 'bot' | 'sqlite', cost: IndexCost) => void;
 }
 export type BackupExecutor = (plan: ExecutionPlan, run: RunRef, signal: AbortSignal, context: ExecutionContext) => Promise<number>;
 export interface EnqueueOptions {
@@ -298,7 +300,14 @@ export class BackupService {
                     stage: report => { this.recordStage (job.id, report); },
                     recordBorgId: borgId => { if (destination) this.recordBorgId (destination, borgId); },
                     recordSize: bytes => { if (repository) this.recordSize (repository.id, repository.location, bytes); },
-                    note: message => { note = message; }, cleaned
+                    note: message => { note = message; }, cleaned,
+                    indexCost: (format, cost) => {
+                        this.updateJob (job.id, current => {
+                            const index = { ...current.details?.index };
+                            index[format] = cost;
+                            current.details = { ...current.details, index };
+                        });
+                    }
                 });
                 const [succeeded, warned, failed] = OUTCOME[kind];
                 if (timeout.signal.aborted) finish ('cancelled', 'Timed out after ' + String (timeoutMinutes) + ' minutes', code);
