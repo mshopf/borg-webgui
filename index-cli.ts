@@ -19,6 +19,7 @@ import { detectFormat, openReader } from './index/open';
 import { SqliteBuilder, type SqliteBuilderOptions } from './index/sqlite-builder';
 import { readSchema, SCHEMA_IDS, type SqliteSchema } from './index/sqlite-schema';
 import { syncIndex } from './index/sync';
+import { loadUi, selectPaths } from './bench/select-sim-ui';
 import type { BuildStats, IndexBuilder, IndexFormat, IndexReader, ResourceMetrics } from './index/types';
 
 const FLAGS = new Set (['metrics', 'bulk', 'force', 'incremental', 'full', 'from-changes', 'strict', 'verbose']);
@@ -127,7 +128,18 @@ function repository (args: Args): string {
 
 interface Command { usage: string; run (args: Args): Promise<unknown> }
 
-/** The commands; `select` is added with select-sim. */
+/** Paths of a `select` request: one per line (directories end with `/`), or a JSON array for names with line breaks. */
+function readPaths (file: string): string[] {
+    const text = fs.readFileSync (file === '-' ? 0 : file, 'utf8');
+    if (text.trimStart ().startsWith ('[')) {
+        const value: unknown = JSON.parse (text);
+        if (!Array.isArray (value) || !value.every (item => typeof item === 'string')) throw Error (file + ': expected a JSON array of paths');
+        return value;
+    }
+    return text.split ('\n').map (line => line.replace (/\r$/, '')).filter (line => line !== '');
+}
+
+/** The commands. */
 export const commands: Record<string, Command> = {
     build: {
         usage: '--listings DIR [--archives N] [--bulk] [--incremental] [--from-changes] [--force]   build from NAME.json[.gz|.zst] in name order',
@@ -249,6 +261,15 @@ export const commands: Record<string, Command> = {
         async run (args) {
             const entry = args.required ('path');
             return withReader (args, async reader => ({ ...describe (args, reader.format), path: entry, result: await reader.history (entry) }));
+        }
+    },
+    select: {
+        usage: '--paths-from FILE|- [--archive N]   archives a selection can be restored from (restore page logic), estimates, patterns',
+        async run (args) {
+            const paths = readPaths (args.required ('paths-from'));
+            const archive = args.number ('archive');
+            const ui = await loadUi ();
+            return withReader (args, async reader => ({ ...describe (args, reader.format), revision: reader.revision (), ...await selectPaths (ui, reader, paths, archive) }));
         }
     },
     stats: {

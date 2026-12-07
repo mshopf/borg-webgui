@@ -254,3 +254,126 @@ archives) and checks the following:
 - the edge cases of each space;
 - the CLI (compression, `--describe`, `--throughput`, `--keep`);
 - with Borg 1, the materialized S2 tree.
+
+## Selection test tool (`select-sim`, plan §7)
+
+`select-sim` replays what people do in the restore page and records every step: the latency per
+reader, the response size, and the archives the selection involves. The selection logic is the
+restore page's own. The compiled modules `public/app/selection.js` and `versions.js` (built by
+`npm run build`) are loaded at run time, not ported.
+
+```text
+node dist/bench/select-sim.js --index FILE [--format bot|sqlite] [--label L]
+      [--other-index FILE [--other-format F] [--other-label L]]...
+      [--truth FILE] [--workflow W1,…,W6|all] [--runs 200] [--seed 1] [--cold] [--concurrency 1|4|16]
+      [--out steps.jsonl [--append]] [--wide PATH]... [--bot-cache 5000]
+      [--loop-until FILE | --duration S] [--pause-ms MS] [--follow]
+BENCH_USER=… BENCH_PASSWORD=… node dist/bench/select-sim.js --http URL --backup DESTINATION [--label L] …
+```
+
+| Workflow | Steps |
+| --- | --- |
+| W1 | root listing, then 3–8 levels down (subdirectories chosen by `C`); each level is selected as a whole and summarized |
+| W2 | a file deleted ≥ 20 archives ago at depth ≥ 4 from the truth sample (fewer archives: the largest gap available; without truth: a random walk), navigated from the root and selected |
+| W3 | at depth 3–6: 1–3 subdirectories and 5–50 files selected, then one child of a selected subdirectory deselected |
+| W4 | one backup (latest, middle or oldest, by run); 3–8 levels down by backup-first pages: every page for directories with `C` ≤ 5 000, otherwise 3 pages; a complete directory also loads its files-first listing (`decorate`, as the restore page does) |
+| W5 | the five widest directories (from an SQLite index, else a best-first search by `C`): files-first listing, then every page at the newest and the oldest archive containing it |
+| W6 | the final selection of W1/W2/W3 run i: restore patterns (`restore-patterns.ts`), checked against the truth with Borg 1.2 pattern semantics, and the exact entry count and latest size at the newest archive (first SQLite reader, backup-first walk, ≤ 20 000 entries) |
+
+Every workflow runs `--runs` times (W5 a tenth of it) with random choices from `(seed, workflow, run)`.
+
+- **Readers.** `--index` drives the navigation. Every `--other-index` gets the same requests in a
+  fixed order, and the responses and the selections derived from them are compared (**parity**).
+  Backup-first pages are compared as sets once all pages are loaded. A directory the workflow pages
+  only partly is paged to the end untimed for this. Labels default to `bot`, `sq1`, `sq2`.
+- **Truth** (`--truth`, the generator's file): every listed child that is in the sample is checked.
+  The checks cover its history (positional numbers mapped by archive name, version starts moved to
+  the next remaining archive after removals) and its latest size, mtime and link when its last
+  archive is still there. Listings and complete pages must contain every sampled child.
+- **`--cold`**: before each run, the index files are dropped from the page cache and the readers
+  are reopened. This uses `echo 3 > /proc/sys/vm/drop_caches` when writable, else
+  `dd if=FILE iflag=nocache count=0` per file (POSIX_FADV_DONTNEED; no root needed). The summary
+  names the method (`evict`).
+- **Event loop**: each in-process call records `sync`, the time until the call first yields. The
+  SQLite reader is synchronous, so that is its whole call. select-sim yields to the event loop after
+  every reader call, as a server does between requests. `monitorEventLoopDelay` then gives
+  p50/p99/max per workflow. It includes the tool's own work (truth and parity checks), and for W6
+  the unyielding exact-count walk.
+- **Loop mode** (`--loop-until FILE`, `--duration S`, with `--pause-ms` between runs and `--follow`
+  to reopen replaced bOt files) is used by the harness during index writes. A run whose archive
+  table changed under it ends with `revision changed`.
+- **HTTP** (`--http URL --backup ID`): signs in with `POST /api/session` like the web UI (session
+  cookie, `X-Requested-With: borg-webgui`). The credentials come from `BENCH_USER`/`BENCH_PASSWORD`
+  and are never printed. Every request names the archive table revision, and cursors are echoed as
+  received.
+
+Output: one JSON line per step (`--out`): `w, run, step, type` (`ff`, `page`, `decorate`, `select`,
+`partial`, `plan`, `exact`), `path, depth, archive, page, children, bytes, ms{label}, sync{label}`,
+selection `sel{archives, options, count, size, sizeKnown, from}`, `parity`, `truth[checked,
+mismatches]`, `t`. A summary goes to stdout: latency per workflow, reader and step type, event loop,
+parity, truth, errors, and the process's RSS and bytes read. Exit code 1 means parity differences
+or truth mismatches.
+
+`node dist/index-cli.js select --index FILE --paths-from FILE|- [--archive N]` resolves a list of
+paths the same way: one per line, or a JSON array. Directories end with `/`. It prints the archives
+the selection can be restored from, the "From" options with names, the estimates, `restorable` for
+`--archive`, and the restore patterns.
+
+## Benchmark harness (`run`, plan §8) and report (`report`)
+
+```text
+node dist/bench/run.js --profile smoke|reduced|full [--run-id ID] [--results DIR] [--spaces S1,S2]
+      [--stages 0,2,3,…] [--archives N|S1=N,…] [--scale F|S1=F,…] [--formats bot,sq1,sq2,sq2d]
+      [--runs N] [--cold-runs N] [--after-runs N] [--crash-runs N] [--server-runs N]
+      [--append-days N] [--clients 1,4,16] [--seed S]
+node dist/bench/report.js results/ID [--out FILE] [--title TEXT]
+```
+
+The results go to `results/<run-id>/` (git-ignored). A run with the same id resumes: the generator
+continues from its checkpoint, each index is asked which archives it already holds, and finished
+stages are listed in `state.json`. Settings that change the generated data (scale, archives, seed,
+appended days) cannot change within a run id.
+
+| Stage | What the harness does | Result files |
+| --- | --- | --- |
+| 0 | machine data (`machine.json`: CPU, memory, disks, RAID, tools, privileges), a 1 GiB disk test (sequential and random 4 KiB reads, cache dropped as for `--cold`), generator throughput per space | `machine.json`, `calibration.jsonl` |
+| 1 | smoke: per space 10 archives at scale 0.001 (change scale 0.01) into every format, `compare` (all directories, archives and histories) and select-sim parity + truth; again after removing two archives | `smoke.jsonl`, `fetch-S?-built.jsonl` |
+| 2 | archives 1…A: listing k from the generator, a parse-only pass, then `index-cli add` per format (bot = `tree.js -c -i`, sq2d from the change list, falling back to the listing when the builder asks for it), each a separate process with `--metrics`, `/usr/bin/time -v` if installed, and the format's directory sampled every 200 ms for the peak disk use; after A: `stats` per format and the one-shot builds `tree.js -c -m` and `build --bulk` (reduced profile) | `generation.jsonl`, `sizes.jsonl` |
+| 3 | at A: select-sim warm (every format in one pass: parity and truth) and cold (one pass per format) | `fetch.jsonl`, `fetch-S?-warm.jsonl`, `fetch-S?-cold-F.jsonl` |
+| 4 | archives A+1…A+10: per format add, then prune by Borg 1.2 rules (`--keep-daily 14 --keep-weekly 8 --keep-monthly 24`, `bench/run-retention.ts`), every add and removal measured; a W1/W4 select-sim loop (one run every 25 ms) on the same index meanwhile; then `stats`, `compare` and select-sim parity + truth on the pruned indexes | `append.jsonl`, `append-queries-S?-F.jsonl`, `fetch-S?-after-prune.jsonl` |
+| 5 | archive A+11 and W1/W4 on copies under `systemd-run --scope -p MemoryMax=1G/2G`; recorded as skipped where systemd-run is missing | `memory.jsonl` |
+| 6 | `dist/server.js` in a temporary directory with a generated configuration (external source, destination = space, `indexFile` = the bot index, a browse user with a random password), select-sim `--http` with 1/4/16 clients (W1 + W4). The server of this checkout serves bOt only; the SQLite formats are recorded as skipped | `server.jsonl`, `server-S?-F-C.jsonl` |
+| 7 | per format on copies: a clean add of A+11 (its time), then the same add killed with SIGKILL (process group) at 10–90 % of that time; a fresh read-only open, SQLite `quick_check`, `compare` with the copy from before, select-sim W1 parity against it, and the add again (compared with the clean add) | `crash.jsonl`, `crash-S?-F.jsonl` |
+
+| Profile | Spaces | Archives | Stages | select-sim runs (warm / cold) | Compare |
+| --- | --- | --- | --- | --- | --- |
+| `smoke` | all at scale 0.001 | 10 | 1 | 20 | all |
+| `reduced` | S1 0.1, S2 0.02, S3 0.01, S4 0.005 (≈ 10 k, 106 k, 215 k, 250 k entries) | 40 + 10 + 1 | 0, 2–7 | 100 / 30 | every directory |
+| `full` | all at scale 1 | 100 + 10 + 1 | 0, 2–7 | 200 / 200 | sample |
+
+`reduced` is sized for the development machine (4 threads, 7 GB RAM) and takes about 2–3 hours. Its
+results check the tools and show tendencies. They do not decide the question (plan §10–11). The
+plan's own reduced profile (full scale, S4 30, S3 50, S1/S2 100 archives) is
+`--profile full --archives S1=100,S2=100,S3=50,S4=30`.
+
+**What the full run needs** (plan §10): ≥ 250 GB free on SSD, preferably the disk the site keeps
+its indexes on (≥ 100 GB if spaces run one after another and finished work directories are
+deleted). It also needs ≥ 16 GB RAM (32 GB recommended; the generator holds ≈ 2.1 GB for S4) and
+≥ 4 cores. Root is needed for `drop_caches` (the `dd` fallback works without), and systemd for
+the memory limits of stage 5. Plan 3–5 days of machine time. Copy the build out of the checkout so
+that rebuilding does not change a running benchmark: `dist/`, `public/app/`, `etc/templates/`,
+`tree.js`, `dbuffer.js`, `package.json`, and a link to `node_modules`. Set `BENCH_COMMIT` to the
+commit. Run `report` when it is done.
+
+The report (`results/<id>/report.md`, plus `generation.csv`, `sizes.csv`, `append.csv` and
+`fetch.csv`) has the machine data, correctness, generation (totals and growth per archive),
+sizes per SQLite table and index, appending, fetching warm and cold per workflow and step
+(p50/p95/p99/max), event-loop blocking, server, memory limits, crash safety, and the criteria of §11
+per SQLite variant and space (PASS/FAIL/n.a.). It also lists the commands. A profile other than
+`full` is marked as not deciding the question.
+
+Tests: `test/select-sim.test.js` (≈ 10 s) runs select-sim on S3 at scale 0.0005 with 5 archives:
+parity of bot, sq2 and sq2d and truth on every workflow, again after removing two archives and
+cold. It also covers the CLI, the `select` command and the W6 pattern matcher.
+`test/bench-run.test.js` (≈ 1 s) covers the retention rule, measured processes and the report
+on a fixture.

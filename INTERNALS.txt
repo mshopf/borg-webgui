@@ -155,4 +155,4 @@ directory before its contents), like tree.js -i; an add or removal is one transa
 consistent view per call). Change lists (v2, sq2d) touch only changed paths; open runs carry unchanged entries.
 
   node dist/index-cli.js COMMAND --index FILE [--format bot|sqlite] [--schema v1|v2] [--metrics]
-  commands: build, add, remove, sync, archives, ls, history, stats, compare, convert (no arguments: usage)
+  commands: build, add, remove, sync, archives, ls, history, select, stats, compare, convert (no arguments: usage)
