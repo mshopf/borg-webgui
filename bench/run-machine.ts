@@ -56,6 +56,7 @@ export function machineInfo (directory: string): Record<string, unknown> {
         uid: process.getuid?.() ?? null, loadAverage: os.loadavg ().map (value => round (value, 2)),
         workDirectory: directory, device: df, freeBytes: Number (fsStat.bavail) * Number (fsStat.bsize), totalBytes: Number (fsStat.blocks) * Number (fsStat.bsize),
         blockDevices: command ('lsblk', ['-d', '-o', 'NAME,MODEL,ROTA,SIZE,TYPE']),
+        raid: (() => { try { return fs.readFileSync ('/proc/mdstat', 'utf8').split ('\n').filter (line => line.startsWith ('md')).join ('\n') || null; } catch { return null; } }) (),
         tools: { timeVerbose: hasTimeVerbose (), evict: evictMethod (), memoryLimit: memoryLimitSupport (), borg: command ('borg', ['--version']) }
     };
 }
