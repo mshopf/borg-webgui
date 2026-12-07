@@ -832,8 +832,10 @@ external sources are ordinary destinations). Operator documentation:
   its stage) is logged (`Warning: the SQLite restore index (shadow mode) was not updated: …`)
   and ends the `index-sqlite` stage with exit code 1 (shown as a warning stage); the run keeps
   bOt's exit code, state and message, so health, notifications and metrics are unaffected. The
-  SQLite stage counts towards the run's timeout; a timeout during it still marks the run as
-  timed out (bOt is already current then). The first conversion of a large index needs time.
+  SQLite stage counts towards the run's timeout, but a timeout during it only stops that stage
+  (the engine reports `optional ()` once bOt is current), so the run keeps bOt's result. A
+  first conversion that does not fit into the rest of the time limit starts over in every run; raise
+  the destination's `timeoutMinutes` for it.
 - **Run statistics**: `details.index.{bot,sqlite}` of the job (shadow mode only):
   `ms` (wall time of the index processes, measured by the engine, without waiting for locks),
   `writeBytes` (`write_bytes` of the index process: tree.js, or index-cli including SQLite's WAL

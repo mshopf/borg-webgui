@@ -59,6 +59,11 @@ export interface ExecutionContext {
     cleaned?: (folder: CleanupFolder, outcome: CleanupOutcome) => void;
     /** Shadow mode: what updating one restore-index format cost. */
     indexCost?: (format: 'bot' | 'sqlite', cost: IndexCost) => void;
+    /**
+     * Only optional work follows (the SQLite index in shadow mode): a timeout from here on still stops it,
+     * but no longer decides the outcome of the run.
+     */
+    optional?: () => void;
 }
 export type BackupExecutor = (plan: ExecutionPlan, run: RunRef, signal: AbortSignal, context: ExecutionContext) => Promise<number>;
 export interface EnqueueOptions {
@@ -256,6 +261,8 @@ export class BackupService {
             let note: string | undefined;
             const timeout = new AbortController ();
             let timer: ReturnType<typeof setTimeout> | undefined;
+            // Set when the time limit passed while only optional work ran: that work stops, the run keeps its result.
+            let optional = false, optionalTimedOut = false;
             const cleanup = { removed: [] as string[], missing: 0 };
             const finish = (state: JobState, message: string, exitCode?: number) => {
                 // A check and its repository's result are saved together, or neither.
@@ -288,7 +295,7 @@ export class BackupService {
                 const signal = AbortSignal.any ([controller.signal, timeout.signal]);
                 // The timeout starts when the run first holds its repository, not while it waits for it.
                 const started = () => {
-                    timer ??= setTimeout (() => { timeout.abort (Error ('Timed out')); }, timeoutMinutes * (this.options.minuteMs ?? 60000));
+                    timer ??= setTimeout (() => { optionalTimedOut = optional; timeout.abort (Error ('Timed out')); }, timeoutMinutes * (this.options.minuteMs ?? 60000));
                 };
                 const waitUntil = slot && destination ? nextOccurrence (destination.schedule, new Date (Math.max (Date.parse (slot), now.getTime ()))).getTime () : undefined;
                 const code = await this.execute (plan, run, signal, {
@@ -301,6 +308,7 @@ export class BackupService {
                     recordBorgId: borgId => { if (destination) this.recordBorgId (destination, borgId); },
                     recordSize: bytes => { if (repository) this.recordSize (repository.id, repository.location, bytes); },
                     note: message => { note = message; }, cleaned,
+                    optional: () => { optional = true; },
                     indexCost: (format, cost) => {
                         this.updateJob (job.id, current => {
                             const index = { ...current.details?.index };
@@ -310,10 +318,10 @@ export class BackupService {
                     }
                 });
                 const [succeeded, warned, failed] = OUTCOME[kind];
-                if (timeout.signal.aborted) finish ('cancelled', 'Timed out after ' + String (timeoutMinutes) + ' minutes', code);
+                if (timeout.signal.aborted && !optionalTimedOut) finish ('cancelled', 'Timed out after ' + String (timeoutMinutes) + ' minutes', code);
                 // Stopped by a server shutdown, not by a user.
-                else if (signal.aborted && this.stopped) finish ('interrupted', INTERRUPTED[kind], code);
-                else if (signal.aborted) finish ('cancelled', 'Cancelled', code);
+                else if (controller.signal.aborted && this.stopped) finish ('interrupted', INTERRUPTED[kind], code);
+                else if (controller.signal.aborted) finish ('cancelled', 'Cancelled', code);
                 // A check that found problems failed, even though Borg calls it a warning.
                 else if (code === 0) finish ('done', note ?? succeeded, code);
                 else if (code === 1 && kind !== 'check') finish ('warning', note ?? warned, code);

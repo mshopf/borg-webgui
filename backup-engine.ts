@@ -490,6 +490,8 @@ export function createBackupExecutor (onIndexed: (plan: DestinationPlan) => Prom
                 if (metrics) await fs.rm (metrics, { recursive: true, force: true });
             }
             if (code === 0 && shadow) {
+                // bOt is current: a timeout during the shadow index only stops that.
+                context.optional?.();
                 await refreshSqlite (destination, file, match, inStep);
                 await onIndexed (destination);
             }

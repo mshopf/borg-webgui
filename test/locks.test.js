@@ -182,6 +182,31 @@ test ('service shows waiting runs, explains queued ones, starts the timeout with
     assert.equal (service.runs ().find (run => run.id === skipped.id).state, 'skipped');
 });
 
+test ('a timeout during optional work (the SQLite shadow index) stops it but keeps the result of the run', async t => {
+    const dir = await fs.mkdtemp (path.join (os.tmpdir (), 'borg-service-optional-'));
+    t.after (() => fs.rm (dir, { recursive: true, force: true }));
+    const store = await ManagementStore.open (path.join (dir, 'etc'));
+    await seed (store, { backups: [definition ({ timeoutMinutes: 1 })] });
+    const state = await StateStore.open (path.join (dir, 'var'));
+    t.after (() => state.close ());
+    let stopped;
+    const service = new BackupService (store, state, async (_plan, _run, signal, context) => {
+        context.started ();
+        context.optional ();
+        // The optional step runs past the 50 ms limit and is stopped by it.
+        await new Promise (resolve => { signal.addEventListener ('abort', resolve, { once: true }); });
+        stopped = signal.aborted;
+        return 0;
+    }, { minuteMs: 50 });
+    t.after (() => service.stop ());
+    const run = await service.enqueue ('web');
+    await service.idle ();
+    assert.equal (stopped, true);
+    const done = service.runs ().find (item => item.id === run.id);
+    assert.equal (done.state, 'done');
+    assert.notEqual (done.message, 'Timed out after 1 minutes');
+});
+
 test ('restores run one at a time per repository, in parallel across repositories, and wait visibly for backups', async t => {
     const dir = await fs.mkdtemp (path.join (os.tmpdir (), 'borg-restore-queue-'));
     const cwd = process.cwd ();
