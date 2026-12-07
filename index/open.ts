@@ -18,6 +18,7 @@ export function detectFormat (file: string): IndexFormat | null {
 
 /** Opens a reader for an index file; the format is detected unless given. */
 export async function openReader (file: string, format: IndexFormat | null = null, maxCacheEntries = 0): Promise<IndexReader> {
+    if (!fs.existsSync (file)) throw Error (file + ': no such index file');
     const actual = format ?? detectFormat (file);
     if (actual === 'sqlite') return SqliteReader.open (file);
     if (actual === 'bot') return BotReader.open (file, maxCacheEntries);
