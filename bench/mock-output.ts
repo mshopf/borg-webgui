@@ -20,8 +20,12 @@ export function listingPattern (space: string): RegExp {
 }
 
 function compressor (compress: Compression): zlib.Gzip | zlib.ZstdCompress {
-    // Fast levels: generation must not be slower than the index steps it feeds.
-    return compress === 'gz' ? zlib.createGzip ({ level: 1 }) : zlib.createZstdCompress ({ params: { [zlib.constants.ZSTD_c_compressionLevel]: 3 } });
+    // Fast levels and 1 MiB output chunks (the 16 KiB default costs a third of zstd's speed); zstd level 1
+    // compresses listings about 4.5x at about 250 MB/s, level 3 only 5 % smaller at a third of the speed.
+    // A 32 MiB write buffer lets encoding (main thread) and compression (thread pool) overlap.
+    const options = { chunkSize: 1 << 20, writableHighWaterMark: 32 << 20 };
+    return compress === 'gz' ? zlib.createGzip ({ ...options, level: 1 })
+        : zlib.createZstdCompress ({ ...options, params: { [zlib.constants.ZSTD_c_compressionLevel]: 1 } });
 }
 
 /** Writes chunks to a writable stream, compressed or not, honoring backpressure. Returns the uncompressed bytes. */
