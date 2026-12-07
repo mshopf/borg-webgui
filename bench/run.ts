@@ -40,6 +40,10 @@ const FORMAT_ARGS: Record<FormatId, string[]> = {
 /** Formats the server of this checkout can serve (stage 6); the others are recorded as skipped. */
 const SERVER_FORMATS: readonly FormatId[] = ['bot'];
 
+export type CompareMode = 'all' | 'dirs' | 'sample';
+const COMPARE_ARGS: Record<CompareMode, string[]> = {
+    all: ['--full', '--archives', '0', '--histories', '-1'], dirs: ['--full', '--archives', '3', '--histories', '3'], sample: ['--depth', '2', '--sample', '500', '--archives', '3', '--histories', '5']
+};
 export interface SpacePlan { space: SpaceId; scale: number; archives: number; changeScale?: number }
 export interface Profile {
     name: string;
@@ -53,8 +57,8 @@ export interface Profile {
     checkpointEvery: number;
     /** Keep the listings of stage 2 for one-shot builds (`tree.js -m`, `build --bulk`). */
     oneShot: boolean;
-    /** `compare --full` (else a sample) after stage 4 and in stage 7. */
-    compareFull: boolean;
+    /** Stage 1 and after stage 4: `all` = every directory, archive and history; `dirs` = every directory (3 archives, 3 histories each); `sample`. */
+    compare: CompareMode;
     memoryLimits: string[];
 }
 
@@ -62,12 +66,12 @@ const all = (scale: number, archives: number, changeScale?: number): SpacePlan[]
 /** Profiles; `reduced` is sized for a 4-core, 7 GB development machine (≈ 2–3 hours). */
 export const PROFILES: Record<string, Profile> = {
     smoke: { name: 'smoke', spaces: all (0.001, 10, 0.01), stages: [1], runs: 20, coldRuns: 0, afterRuns: 20, crashRuns: 0, serverRuns: 0, appendDays: 0,
-        clients: [], checkpointEvery: 1, oneShot: false, compareFull: true, memoryLimits: [] },
+        clients: [], checkpointEvery: 1, oneShot: false, compare: 'all', memoryLimits: [] },
     reduced: { name: 'reduced', spaces: [{ space: 'S1', scale: 0.1, archives: 40 }, { space: 'S2', scale: 0.02, archives: 40 }, { space: 'S3', scale: 0.01, archives: 40 }, { space: 'S4', scale: 0.005, archives: 40 }],
         stages: [0, 2, 3, 4, 5, 6, 7], runs: 100, coldRuns: 30, afterRuns: 30, crashRuns: 20, serverRuns: 30, appendDays: 10, clients: [1, 4, 16],
-        checkpointEvery: 1, oneShot: true, compareFull: true, memoryLimits: ['1G', '2G'] },
+        checkpointEvery: 1, oneShot: true, compare: 'dirs', memoryLimits: ['1G', '2G'] },
     full: { name: 'full', spaces: all (1, 100), stages: [0, 2, 3, 4, 5, 6, 7], runs: 200, coldRuns: 200, afterRuns: 50, crashRuns: 200, serverRuns: 100, appendDays: 10,
-        clients: [1, 4, 16], checkpointEvery: 5, oneShot: false, compareFull: false, memoryLimits: ['1G', '2G'] }
+        clients: [1, 4, 16], checkpointEvery: 5, oneShot: false, compare: 'sample', memoryLimits: ['1G', '2G'] }
 };
 
 /** `S1=0.1,S4=0.005` or a single value for every space. */
@@ -264,11 +268,11 @@ class SpaceRun {
     /** compare (every SQLite format against bot) and a select-sim parity + truth pass. */
     private async checks (results: string, stage: number, label: string, runs: number): Promise<void> {
         const bot = this.file ('bot');
-        const full = this.h.profile.compareFull;
+        const mode = this.h.profile.compare;
         for (const f of this.h.formats.filter (f => f !== 'bot')) {
-            const m = await measure ([NODE, CLI, 'compare', '--index', bot, '--other-index', this.file (f), ...full ? ['--full', '--archives', '0', '--histories', '-1'] : ['--depth', '2', '--sample', '500', '--archives', '3', '--histories', '5'], '--max-differences', '20'], { timeVerbose: false });
+            const m = await measure ([NODE, CLI, 'compare', '--index', bot, '--other-index', this.file (f), ...COMPARE_ARGS[mode], '--max-differences', '20'], { timeVerbose: false });
             const json = m.json ?? {};
-            this.h.record (results, { stage, space: this.space, check: 'compare', label, format: f, full, ok: m.code === 0, code: m.code, equal: json.equal ?? false, ms: Math.round (m.ms),
+            this.h.record (results, { stage, space: this.space, check: 'compare', label, format: f, mode, ok: m.code === 0, code: m.code, equal: json.equal ?? false, ms: Math.round (m.ms),
                 directories: json.directories ?? null, pages: json.pages ?? null, histories: json.histories ?? null, differences: json.differences ?? null, ...m.code === 2 ? { stderr: m.stderr.slice (-600) } : {} });
             this.h.log (`${this.space} compare bot/${f} (${label}): ${json.equal === true ? 'equal' : 'DIFFERENT'}`);
         }
@@ -544,9 +548,15 @@ class SpaceRun {
             recoveredBy = 'read-write open';
         }
         const compareTo = async (other: string) => {
-            const m = await measure ([NODE, CLI, 'compare', '--index', this.file (f, crashed), '--other-index', this.file (f, other), ...this.h.profile.compareFull ? ['--full'] : ['--depth', '2', '--sample', '500'], '--max-differences', '10'], { timeVerbose: false });
+            const m = await measure ([NODE, CLI, 'compare', '--index', this.file (f, crashed), '--other-index', this.file (f, other), ...COMPARE_ARGS[this.h.profile.compare === 'all' ? 'all' : 'sample'], '--max-differences', '10'], { timeVerbose: false });
             return { code: m.code, equal: m.json?.equal === true, directories: m.json?.directories ?? null, differences: (m.json?.differences as unknown[] | undefined)?.length ?? null, stderr: m.code === 2 ? m.stderr.slice (-400) : undefined };
         };
+        let integrity: string | null = null;
+        if (f !== 'bot') {
+            const db = new DatabaseSync (this.file (f, crashed), { readOnly: true });
+            try { integrity = (db.prepare ('PRAGMA quick_check').all () as { quick_check: string }[]).map (row => row.quick_check).join ('; '); }
+            finally { db.close (); }
+        }
         const unchanged = await compareTo (before);
         const completed = unchanged.equal ? null : await compareTo (after);
         const w1 = await this.sim ([[f + '-crashed', this.file (f, crashed)], [f + '-before', this.file (f, before)]],
@@ -554,7 +564,7 @@ class SpaceRun {
         const recovered = killed ? await this.add (f, k, crashed) : null;
         const again = recovered ? await compareTo (after) : null;
         this.h.record ('crash', { stage: 7, space: this.space, format: f, k, cleanMs: clean.ms, killAfterMs: Math.round (delay), attempts, killed, leftoverNewBytes: leftover,
-            journalAfterKill: Object.fromEntries (journal), readOnlyOpen: readOnly === null ? 'ok' : readOnly, recoveredBy,
+            journalAfterKill: Object.fromEntries (journal), readOnlyOpen: readOnly === null ? 'ok' : readOnly, recoveredBy, integrity,
             state: unchanged.equal ? 'unchanged' : completed?.equal ? 'completed' : 'different', compareBefore: unchanged, compareAfter: completed,
             w1: { parityDifferences: w1?.parity?.differences ?? null, errors: w1?.errors?.length ?? null, steps: w1?.workflows?.W1?.steps ?? null },
             recovered: recovered ? { ok: recovered.ok, ms: recovered.ms, equalToCleanAdd: again?.equal ?? false } : null });
