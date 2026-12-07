@@ -9,6 +9,7 @@
 import fs from 'node:fs';
 import { monitorEventLoopDelay } from 'node:perf_hooks';
 import { apiJson, seededRandom } from '../index/compare';
+import { processIo } from '../index/metrics';
 import { restorePatterns } from '../restore-patterns';
 import type { ArchivePage, PublicNode } from '../index/types';
 import { distribution, round, type Distribution } from './report-stats';
@@ -110,6 +111,8 @@ export interface SimSummary {
     truthIssues: (TruthIssue & { w: Workflow; run: number; reader: string })[];
     errors: string[];
     wide?: string[];
+    /** This process: peak RSS and storage/total bytes read (`/proc/self/io`). */
+    process: { maxRssKiB: number; readBytes: number | null; readChars: number | null; cpuUserMs: number; cpuSystemMs: number };
     ms: number;
 }
 
@@ -723,6 +726,10 @@ export async function simulate (targets: Target[], options: SimOptions): Promise
         truth: { checked: simulation.truthChecked, mismatches: simulation.truthMismatches, bound },
         differences: simulation.differences.slice (0, 50), truthIssues: simulation.truthIssues.slice (0, 50), errors: simulation.errors,
         ...wide ? { wide } : {},
+        process: (() => {
+            const usage = process.resourceUsage (), io = processIo ();
+            return { maxRssKiB: usage.maxRSS, readBytes: io.readBytes, readChars: io.readChars, cpuUserMs: Math.round (usage.userCPUTime / 1000), cpuSystemMs: Math.round (usage.systemCPUTime / 1000) };
+        }) (),
         ms: Math.round (performance.now () - start)
     };
 }
