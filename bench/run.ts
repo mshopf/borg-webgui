@@ -703,7 +703,8 @@ export async function main (argv: string[]): Promise<void> {
             }
         }
     }
-    const commit = spawnSync ('git', ['rev-parse', 'HEAD'], { cwd: ROOT, encoding: 'utf8' }).stdout.trim () || null;
+    // A copy of the build outside the checkout names its commit in BENCH_COMMIT.
+    const commit = spawnSync ('git', ['rev-parse', 'HEAD'], { cwd: ROOT, encoding: 'utf8' }).stdout?.trim () || process.env.BENCH_COMMIT || null;
     const runs = fs.existsSync (runFile) ? (JSON.parse (fs.readFileSync (runFile, 'utf8')) as { invocations?: unknown[] }).invocations ?? [] : [];
     fs.writeFileSync (runFile, JSON.stringify ({ id, profile, formats, seed, commit, retention: DEFAULT_RETENTION,
         invocations: [...runs, { at: new Date ().toISOString (), argv: ['node', 'dist/bench/run.js', ...argv] }] }, null, 1) + '\n');
