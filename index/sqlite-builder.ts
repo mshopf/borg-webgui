@@ -296,6 +296,7 @@ class ChangeIngest extends Ingest {
             }
             const node = this.get (container, key);
             if (!node?.open) return;
+            if (node.seen) { this.problem ('deleted after it was added in the same change list', change.path); return; }
             this.store.closeRun (node, this.prev);
             this.closedPrev.add (container);
             if (isDir (node.kind)) this.closeSubtree (node);

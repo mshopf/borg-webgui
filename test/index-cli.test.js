@@ -90,3 +90,44 @@ test ('index CLI: build, add, remove, archives, ls, history, stats, compare, con
     assert.equal (cli (dir, 'build', '--listings', listings, '--index', 'i2.sqlite').status, 2);
     assert.equal (cli (dir, 'add', '--index', 'one-data-tree.bin', '--changes', path.join (listings, name + '.json')).status, 2);
 });
+
+const borgVersion = require ('node:child_process').spawnSync ('borg', ['--version'], { encoding: 'utf8' });
+const hasBorg1 = borgVersion.status === 0 && /^borg 1\./.test (borgVersion.stdout);
+
+test ('index CLI: add and sync from a real Borg repository give the same index as tree.js', { skip: hasBorg1 ? false : 'Borg 1 is required' }, async t => {
+    const { spawnSync } = require ('node:child_process');
+    const dir = tempDir (t, 'index-borg-');
+    const env = { ...process.env, BORG_BASE_DIR: dir, BORG_UNKNOWN_UNENCRYPTED_REPO_ACCESS_IS_OK: 'yes', LC_ALL: 'C.UTF-8' };
+    delete env.BORG_WEBGUI_INDEX_REPO;
+    const borg = (...args) => {
+        const result = spawnSync ('borg', args, { cwd: dir, env, encoding: 'utf8' });
+        assert.equal (result.status, 0, result.stderr);
+    };
+    const run = (...args) => {
+        const result = spawnSync (process.execPath, [require ('./index-helpers').CLI, ...args], { cwd: dir, env, encoding: 'utf8' });
+        assert.equal (result.status, 0, result.stderr);
+        return JSON.parse (result.stdout);
+    };
+    fs.mkdirSync (path.join (dir, 'data/sub'), { recursive: true });
+    fs.writeFileSync (path.join (dir, 'data/a'), 'a');
+    fs.writeFileSync (path.join (dir, 'data/sub/b'), 'bb');
+    fs.symlinkSync ('a', path.join (dir, 'data/link'));
+    borg ('init', '--encryption=none', 'repo');
+    borg ('create', '--noxattrs', 'repo::host-2024-01-01-120000', 'data');
+    fs.writeFileSync (path.join (dir, 'data/a'), 'changed');
+    fs.rmSync (path.join (dir, 'data/sub/b'));
+    borg ('create', '--noxattrs', 'repo::host-2024-01-02-120000', 'data');
+    borg ('create', '--noxattrs', 'repo::other-2024-01-03-120000', 'data');
+    const repo = path.join (dir, 'repo');
+    run ('sync', '--index', 'host-data-tree.bin', '--repo', repo, '--match', '^host-');
+    const synced = run ('sync', '--index', 'host.sqlite', '--repo', repo, '--match', '^host-');
+    assert.deepEqual (synced.added, ['2024-01-01-120000', '2024-01-02-120000']);
+    run ('add', '--index', 'added.sqlite', '--schema', 'v1', '--repo', repo, '--archive', 'host-2024-01-01-120000');
+    run ('add', '--index', 'added.sqlite', '--repo', repo, '--archive', 'host-2024-01-02-120000');
+    for (const other of ['host.sqlite', 'added.sqlite']) assert.equal (run ('compare', '--index', 'host-data-tree.bin', '--other-index', other, '--full', '--archives', '0').equal, true);
+    assert.deepEqual (Object.keys (run ('ls', '--index', 'host.sqlite', '--path', 'data').result.c).sort (), ['/sub', 'a', 'link']);
+    borg ('delete', 'repo::host-2024-01-01-120000');
+    run ('sync', '--index', 'host-data-tree.bin', '--repo', repo, '--match', '^host-');
+    assert.deepEqual (run ('sync', '--index', 'host.sqlite', '--repo', repo, '--match', '^host-').removed, ['2024-01-01-120000']);
+    assert.equal (run ('compare', '--index', 'host-data-tree.bin', '--other-index', 'host.sqlite', '--full', '--archives', '0').equal, true);
+});
