@@ -636,3 +636,83 @@ These affect the parity definitions; none is changed by this plan.
 4. Which machine runs stage 6–8, and can it run as root (page cache, cgroups)?
 5. Number of archives in production (≈ 80 today) and expected growth with pruning —
    the break-even point between the formats depends on it.
+
+---
+
+## Implementation notes
+
+### V1 notes
+
+- **Interfaces** (`index/types.ts`) follow §4.2 with these changes: builders take a `ListingSource`
+  (`file` | `borg` | `entries`) instead of a bare iterable, so the bOt builder hands files and archive names
+  to tree.js unchanged (entries are written to a temporary `NAME.json` first); `IndexBuilder.archives ()` was
+  added for `sync`; readers expose `revision ()` (as trees.ts `indexRevision`) and accept
+  `{ revision }` to fail with `IndexRevisionError` instead of answering for another archive table;
+  `history (path)` addresses directories with a trailing `/` (`a/b/`), files and links without, `''` = root.
+  The cursor is an opaque string: decimal array position (bOt), base64url of the last name (SQLite).
+- `ListingEntry.type` has a fourth value `other` for devices, fifos and sockets: tree.js looks up (and thereby
+  creates and marks present) their parent directories before it skips them; the builders do the same.
+- **tree.js adapter**: `read_tree` streams `.json.gz`/`.json.zst` through `node:zlib` (errors reach readline via
+  `stream.pipeline`); the two `+`/`-` parameter regexes accept the suffixes. The `/REGEX` archive-name regex is
+  unchanged on purpose (Borg archive names ending in `.json.gz` stay rejected as before). Byte identity of the
+  written trees for the three encodings is tested (`test/index-listing.test.js`).
+- **CLI** (`index-cli.ts`): command table `commands`; exit 0 = success, 1 = `compare` found differences,
+  2 = error. `build` uses `tree.js -c -m` for bot unless `--incremental`; `build --from-changes` uses
+  `NAME.changes.json*` of the same directory for every archive after the first. `select` is left to V4.
+  tree.js runs inside `index/run-metered.ts`, which writes the child's `process.resourceUsage ()` and
+  `/proc/self/io` at exit; `--metrics` reports self + child (`readBytes`/`writeBytes` are `read_bytes`/
+  `write_bytes`; `self` also lists `rchar`/`wchar` as `readChars`/`writeChars`, since `read_bytes` is 0 when cached).
+
+### V2 notes
+
+Findings about bOt semantics (confirming or correcting §3 and §13; each is covered by
+`test/index-scenarios.test.js` or the fuzz tests):
+
+- **Directory arrays are all negative — except the root's.** `add_tree` pushes `-N` for every present
+  archive, and a directory always contains the archives of its children. The root is never added through
+  `add_tree`: `consolidate_dirs` gives it the negative-wins union of its children at each add, and its own
+  array then keeps those signs (and follows `remove_archive`). So the root has positive entries for archives
+  where no top-level entry started a version (no top-level directory, no new or changed top-level file), and
+  after a removal it can differ from its children's union until the next add, which ORs in the top-level
+  starts the removal moved. SQLite stores the root's starts explicitly (kind 3) plus `meta.root_pending`.
+- **Entries never leave the union.** `remove_archive` keeps entries with an empty `a` (files first lists them
+  with `a: []`), and `C` keeps counting them. Hence `C` = number of union entries below a directory.
+- **`C`/`S`**: tree.js -i re-evaluates `max` for every directory at every add. Equivalent incremental rule:
+  keep the current sums (`cur_count`, `cur_size`); after an add only directories whose sums changed need the
+  maximum (sums never exceed `C`/`S` otherwise, and a removal can only lower `cur_size` by clearing `s`).
+- **Clearing `s/t/l`** (§3) confirmed. Consequence for change lists: if the removed archive was the latest,
+  the entry stays present without metadata, and tree.js starts a new version at its next occurrence, which a
+  change list (diff against the new latest archive) does not report. `addArchiveFromChanges` then fails with
+  `ChangeListIncompleteError` (tracked in `meta.unknown_metadata`); callers use the full listing for that
+  archive (`build --from-changes` and the tests do). Production could instead add those paths to the
+  filtered `borg list` of the change source.
+- **Removing the latest archive** must reopen runs that ended at the new latest archive, otherwise a change
+  list against it misses entries that vanished only in the removed archive.
+- **Listing anomalies**: a repeated record keeps the history of the first and the metadata of the second
+  (reproduced). A directory revisited after the listing left it is an error in tree.js in most but not all
+  cases (its writes are lazy); the SQLite builders report and skip every revisit. Borg never lists that way.
+- **Not reproduced, documented bOt bugs**: files named like `Object.prototype` members (`constructor`,
+  `toString`, `__proto__`, …) are dropped by tree.js ("missing .o in entry"); mtimes before 1970 are written
+  as unsigned varints and read back as 0 (so such a file starts a new version in every archive); a missing
+  `isomtime` gives `t: null` in bOt and no `t` in SQLite. The fuzz tests avoid these inputs.
+- §13 "symlink targets > ≈450 bytes": no longer true, `read_string_avail` reads long targets (tested).
+- JavaScript object key order (integer-like names first) is part of the files-first JSON; the SQLite reader
+  sorts children with JavaScript string order and builds the object the same way. Backup-first pages are
+  ordered by SQLite's binary (UTF-8) order, which differs from UTF-16 order only for astral characters.
+
+Schema and algorithm deviations from §4.3/§4.5:
+
+- Both schemas add `cur_count`/`cur_size` to directories. Kind 3 = directory with explicit version starts
+  (root, and converted directories that have positive entries); other directories store no starts.
+- V1 adds `presence_by_first` and `presence_by_last` (removal moves run bounds and reopens runs). V2's
+  `changed` lists, per ordinal, the parents of children with a run start, run end (recorded under the end
+  ordinal when the run is closed) or version start there, plus bounds and starts a removal moved.
+- Archive names are unique among live archives only (re-adding a removed name works).
+- Invariants: run bounds are live ordinals; an entry has an open run exactly when it is in the latest
+  archive; removal moves bounds to the nearest live ordinal inside the run and drops empty runs.
+- `hist` encoding: `uvarint header = runCount*4 + mode` (0 implicit starts, 1 explicit list, 2 single start
+  at the first run's start), per run `first - previousEnd`, `0 | last - first + 1` (0 = open), explicit starts
+  as count + deltas. 3 bytes for a file that never changed (ordinals < 128).
+- Removal cost: V1 O(changes · log n) through the indexes; V2 the sum of the widths of the directories in
+  `changed` (a wide directory with one change is scanned completely).
+- `--bulk` (journal and synchronous off) gives up crash safety; the file is switched to WAL at close.
