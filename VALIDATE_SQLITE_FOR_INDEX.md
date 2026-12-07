@@ -1,6 +1,11 @@
 # Validating SQLite as restore-index format
 
-Status: **plan only — nothing in this document is implemented yet.**
+Status: **phases V1–V5 implemented** on branch `feature/sqlite_index_validation` and validated at
+smoke and reduced scale on the development machine
+([results](docs/sqlite-index-results-2026-12-07-reduced.md)). Still open: V0 (real `borg diff`
+samples, criteria), V6 (the full run on a big machine) and V7 (real data and the shadow period).
+Production defaults are unchanged. What differs from this plan is recorded under
+[Implementation notes](#implementation-notes) at the end.
 
 This plan describes how to build an SQLite-based restore index that runs *next to*
 the existing binary offset tree (bOt0/bOt1, `tree.js` + `dbuffer.js`), how both are
@@ -595,7 +600,7 @@ Otherwise keep bOt and consider the cheaper bOt improvements listed in §13.
 
 ## 12. Work breakdown
 
-All work on branch `feature/sqlite_index_test` (code under `index/` and `bench/`), no
+All work on branch `feature/sqlite_index_validation` (code under `index/` and `bench/`), no
 change to production defaults.
 
 | Phase | Content | Rough effort |
