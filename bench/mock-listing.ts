@@ -2,7 +2,7 @@
 // The listing encoder writes bytes directly into large chunks; it is the generator's hot loop.
 import { GONE } from './mock-state';
 import type { ArchiveChanges, MockState, TruthPath } from './mock-state';
-import { MAX_PATH, TYPE_DIR, TYPE_FILE, TYPE_LINK, mode, modeBytes } from './mock-names';
+import { MAX_PATH, TYPE_DIR, TYPE_FILE, TYPE_LINK, forEachMode, mode, modeIndex } from './mock-names';
 
 const CHUNK = 4 << 20;
 /** Room for the longest possible line: escaped 4 KB path, 4 KB link target, fixed fields. */
@@ -17,6 +17,13 @@ const TIME = ascii (',"isomtime":"');
 const LINK = ascii ('","linktarget":"');
 const CLOSE = ascii ('"}\n');
 const TYPE_CHAR = [45, 108, 100];      // '-', 'l', 'd'
+/** '{"type":"-","mode":"-rw-r--r--","path":"' for every (type, mode), indexed by modeIndex (). */
+const PREFIX: Uint8Array[] = [];
+forEachMode ((index, type, m) => {
+    PREFIX[index] = Buffer.concat ([OPEN, Buffer.from ([TYPE_CHAR[type] ?? 45]), MODE, m, PATH]);
+});
+/** The end of a line without link target. */
+const NO_LINK = ascii ('","linktarget":""}\n');
 
 /** "YYYY-MM-DD" of every day from 1970 to 2106 (uint32 seconds), 10 bytes each. */
 const DAYS = ((): Uint8Array => {
@@ -27,14 +34,18 @@ const DAYS = ((): Uint8Array => {
 }) ();
 
 function put (buf: Uint8Array, p: number, bytes: Uint8Array): number {
-    for (let i = 0; i < bytes.length; i++) buf[p + i] = bytes[i] ?? 0;
+    buf.set (bytes, p);
     return p + bytes.length;
 }
 function putNumber (buf: Uint8Array, p: number, value: number): number {
     if (value < 10) { buf[p] = 48 + value; return p + 1; }
     let digits = 1;
     for (let v = value; v >= 10; v = Math.floor (v / 10)) digits++;
-    for (let i = digits - 1, v = value; i >= 0; i--, v = Math.floor (v / 10)) buf[p + i] = 48 + v % 10;
+    if (value < 2147483648) {
+        for (let i = p + digits - 1, v = value | 0; i >= p; i--) { const q = (v / 10) | 0; buf[i] = 48 + v - q * 10; v = q; }
+    } else {
+        for (let i = p + digits - 1, v = value; i >= p; i--, v = Math.floor (v / 10)) buf[i] = 48 + v % 10;
+    }
     return p + digits;
 }
 /** Writes Borg's isomtime ("2025-03-01T12:34:56.000000") of whole seconds. */
@@ -42,13 +53,14 @@ function putTime (buf: Uint8Array, p: number, seconds: number): number {
     const day = Math.floor (seconds / 86400);
     let rest = seconds - day * 86400;
     for (let i = 0; i < 10; i++) buf[p + i] = DAYS[day * 10 + i] ?? 48;
-    const h = Math.floor (rest / 3600); rest -= h * 3600;
-    const m = Math.floor (rest / 60); const s = rest - m * 60;
+    const h = (rest / 3600) | 0; rest -= h * 3600;
+    const m = (rest / 60) | 0; const s = rest - m * 60;
+    const h10 = (h / 10) | 0, m10 = (m / 10) | 0, s10 = (s / 10) | 0;
     buf[p + 10] = 84;
-    buf[p + 11] = 48 + Math.floor (h / 10); buf[p + 12] = 48 + h % 10; buf[p + 13] = 58;
-    buf[p + 14] = 48 + Math.floor (m / 10); buf[p + 15] = 48 + m % 10; buf[p + 16] = 58;
-    buf[p + 17] = 48 + Math.floor (s / 10); buf[p + 18] = 48 + s % 10; buf[p + 19] = 46;
-    for (let i = 20; i < 26; i++) buf[p + i] = 48;
+    buf[p + 11] = 48 + h10; buf[p + 12] = 48 + h - 10 * h10; buf[p + 13] = 58;
+    buf[p + 14] = 48 + m10; buf[p + 15] = 48 + m - 10 * m10; buf[p + 16] = 58;
+    buf[p + 17] = 48 + s10; buf[p + 18] = 48 + s - 10 * s10; buf[p + 19] = 46;
+    buf[p + 20] = 48; buf[p + 21] = 48; buf[p + 22] = 48; buf[p + 23] = 48; buf[p + 24] = 48; buf[p + 25] = 48;
     return p + 26;
 }
 /** Borg's isomtime of whole seconds as text. */
@@ -76,21 +88,19 @@ export function* listingChunks (state: MockState, counts?: ListingCounts, chunkS
     let pathLen = put (path, 0, rootName);
 
     const line = (id: number, type: number, plen: number): void => {
-        let q = put (buf, p, OPEN);
-        buf[q++] = TYPE_CHAR[type] ?? 45;
-        q = put (buf, q, MODE);
-        q = put (buf, q, modeBytes (type, nameSeed[id] ?? 0));
-        q = put (buf, q, PATH);
-        for (let i = 0; i < plen; i++) buf[q + i] = path[i] ?? 0;
-        q += plen;
+        let q = put (buf, p, PREFIX[modeIndex (type, nameSeed[id] ?? 0)] ?? OPEN);
+        if (plen > 24) { buf.set (path.subarray (0, plen), q); q += plen; }
+        else { for (let i = 0; i < plen; i++) buf[q + i] = path[i] ?? 0; q += plen; }
         q = put (buf, q, SIZE);
         const size = type === TYPE_DIR ? 0 : (sizeLo[id] ?? 0) + (sizeHi[id] ?? 0) * 4294967296;
         q = putNumber (buf, q, size);
         q = put (buf, q, TIME);
         q = putTime (buf, q, mtime[id] ?? 0);
-        q = put (buf, q, LINK);
-        if (type === TYPE_LINK) q = names.writeLink (buf, q, state.linkSeed (id), size);
-        q = put (buf, q, CLOSE);
+        if (type === TYPE_LINK) {
+            q = put (buf, q, LINK);
+            q = names.writeLink (buf, q, state.linkSeed (id), size);
+            q = put (buf, q, CLOSE);
+        } else q = put (buf, q, NO_LINK);
         lines++;
         if (type === TYPE_FILE) { files++; fileBytes += size; } else if (type === TYPE_LINK) links++; else dirs++;
         p = q;

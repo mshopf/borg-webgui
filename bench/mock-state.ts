@@ -125,6 +125,7 @@ export class MockState {
     // Structure changes of the current step, merged into the CSR lists at its end.
     private pending = new Map<number, number[]> ();
     private relocated = new Set<number> ();
+    private relocatedFrom = new Set<number> ();
     private touched = new Set<number> ();
     private dirty = new Set<number> ();
 
@@ -172,9 +173,10 @@ export class MockState {
     /** Calls fn for every child of a directory slot, including changes of the current step. */
     forEachChild (slot: number, fn: (id: number) => void): void {
         const end = this.childStart[slot + 1] ?? 0;
+        const check = this.relocatedFrom.has (slot);
         for (let i = this.childStart[slot] ?? 0; i < end; i++) {
             const id = this.children[i] ?? 0;
-            if (!this.relocated.has (id)) fn (id);
+            if (!check || !this.relocated.has (id)) fn (id);
         }
         for (const id of this.pending.get (slot) ?? []) fn (id);
     }
@@ -548,7 +550,7 @@ export class MockState {
         const stats = emptyStats (k, target, this.plan.changedBytes[k] ?? 0);
         const changes: ArchiveChanges = { deleted: [], added: new Set (), modified: new Set () };
         const newSizes = new Map<number, number> ();
-        this.pending.clear (); this.relocated.clear (); this.touched.clear (); this.dirty.clear ();
+        this.pending.clear (); this.relocated.clear (); this.relocatedFrom.clear (); this.touched.clear (); this.dirty.clear ();
 
         // 1. Class events: always, often draws, scheduled once/few.
         const events: [number, string][] = [];
@@ -769,6 +771,7 @@ export class MockState {
             }
         }
         this.relocated.add (dir);
+        this.relocatedFrom.add (this.slot (oldParent));
         this.parent[dir] = newParent;
         this.nameSeed[dir] = this.freeSeed (rng, this.slot (newParent), TYPE_DIR, this.nameLen[dir] ?? 1, dir);
         this.pushPending (this.slot (newParent), dir);
@@ -927,6 +930,11 @@ export class MockState {
             const from = slot + 1 < this.childStart.length ? this.childStart[slot] ?? 0 : 0;
             const to = slot + 1 < this.childStart.length ? this.childStart[slot + 1] ?? 0 : 0;
             const added = this.pending.get (slot);
+            if (added === undefined && !this.relocatedFrom.has (slot)) {
+                list.set (this.children.subarray (from, to), p);
+                p += to - from;
+                continue;
+            }
             if (added === undefined) {
                 for (let i = from; i < to; i++) {
                     const id = this.children[i] ?? 0;
@@ -952,6 +960,7 @@ export class MockState {
         this.children = list.subarray (0, p);
         this.pending.clear ();
         this.relocated.clear ();
+        this.relocatedFrom.clear ();
     }
 
     // ---- truth ----
