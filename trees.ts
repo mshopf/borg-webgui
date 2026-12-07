@@ -96,7 +96,8 @@ export class RestoreTrees {
                 catch (error) { console.error ('opening ' + treeFile (plan) + ': ' + String (error)); }
             }
             const index = this.trees[plan.id];
-            if (index) await this.followSqlite (index, plan);
+            // The SQLite index is optional: its problems never stop the others.
+            if (index) await this.followSqlite (index, plan).catch ((error: unknown) => { console.error ('SQLite index of ' + plan.id + ': ' + String (error)); });
         }
     }
 
