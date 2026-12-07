@@ -18,8 +18,8 @@ export interface Entry {
     node: TreeNode;
     /** Loaded children; undefined until the directory is loaded. */
     children?: Map<string, Entry>;
-    /** Cursor of the next page in one-backup mode; null when every child is loaded. */
-    next: number | null;
+    /** Opaque cursor of the next page in one-backup mode; null when every child is loaded. */
+    next: string | null;
     selected: Selected;
     /** Selected because all its children are (in this tree), not chosen itself. */
     inferred?: boolean;
@@ -41,7 +41,7 @@ function createEntry (key: string, node: TreeNode, parent: Entry): Entry {
         selected: parent.selected === true ? true : undefined, open: false };
 }
 /** Adds a page of children; entries already present keep their state and loaded children. */
-export function addChildren (entry: Entry, children: Record<string, TreeNode>, next: number | null = null): void {
+export function addChildren (entry: Entry, children: Record<string, TreeNode>, next: string | null = null): void {
     entry.children ??= new Map ();
     for (const [key, node] of Object.entries (children)) {
         const existing = entry.children.get (key);

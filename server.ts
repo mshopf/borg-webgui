@@ -20,7 +20,7 @@ import { RestoreTrees } from './trees';
 import { StateStore } from './state-store';
 import { lockInstance } from './instance-lock';
 import { statusRoutes } from './http/status';
-import { browseRoutes } from './http/browse';
+import { BrowseTiming, browseRoutes } from './http/browse';
 import { restoreRoutes } from './http/restore';
 import { logRoutes } from './http/logs';
 import { sessionRoutes } from './http/session';
@@ -83,7 +83,8 @@ async function main (): Promise<void> {
     // One lock table for every Borg process this server starts: backups, index refreshes and restores.
     const locks = new RepositoryLocks ();
     const lockWaitSeconds = () => config ().lock_wait_seconds;
-    const trees = new RestoreTrees (() => destinationPlans (store.snapshot ()));
+    const trees = new RestoreTrees (() => destinationPlans (store.snapshot ()), { maxCacheEntries: () => config ().max_cache_entries });
+    const timing = new BrowseTiming ();
     const service = new BackupService (store, state, createBackupExecutor (() => trees.sync (), { locks, lockWaitSeconds }),
         { historyDays: () => config ().job_history_days, events });
     store.onChange (changes => { events.emit ({ type: 'config', changes }); service.publishSchedule (); });
@@ -100,7 +101,7 @@ async function main (): Promise<void> {
     app.use (pageRoutes ());
     app.use (express.static (path.join (__dirname, '..', 'public')));
     app.use (logRoutes ({ access, state }));
-    app.use (metricsRoutes ({ access, config, maintenance, state, store }));
+    app.use (metricsRoutes ({ access, config, maintenance, state, store, browse: timing }));
     app.use ('/api', sessionRoutes ({ access }));
     app.use ('/api/', access.authenticate);
     app.use ('/api/', protectMutation);
@@ -108,7 +109,7 @@ async function main (): Promise<void> {
     app.use ('/api/admin', managementRouter ({ store, service, access, state, onChanged: () => trees.sync () }));
     app.use ('/api', statusRoutes ({ access, config, service, state, store, trees }));
     app.use ('/api', overviewRoutes ({ access, config, locks, maintenance, service, state, store, trees }));
-    app.use ('/api', browseRoutes ({ access, config, trees }));
+    app.use ('/api', browseRoutes ({ access, trees, timing }));
     app.use ('/api', restoreRoutes ({ access, config, restores, state, store, trees }));
     app.use ('/api', jobRoutes ({ access, restores, service, state }));
     app.use ('/api', eventRoutes ({ access, events, service, state, store }));

@@ -17,6 +17,9 @@ export interface Destination {
     index: boolean;
     extraPatterns: string[];
     indexFile?: string;
+    /** Set in the configuration file only; the form keeps them. `sqlite`: shadow mode. */
+    indexFormats?: ('bot' | 'sqlite')[];
+    servedIndex?: 'bot' | 'sqlite';
 }
 /** A shell command around `borg create`, run as root on the host that is backed up. */
 export interface Hook { command: string; timeoutMinutes: number }

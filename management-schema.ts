@@ -70,6 +70,8 @@ export const hookSchema = z.strictObject ({
     command: line,
     timeoutMinutes: z.number ().int ().min (1).max (1440).default (10)
 });
+/** Restore index formats: bOt (tree.js, authoritative) and SQLite (VALIDATE_SQLITE_FOR_INDEX.md, shadow mode). */
+export const indexFormatSchema = z.enum (['bot', 'sqlite']);
 export const destinationSchema = z.strictObject ({
     /** Archive prefix (`ID-YYYY-MM-DD-hhmmss`), restore tree name and job target. */
     id: idSchema,
@@ -85,7 +87,15 @@ export const destinationSchema = z.strictObject ({
     /** Exclusions of this destination only, in addition to the source's. */
     extraPatterns: z.array (line).max (1000).default ([]),
     /** An existing restore tree (migrated legacy trees); otherwise data/managed/ID-data-tree.bin. */
-    indexFile: line.optional ()
+    indexFile: line.optional (),
+    /**
+     * Restore index formats the index stage keeps; absent: `['bot']`. `['bot', 'sqlite']` also keeps the
+     * SQLite index next to the bOt file (shadow mode); bOt stays authoritative.
+     */
+    indexFormats: z.array (indexFormatSchema).min (1).max (2)
+        .refine (formats => formats.includes ('bot') && new Set (formats).size === formats.length, 'indexFormats is ["bot"] or ["bot", "sqlite"]').optional (),
+    /** The index restore views read; absent: `bot`. `sqlite` needs `sqlite` in `indexFormats`. */
+    servedIndex: indexFormatSchema.optional ()
 });
 export const sourceSchema = z.strictObject ({
     id: idSchema,
@@ -221,6 +231,9 @@ export const managementSchema = z.strictObject ({
             }
             if (destination.indexFile !== undefined && path.basename (destination.indexFile) !== destination.id + '-data-tree.bin') {
                 issue ('The index file of ' + destination.id + ' must be named ' + destination.id + '-data-tree.bin');
+            }
+            if (destination.servedIndex === 'sqlite' && !destination.indexFormats?.includes ('sqlite')) {
+                issue ('Destination ' + destination.id + ' can only serve the SQLite index when its indexFormats contain "sqlite"');
             }
         }
     }

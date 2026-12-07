@@ -7,7 +7,7 @@ import { promises as fs } from 'node:fs';
 import DBuffer from '../dbuffer';
 import type { DiskNode } from '../dbuffer';
 import { browseArchive, browseFiles, withTree } from '../archive-browse';
-import { indexRevision } from '../trees';
+import { indexRevision } from './revision';
 import type { TreeEntry } from '../types';
 import { IndexRevisionError, PAGE_LIMIT, type ArchivePage, type IndexReader, type PublicNode, type ReadOptions } from './types';
 
@@ -35,10 +35,10 @@ export function parseBotCursor (cursor: string | null | undefined): number {
 export class BotReader implements IndexReader {
     readonly format = 'bot';
     readonly schema = 'bot';
-    /** Wraps an open tree; `maxCacheEntries` is the server's `max_cache_entries` for `browseFiles`. */
-    constructor (readonly entry: TreeEntry, private maxCacheEntries = 0) {}
+    /** Wraps an open tree; `maxCacheEntries` is the server's `max_cache_entries` for `browseFiles` (a function: read at every call). */
+    constructor (readonly entry: TreeEntry, private maxCacheEntries: number | (() => number) = 0) {}
 
-    static async open (file: string, maxCacheEntries = 0): Promise<BotReader> {
+    static async open (file: string, maxCacheEntries: number | (() => number) = 0): Promise<BotReader> {
         return new BotReader (await openTreeEntry (file), maxCacheEntries);
     }
 
@@ -50,7 +50,8 @@ export class BotReader implements IndexReader {
 
     async filesFirst (path: string, options?: ReadOptions): Promise<PublicNode | null> {
         this.check (options);
-        return await withTree (this.entry, () => browseFiles (this.entry, path, this.maxCacheEntries));
+        const limit = this.maxCacheEntries;
+        return await withTree (this.entry, () => browseFiles (this.entry, path, typeof limit === 'function' ? limit () : limit));
     }
 
     async snapshotPage (path: string, archive: number, cursor: string | null = null, limit = PAGE_LIMIT, options?: ReadOptions): Promise<ArchivePage | null> {

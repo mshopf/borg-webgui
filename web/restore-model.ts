@@ -13,13 +13,15 @@ export interface Loader {
     archives: () => Promise<{ names: (string | null)[]; revision?: string }>;
     /** A directory with all its children and their histories; null when it does not exist. */
     union: (path: string, revision?: string) => Promise<TreeNode | null>;
-    /** One page of a directory in one backup; null when the directory is not in that backup. */
-    page: (path: string, archive: number, cursor: number, revision?: string) => Promise<ArchivePage | null>;
+    /** One page of a directory in one backup (`cursor`: {@link FIRST_PAGE} or the `next` of the previous page); null when the directory is not in that backup. */
+    page: (path: string, archive: number, cursor: string, revision?: string) => Promise<ArchivePage | null>;
 }
 /** The archive table changed (a prune, a new backup): archive numbers of `revision` name other backups now. */
 export class IndexChanged extends Error {
     constructor (readonly revision: string | undefined) { super ('The backups changed meanwhile.'); }
 }
+/** The cursor of a directory's first page; later cursors are opaque (the `next` of the previous page). */
+export const FIRST_PAGE = '0';
 /** Pages loaded at most while looking for a selected entry in a large directory of another backup. */
 const SEARCH_PAGES = 20;
 
@@ -83,7 +85,7 @@ export class RestoreModel {
             addChildren (entry, node.c ?? {});
             return;
         }
-        const page = await this.loader.page (path, this.pin, 0, this.revision);
+        const page = await this.loader.page (path, this.pin, FIRST_PAGE, this.revision);
         if (!page) throw new Missing ();
         addChildren (entry, page.c, page.next);
         if (page.next === null) await this.decorate (entry, root);

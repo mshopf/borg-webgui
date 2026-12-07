@@ -151,7 +151,7 @@ export interface TreeNode {
     S?: number;
     c?: Record<string, TreeNode> | null;
 }
-/** One page of a directory in one backup. */
-export interface ArchivePage { c: Record<string, TreeNode>; next: number | null }
+/** One page of a directory in one backup; `next` is an opaque cursor (null: the last page). */
+export interface ArchivePage { c: Record<string, TreeNode>; next: string | null }
 
 export interface LogOutput { text: string; truncated: boolean; available: boolean }

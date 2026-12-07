@@ -5,7 +5,7 @@
  * so it sees one state of the file while a builder writes (WAL).
  */
 import { DatabaseSync, type StatementSync } from 'node:sqlite';
-import { indexRevision } from '../trees';
+import { indexRevision } from './revision';
 import { covers, decodeHistory, LiveOrdinals, positions, type History, type Run } from './history';
 import { isDir, Kind, readSchema, type SqliteSchema } from './sqlite-schema';
 import { IndexRevisionError, PAGE_LIMIT, type ArchivePage, type IndexReader, type PublicNode, type ReadOptions } from './types';

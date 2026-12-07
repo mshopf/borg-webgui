@@ -1,5 +1,6 @@
 import path from 'node:path';
 import type { BackupSchedule, Credential, Hook, ManagementDocument, Origin, Retention, Source } from './management-schema';
+import type { IndexFormat } from './index/types';
 
 /** A credential as a job uses it; `passphrase` is only filled in when the job is queued. */
 export interface CredentialPlan { id: string; name: string; sshIdentityFile?: string; passphrase?: string }
@@ -24,6 +25,10 @@ export interface DestinationPlan {
     timeoutMinutes: number;
     index: boolean;
     indexFile?: string;
+    /** Index formats the index stage keeps (absent: bOt only; see {@link indexFormatsOf}). */
+    indexFormats?: IndexFormat[];
+    /** The format restore views read (absent: bOt; see {@link servedIndexOf}). */
+    servedIndex?: IndexFormat;
     sourceId: string;
     sourceName: string;
     origin: Origin;
@@ -81,6 +86,8 @@ export function destinationPlans (document: ManagementDocument): DestinationPlan
                 extractArgs: source.restore.extractArgs, repository
             };
             if (destination.indexFile !== undefined) plan.indexFile = destination.indexFile;
+            if (destination.indexFormats !== undefined) plan.indexFormats = [...destination.indexFormats];
+            if (destination.servedIndex !== undefined) plan.servedIndex = destination.servedIndex;
             if (destination.retention !== undefined) plan.retention = destination.retention;
             if (destination.compression !== undefined) plan.compression = destination.compression;
             const originCredential = source.origin.type === 'ssh-pull' ? credentialPlan (document.credentials, source.origin.credential) : undefined;
@@ -89,6 +96,14 @@ export function destinationPlans (document: ManagementDocument): DestinationPlan
         }
     }
     return plans;
+}
+/** The index formats a destination keeps: always bOt, plus SQLite in shadow mode. */
+export function indexFormatsOf (plan: Pick<DestinationPlan, 'indexFormats'>): IndexFormat[] {
+    return plan.indexFormats ?? ['bot'];
+}
+/** The format restore views of a destination read. */
+export function servedIndexOf (plan: Pick<DestinationPlan, 'servedIndex'>): IndexFormat {
+    return plan.servedIndex ?? 'bot';
 }
 /** Runs on its schedule: enabled, and not an external destination without a restore index (which has nothing to run). */
 export function scheduled (plan: Pick<DestinationPlan, 'enabled' | 'origin' | 'index'>): boolean {
