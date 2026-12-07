@@ -148,6 +148,13 @@ function selection (summary: SelectionSummary, options: { id: number; count: num
         count: summary.count, size: summary.size, sizeKnown, ...from === undefined ? {} : { from } };
 }
 
+/**
+ * Lets the event loop run between steps, as it does between the requests of a server. The SQLite reader
+ * answers with settled promises, so without this a whole workflow would run as one macrotask and the
+ * event-loop delay histogram would never see a timer fire.
+ */
+function yieldLoop (): Promise<void> { return new Promise (resolve => { setImmediate (resolve); }); }
+
 /** A reader with its own copy of the restore page's tree. */
 interface Lane { target: Target; tree: UiTree; view: TruthView | null }
 
@@ -306,7 +313,7 @@ class Run {
     async filesFirst (path: string, type: 'ff' | 'decorate' = 'ff'): Promise<PublicNode | null> {
         const t = Date.now ();
         const results: Timed<PublicNode | null>[] = [];
-        for (const lane of this.lanes) results.push (await lane.target.filesFirst (path));
+        for (const lane of this.lanes) { results.push (await lane.target.filesFirst (path)); await yieldLoop (); }
         const parity = this.compare (type, path, results.map (result => result.value));
         let truth: [number, number] | undefined;
         this.lanes.forEach ((lane, i) => {
@@ -343,6 +350,7 @@ class Run {
             for (const [i, lane] of this.lanes.entries ()) {
                 if (done[i]) { results.push ({ value: { c: {}, next: null }, ms: 0, syncMs: null, bytes: 0 }); continue; }
                 const result = await lane.target.page (path, archive, cursors[i] ?? null);
+                await yieldLoop ();
                 results.push (result);
                 const value = result.value;
                 if (!value) { done[i] = true; if (i === 0) found = false; continue; }

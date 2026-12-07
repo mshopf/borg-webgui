@@ -281,7 +281,11 @@ export async function buildReport (dir: string, options: { title?: string } = {}
         for (const space of spaces) {
             for (const f of formats) {
                 const windows = (append ?? []).filter (r => r.op === 'queries' && r.space === space && r.format === f).flatMap (r => (r.windows as [number, number][] | undefined) ?? []);
-                const errors = (append ?? []).filter (r => r.op === 'queries' && r.space === space && r.format === f).reduce ((total, r) => total + ((obj (r.summary).errors as unknown[] | undefined)?.length ?? 0), 0);
+                // Error steps per workflow (the summary lists at most 50 messages).
+                const errors = (append ?? []).filter (r => r.op === 'queries' && r.space === space && r.format === f).reduce ((total, r) => {
+                    const counted = Object.values (obj (obj (r.summary).workflows)).reduce<number> ((sum, w) => sum + (num (obj (w).errors) ?? 0), 0);
+                    return total + (counted || ((obj (r.summary).errors as unknown[] | undefined)?.length ?? 0));
+                }, 0);
                 if (!windows.length) continue;
                 const during: number[] = [], idle: number[] = [];
                 await eachJsonl (path.join (dir, `append-queries-${space}-${f}.jsonl`), step => {
@@ -346,9 +350,11 @@ export async function buildReport (dir: string, options: { title?: string } = {}
         const blockRows: string[][] = [];
         for (const space of spaces) {
             const sync = warmSteps.get (space)?.sync;
+            if (!sync && !formats.some (f => eld.has (space + ':' + f))) continue;
             blockRows.push ([space, ...formats.map (f => {
                 const d = distribution (sync ? allOf (sync, f, IO_TYPES) : []);
-                return `${fmtMs (d.p99)} / ${fmtMs (d.max)} · ${fmtMs (eld.get (space + ':' + f) ?? null)}`;
+                // 0: no timer fired during the pass (select-sim before it yielded between steps).
+                return `${fmtMs (d.p99)} / ${fmtMs (d.max)} · ${fmtMs (eld.get (space + ':' + f) || null)}`;
             })]);
         }
         out.push ('Event-loop blocking (ms): synchronous part of a warm call p99 / max (the SQLite reader is synchronous, so this is its whole call; bOt reads asynchronously) · maximum event-loop delay of a cold pass (`monitorEventLoopDelay`, includes the tool\'s own work):\n');
