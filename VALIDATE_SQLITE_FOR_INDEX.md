@@ -636,3 +636,66 @@ These affect the parity definitions; none is changed by this plan.
 4. Which machine runs stage 6–8, and can it run as root (page cache, cgroups)?
 5. Number of archives in production (≈ 80 today) and expected growth with pruning —
    the break-even point between the formats depends on it.
+
+## Implementation notes
+
+### V3 notes (mock generator)
+
+The generator is `bench/mockgen.ts` and the `bench/mock-*.ts` modules next to it. How to use it,
+the file formats and the measured numbers are in `bench/README.md`. Deviations from §6 and
+decisions the plan left open:
+
+- **Line format**: compact JSON with `type, mode, path, size, isomtime, linktarget`, as in §6.5.
+  Borg 1.2 adds more fields and `", "` separators, and it escapes non-ASCII characters as `\uXXXX`.
+  The mock writes UTF-8 directly, and `JSON.parse` gives the same values. Mtimes are whole seconds.
+  Directory mtimes and all modes never change, so directories are never "modified". A symlink's
+  `size` is its target length (as in Borg 1.2). No `"."` line is written.
+- **Listing sizes** are 190–230 bytes per line, so S4 is ≈ 10.6 GB per archive instead of the
+  estimated 7 GB (§6.5). Maildir names are 54 bytes, and every line carries about 110 bytes of
+  fixed fields. zstd (level 1) shrinks them 4.7–7.3×.
+- **§6.3 vs §6.4 shares**: the classes cover 67 % of the budget with modify/touch events (split
+  70 : 5). The remaining 33 % goes to the structural operations in the §6.3 ratio
+  12 : 6 : 1 : 1 : 3 : 2, with fractional credits carried over between archives. Scheduled
+  once/few events are drawn in proportion to `changedFiles_k`, so class events follow each
+  archive's budget.
+- **Class files are capped at 25 % of the files.** S1 has 100 000 files but ≈ 375 000 change events,
+  so its class shares shrink and structural operations fill the rest. Class files come from
+  "active" directories covering twice their number. Structural operations never delete or move
+  class files, so each one changes exactly as its class says (checked by the tests).
+- **Paths never change owner**: deleted subtrees and renamed directories keep their old names
+  reserved (tombstones). A path is therefore always the same entry, and the truth per path is
+  exact. Re-creation brings back the same entry under its old name. Renames and moves keep the
+  depth and name length, so paths never grow.
+- **Path limits**: 4095-byte paths are possible only in S3. In S2 (15 levels × 255 bytes) the
+  longest path is ≈ 3.6 KB; in S1 and S4 (depth 6) it is ≈ 1.5 KB. A protected "long-path probe"
+  in every space reaches the longest path its depth allows and has 255-byte names and 1- and
+  4095-byte link targets. Ordinary names are capped so that directory paths stay ≤ 3839 bytes.
+- **Odd names** in S3 (0.05 %: trailing space, line break, tab, quote, backslash) exercise JSON
+  escaping and the restore patterns. The materialize profile (S2) has none.
+- **Truth semantics follow `tree.js`.** Links have only a target (no size or mtime), and a new
+  version starts when it changes. Directory `versions` are presence-run starts; bOt marks every
+  directory archive negative (§13). The truth has a header line with the archive names, and each
+  record has `id` and `class`. The sample size is `max(100, 10 000 × scale)`.
+- **Archive 1 has no change list**; a change-list build starts from listing 1. Change lists put
+  deletes first (a directory stands for its subtree), then adds/modifies; both parts are sorted by
+  path.
+- **`--change-scale`** (default `--scale`) lets smoke tests raise the change counts at tiny scales.
+  At small scales the subtree and rename size ranges have minimums (3–18 and 5–40 entries).
+- **Child order**: initial order is a per-directory random permutation. New and moved entries are
+  inserted at pseudo-random positions, and existing entries keep their relative order.
+- **Throughput**: one JavaScript thread encodes 0.8–1.2 M lines/s (S2 once reached 1.5 M), below
+  the 1.5 M target (§6.8). S4 at full scale therefore takes ≈ 50 s per archive instead of ≤ 35 s.
+  About 40 % of the time goes to regenerating names from seeds, which the 25-bytes-per-entry
+  budget requires, and about 30 % to copying bytes into lines. With zstd (level 1, on the thread
+  pool) a run reaches ≈ 0.5–1.0 M lines/s. Parallel encoding of disjoint subtrees in workers would be
+  the next step. It is not needed for correctness, because index steps read finished files (§6.8).
+- **State**: 24–25 bytes per entry in typed arrays (measured), CSR child lists merged once per
+  archive. RSS is ≈ 42 bytes per entry (S4 ≈ 2.1 GB at full scale instead of 1.3 GB), counting
+  the per-archive copy of the child list and the headroom for new entries. Checkpoints are
+  directories with one file per array and are about as large as the state (S4 ≈ 1.2 GB).
+- **Materialize (§6.9)**: S2 profile with sizes ≤ 4 KiB, no probe chain, files written with
+  mode, size and `utimes`. The test uses 4 archives at scale 0.0002 (≈ 1 000 files, < 5 s) instead
+  of 20 at 0.001. `tree.js -m` built from `borg list` and from the generated listings prints the
+  same tree.
+- **`.json.gz`/`.json.zst`** listings need the `tree.js` input adapter of §4.4 (phase V1); the
+  generator tests feed `tree.js` plain `.json`.
