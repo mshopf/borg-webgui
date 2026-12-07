@@ -140,12 +140,22 @@ repository's credential has a passphrase and its key was never exported.
 A destination without a restore index answers `404`. Directory names in `c` start with
 `/`; nodes have `s` size, `t` time, `l` link target, `C`/`S` file count and size of a
 directory, `a` the archive numbers (negative: unchanged since), and `c: null` for an
-unloaded directory. `archive` and `cursor` are nonnegative integers given once.
+unloaded directory. `archive` is a nonnegative integer, given once. The cursor is an
+opaque string (`[A-Za-z0-9_-]`, at most 512 characters): leave it out or send `0` for
+the first page, then send the previous page's `next`. A bOt index uses decimal
+positions (sent as strings, so clients of integer cursors keep working), an SQLite
+index other values; a cursor the answering index did not issue is `400`.
 
 Pruning renumbers the archives, so archive numbers, histories and cursors belong to one
 revision of the archive table. These responses carry it in the `X-Index-Revision`
 header; a listing request with `revision` (optional) answers `409` when the index has a
-different one meanwhile: load the archive names again and start over.
+different one meanwhile: load the archive names again and start over. The revision
+also tells the indexes apart, so a switch of the served index is a `409` as well.
+
+These requests read the index the destination serves (`servedIndex`, see
+[backup-management.md](backup-management.md#sqlite-restore-index-shadow-mode)).
+Administrators may name one with `?index=bot` or `?index=sqlite` on both routes, to
+compare them; other users get `403`, and an index that is not open answers `404`.
 
 `list` contains paths without a leading slash (`etc/hosts`, `home/alice/` for a whole
 directory); no line breaks. The restore uses the destination's repository and
@@ -473,7 +483,7 @@ within 30 seconds. Failed deliveries are logged and audited as `notification.fai
 `Authorization: Bearer TOKEN` (the metrics token) or a login (cookie or Basic) with
 operate on at least one source. The token and administrators get everything; other users
 the destinations of the sources they may operate, and no repository metrics. Prometheus
-text format 0.0.4, all gauges; samples without a value are left out:
+text format 0.0.4, gauges unless marked as counters; samples without a value are left out:
 
 | Metric | Labels | Value |
 | --- | --- | --- |
@@ -486,6 +496,7 @@ text format 0.0.4, all gauges; samples without a value are left out:
 | `borg_webgui_repository_last_check_timestamp_seconds` | `repository` | end of the last check |
 | `borg_webgui_repository_last_check_result` | `repository` | 0 passed, 2 failed, found problems, timed out or was interrupted |
 | `borg_webgui_jobs_running`, `borg_webgui_jobs_waiting` | – | jobs running (downloads included); queued or waiting for their repository |
+| `borg_webgui_browse_requests_total`, `borg_webgui_browse_seconds_total` (counters), `borg_webgui_browse_max_seconds` | `index` (`bot`, `sqlite`), `view` (`files`, `backup`) | restore listings read since the start, their total and longest duration; token and administrators only |
 
 ### Exclusion preview
 

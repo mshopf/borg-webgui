@@ -435,6 +435,8 @@ node ./tree.js -i server-data-tree.bin
 
 Back up the data tree before upgrading if you need to run an older server: older releases cannot read `bOt1`. See [INTERNALS.txt](INTERNALS.txt) for index storage and query costs.
 
+An SQLite restore index is being evaluated as an alternative ([VALIDATE_SQLITE_FOR_INDEX.md](VALIDATE_SQLITE_FOR_INDEX.md)). A destination with `indexFormats: ["bot", "sqlite"]` keeps one next to its bOt file (*shadow mode*) and records what both cost in every run; `servedIndex: "sqlite"` lets the restore views read it. Nothing changes without these settings; see [shadow mode](docs/backup-management.md#sqlite-restore-index-shadow-mode).
+
 ## In-memory parameters
 
 Increase available memory for node by using this environment variable:
