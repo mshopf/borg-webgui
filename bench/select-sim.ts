@@ -335,6 +335,8 @@ class Run {
         const done: boolean[] = this.lanes.map (() => false);
         const sets: Record<string, PublicNode>[] = this.lanes.map (() => Object.create (null) as Record<string, PublicNode>);
         let found = true;
+        // What the first reader loaded in the timed pages: navigation must not depend on the untimed rest.
+        let loaded: Record<string, PublicNode> = sets[0] ?? {}, complete = false;
         for (let page = 1; page <= maxPages && !done[0]; page++) {
             const t = Date.now ();
             const results: Timed<ArchivePage | null>[] = [];
@@ -352,11 +354,15 @@ class Run {
             const first = results[0];
             const last = page === maxPages || done[0];
             let parity: boolean | undefined, truth: [number, number] | undefined;
-            if (last) ({ parity, truth } = await this.finishPages (path, archive, cursors, done, sets));
+            if (last) {
+                loaded = { ...sets[0] };
+                complete = done[0] ?? false;
+                ({ parity, truth } = await this.finishPages (path, archive, cursors, done, sets));
+            }
             this.emit ({ type: 'page', path, depth: pathDepth (path), archive, page, children: Object.keys (first?.value?.c ?? {}).length, bytes: first?.bytes ?? 0,
                 ...this.timings (results), ...parity === undefined ? {} : { parity }, ...truth ? { truth } : {}, t });
         }
-        return { children: sets[0] ?? {}, complete: done[0] ?? false, found };
+        return { children: loaded, complete, found };
     }
     private async finishPages (path: string, archive: number, cursors: (string | null)[], done: boolean[], sets: Record<string, PublicNode>[]): Promise<{ parity?: boolean; truth?: [number, number] }> {
         if (this.lanes.length > 1) {

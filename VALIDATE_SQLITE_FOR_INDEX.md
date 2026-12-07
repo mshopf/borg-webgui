@@ -778,3 +778,79 @@ decisions the plan left open:
   same tree.
 - **`.json.gz`/`.json.zst`** listings are read by `tree.js` through the input adapter of §4.4 (phase V1);
   the generator tests still feed `tree.js` plain `.json`.
+
+### V4 notes (select-sim, harness, report)
+
+The tools are `bench/select-sim*.ts`, `bench/run*.ts`, `bench/report*.ts` and the `select` command of
+`index-cli.ts`; usage is in `bench/README.md`. Deviations from §5, §7, §8 and §11, and decisions the
+plan left open:
+
+- **UI logic is not ported.** select-sim and `index-cli select` load the compiled restore-page
+  modules `public/app/selection.js` and `versions.js` at run time (`createRoot`, `addChildren`,
+  `select`, `summarize`, `fromOptions`, `selectedPaths`). The plan's `find_available_archives` /
+  `merge_ar` / `arToSelect` are now `summarize` / `mergeArchives` / `fromOptions`. Counts follow
+  `summarize`: each partly selected directory on the way to the selection counts 1. A step's
+  `sizeKnown` is computed for the oldest "From" option (with no option chosen it is always true).
+- **W4**: a backup-first page does not say how many children a directory has. The rule "all pages
+  up to 5 000 children, else 3 pages" therefore uses the directory's `C` from its parent's page, an
+  upper bound on its children. A complete directory also loads its files-first listing
+  (`decorate`), because the current restore page does that in one-backup mode.
+- **W5** takes the five directories with most children from an SQLite index (`GROUP BY parent`).
+  Without one it runs a best-first search by `C`. The harness passes the same list to every pass.
+- **W6**: "exact count/size at the chosen archive" walks backup-first pages of the first SQLite
+  reader (≤ 20 000 entries). The count is exact. The size is the sum of the *latest* sizes, because
+  no format keeps per-version sizes (`sq2f` is not built). The chosen archive is the newest one that
+  contains the selection. The restore patterns are checked against the truth with a matcher for
+  Borg 1.2's `pf:`/`pp:`/`re:` semantics; it translates Python `\UXXXXXXXX` escapes and Python's `$`.
+- **W2** relaxes "deleted ≥ 20 backups ago" when there are fewer archives (largest gap ≤ a third of
+  them, then any deleted file). Without truth it uses a random walk; each step records how the file
+  was found (`pick`).
+- **Parity** compares the JSON of every response and of every derived selection (archives, options,
+  estimates) between the first reader and each other reader. Pages are compared as sets after the
+  directory has been paged to the end; the part a workflow did not page is fetched untimed.
+- **Truth after removals**: positional numbers are mapped by archive name. A version start in a
+  removed archive moves to the next remaining archive of that version (bOt's rule). Latest metadata
+  is only checked when the path's last archive is still there, because bOt clears it otherwise. A
+  truth file written after a later archive is accepted; paths that first appear after the index's
+  newest archive are skipped.
+- **Cold runs**: `/proc/sys/vm/drop_caches` is read-only in this container (root in a namespace).
+  select-sim then drops each index file from the page cache with `dd if=FILE iflag=nocache count=0`
+  (POSIX_FADV_DONTNEED, no root needed; checked with `fincore`) and reopens the readers. The summary
+  records the method.
+- **Event-loop blocking** is measured two ways. Each call records how long it held the event loop
+  before yielding (`sync`; for the synchronous SQLite reader that is the whole call). Each workflow
+  also records `monitorEventLoopDelay`, which includes the tool's own parity and truth work.
+- **Harness**: the generator runs in the harness process (`runGenerator` hook), so it never runs
+  while a step is measured. Every measured step is a separate process. GNU time is not installed
+  here, so CPU, RSS and I/O come from the CLI's `--metrics` (`process.resourceUsage`,
+  `/proc/self/io`, tree.js through `run-metered`). Each format has its own directory with `TMPDIR`
+  pointing into it, so the peak-disk sampling (every 200 ms, not every second) also sees SQLite
+  temporary files and bOt's `.new` copy. A "parse only" process per archive separates parsing from
+  index work. The generator produces one more archive than stage 4 needs (A + 11); stages 5 and 7
+  add it to copies of the indexes.
+- **Stage 4 pruning** applies Borg 1.2.4's `prune_split` (`bench/run-retention.ts`), including
+  "keep the oldest archive if a rule keeps fewer than asked", in UTC. With 40 daily archives the
+  first day removes 22 of them, later days one each. bOt removes one archive per `tree.js -i` run
+  (a full rewrite each), which is what `tree.js -a` does as well.
+- **Stage 5** needs `systemd-run`; this container has neither systemd nor a writable cgroup tree, so
+  it is recorded as skipped.
+- **Stage 6** starts `dist/server.js` with a configuration generated through `ManagementStore`
+  (external source, destination = space, `indexFile` = the bOt index, browse user with a random
+  password passed only in the environment). The server of this checkout serves bOt only. The SQLite
+  formats are recorded as skipped until phase V5 lets the server serve them.
+- **Stage 7** kills the CLI's whole process group, because the bOt CLI runs tree.js as a child
+  process that a plain `kill -9` of the CLI would leave running. After the kill it opens the file
+  read-only in a fresh process, as a reader would. If that fails, a read-write open recovers the
+  file (SQLite), and the test continues with `quick_check`, `compare` and W1 parity against the copy
+  from before.
+- **Bug found and fixed (phase V1/V2 code)**: `applyOptions` (`index/sqlite-schema.ts`) spread the
+  options over the defaults, so `undefined` values replaced them. The CLI passes every flag, given or
+  not, so every SQLite index built by `index-cli` had a rollback journal, 4 KiB pages and the default
+  cache instead of WAL, 8 KiB and 256 MiB. The tests that open builders directly were not affected.
+  Size and speed figures taken with the CLI before this fix are therefore for that configuration.
+- **Finding (crash safety and readers)**: in rollback-journal mode, a file left with a hot journal by
+  `kill -9` cannot be opened read-only (`SQLITE_READONLY_ROLLBACK`, 776) until a read-write
+  connection rolls it back. The server's reader opens read-only, so it would fail after a builder
+  crash. In WAL mode (the default, now actually used), a fresh read-only connection opens a killed
+  file and sees the state before the add, also with several MB of uncommitted frames in the WAL.
+  Keep WAL for production indexes.

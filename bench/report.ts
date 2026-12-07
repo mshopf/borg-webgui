@@ -370,6 +370,7 @@ export async function buildReport (dir: string, options: { title?: string } = {}
         const rows: string[][] = [];
         for (const r of server ?? []) {
             if (r.skipped === true) { rows.push ([str (r.space), str (r.format), '', 'skipped: ' + str (r.reason), '', '', '']); continue; }
+            if (r.error !== undefined) { rows.push ([str (r.space), str (r.format), '', 'error: ' + str (r.error), '', '', '']); continue; }
             const workflows = obj (obj (r.summary).workflows);
             const latency = (type: string) => {
                 const values: Distribution[] = [];

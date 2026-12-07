@@ -351,7 +351,14 @@ class SpaceRun {
         }
         const next = fs.readdirSync (this.listings).filter (name => /^S\d-\d{4}-\d\d-\d\d-\d{6}\.json$/.test (name)).sort ()[0];
         const k = next === undefined ? null : archiveNumber (next);
-        if (stages.includes (6) && !this.h.done (this.key (6))) { await this.stage6 (); this.h.mark (this.key (6)); }
+        if (stages.includes (6) && !this.h.done (this.key (6))) {
+            try { await this.stage6 (); }
+            catch (error) {
+                this.h.record ('server', { stage: 6, space: this.space, error: error instanceof Error ? error.message : String (error) });
+                this.h.log (`${this.space} stage 6 failed: ${error instanceof Error ? error.message : String (error)}`);
+            }
+            this.h.mark (this.key (6));
+        }
         if (k === null) { this.h.log (`${this.space}: no listing left for stages 5 and 7`); return; }
         if (stages.includes (5) && !this.h.done (this.key (5))) { await this.stage5 (k); this.h.mark (this.key (5)); }
         if (stages.includes (7) && !this.h.done (this.key (7))) { await this.stage7 (k); this.h.mark (this.key (7)); }
