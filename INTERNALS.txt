@@ -124,7 +124,8 @@ reads are serialized because its cursor/cache are mutable.
 
 ## Restore index modules (index/, index-cli.ts)
 
-Experimental, for VALIDATE_SQLITE_FOR_INDEX.md; production still uses tree.js and the bOt reader directly.
+Experimental, for VALIDATE_SQLITE_FOR_INDEX.md. The server reads every restore index through IndexReader
+(trees.ts: bOt always, SQLite in shadow mode; tree.js still writes bOt, index-cli.js the SQLite index).
 
 index/types.ts        IndexReader / IndexBuilder interfaces and the parity contract with bOt (doc comment)
 index/listing.ts      listing input: borg list --json-lines, NAME.json[.gz|.zst], NAME.changes.json[.gz|.zst]
@@ -135,6 +136,7 @@ index/sqlite-*.ts     SQLite schemas (sqlite-schema), row access per schema (sql
 index/history.ts      presence runs and version starts over stable ordinals, positional a arrays, V2 hist encoding
 index/convert.ts      bOt file -> SQLite index without Borg
 index/sync.ts         tree.js /REGEX semantics for any builder; compare.ts parity walk; open.ts format detection
+index/revision.ts     archive-table revision (X-Index-Revision of bOt; other formats' API revision is derived from it)
 
 SQLite files: tables meta (format, version, schema, root_pending, unknown_metadata) and archive (ordinal never
 reused, live flag; archive numbers are positions among live ordinals). Schema v1 (sq1): entry, presence

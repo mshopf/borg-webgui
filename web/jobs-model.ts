@@ -143,7 +143,7 @@ export function restoreTarget (job: Job): string | undefined {
 }
 
 const stageNames: Record<string, string> = { connect: 'Connect to source', 'before-hook': 'Before hook', create: 'Create archive', 'after-hook': 'After hook',
-    prune: 'Prune', compact: 'Compact', index: 'Update restore index', initialize: 'Initialize repository', check: 'Check repository' };
+    prune: 'Prune', compact: 'Compact', index: 'Update restore index', 'index-sqlite': 'Update SQLite index (shadow)', initialize: 'Initialize repository', check: 'Check repository' };
 export interface StageView { label: string; state: 'done' | 'warn' | 'fail' | 'now' | 'stopped'; took?: string }
 export function stages (job: Job, now: number = Date.now ()): StageView[] {
     return (job.stages ?? []).map ((stage: JobStage) => {

@@ -53,6 +53,19 @@ export const restoreParamsSchema = z.strictObject ({
     archive: z.string (), list: z.array (z.string ()).min (1), short: z.string (), directory: z.string ()
 });
 export type RestoreParams = z.infer<typeof restoreParamsSchema>;
+/**
+ * Cost of updating one restore-index format in a run with the SQLite index in shadow mode: wall time of
+ * the index processes, the bytes they wrote to storage (`/proc/PID/io` write_bytes; null where unknown),
+ * and the file size afterwards (SQLite: with its WAL).
+ */
+export const indexCostSchema = z.strictObject ({
+    ms: count, writeBytes: count.nullable (), fileSize: count.nullable (),
+    /** SQLite: rebuilt by converting the bOt file (new, foreign or out of step), or the archives its sync added and removed. */
+    converted: z.boolean ().optional (), added: count.optional (), removed: count.optional (),
+    /** Why the update failed: bOt fails the run, SQLite only warns. */
+    error: z.string ().optional ()
+});
+export type IndexCost = z.infer<typeof indexCostSchema>;
 /** What a job did beyond its statistics. */
 export const jobDetailsSchema = z.strictObject ({
     /** Checks: whether the data was verified. */
@@ -64,7 +77,9 @@ export const jobDetailsSchema = z.strictObject ({
     /** Restores: when the cleanup handled their folder (removed it, or found it gone). */
     cleanedAt: z.string ().optional (),
     /** Cleanups: the restore folders removed, and how many were already gone. */
-    removed: z.array (z.string ()).optional (), missing: count.optional ()
+    removed: z.array (z.string ()).optional (), missing: count.optional (),
+    /** Backups and index refreshes with the SQLite index in shadow mode: the cost of each index format. */
+    index: z.strictObject ({ bot: indexCostSchema.optional (), sqlite: indexCostSchema.optional () }).optional ()
 });
 export type JobDetails = z.infer<typeof jobDetailsSchema>;
 /** Runtime facts about a repository, bound to its location: size from `borg create --json` and the last check. */

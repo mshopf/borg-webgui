@@ -5,6 +5,7 @@ import { destinationPlans } from './destinations';
 import { destinationHealth, staleHours } from './health';
 import { permits } from './management-schema';
 import type { AccessControl } from './access-control';
+import type { BrowseTiming } from './http/browse';
 import type { Maintenance } from './maintenance';
 import type { ManagementStore } from './management-store';
 import type { Job, StateStore } from './state-store';
@@ -17,13 +18,15 @@ export interface MetricsDependencies {
     state: StateStore;
     store: ManagementStore;
     clock?: () => Date;
+    /** Browse requests per restore-index reader. */
+    browse?: BrowseTiming;
 }
 type Labels = Record<string, string>;
 
 /** Prometheus text format, version 0.0.4: families with HELP and TYPE, then their samples. */
 class Exposition {
-    private families = new Map<string, { help: string; samples: string[] }> ();
-    family (name: string, help: string): void { this.families.set (name, { help, samples: [] }); }
+    private families = new Map<string, { help: string; type: 'gauge' | 'counter'; samples: string[] }> ();
+    family (name: string, help: string, type: 'gauge' | 'counter' = 'gauge'): void { this.families.set (name, { help, type, samples: [] }); }
     sample (name: string, labels: Labels, value: number | undefined): void {
         if (value === undefined || !Number.isFinite (value)) return;
         const escape = (text: string) => text.replaceAll ('\\', '\\\\').replaceAll ('"', '\\"').replaceAll ('\n', '\\n');
@@ -31,7 +34,7 @@ class Exposition {
         this.families.get (name)?.samples.push (name + (pairs.length ? '{' + pairs.join (',') + '}' : '') + ' ' + String (value));
     }
     text (): string {
-        return [...this.families].map (([name, family]) => '# HELP ' + name + ' ' + family.help + '\n# TYPE ' + name + ' gauge\n' + family.samples.map (line => line + '\n').join ('')).join ('');
+        return [...this.families].map (([name, family]) => '# HELP ' + name + ' ' + family.help + '\n# TYPE ' + name + ' ' + family.type + '\n' + family.samples.map (line => line + '\n').join ('')).join ('');
     }
 }
 const seconds = (iso: string | undefined) => iso === undefined ? undefined : Date.parse (iso) / 1000;
@@ -43,7 +46,7 @@ const digest = (value: string) => createHash ('sha256').update (value).digest ()
  * `GET /metrics`, when enabled in the settings: a bearer token (`etc/secrets/metrics-token`) or a login.
  * The token and administrators get everything; other users the destinations of sources they may operate.
  */
-export function metricsRoutes ({ access, config, maintenance, state, store, clock = () => new Date () }: MetricsDependencies): express.Router {
+export function metricsRoutes ({ access, config, maintenance, state, store, clock = () => new Date (), browse }: MetricsDependencies): express.Router {
     const router = express.Router ();
     const byToken = new WeakSet<express.Request> ();
     router.get ('/metrics', (req, res, next) => {
@@ -102,6 +105,17 @@ export function metricsRoutes ({ access, config, maintenance, state, store, cloc
                 metrics.sample (repository + 'free_bytes', labels, space?.freeBytes);
                 metrics.sample (repository + 'last_check_timestamp_seconds', labels, seconds (status.lastCheckAt));
                 metrics.sample (repository + 'last_check_result', labels, status.lastCheckResult === undefined ? undefined : status.lastCheckResult === 'ok' ? 0 : 2);
+            }
+            // Restore browsing per index reader (bOt, SQLite) and view (files first, one backup), since the start.
+            const timing = 'borg_webgui_browse_';
+            metrics.family (timing + 'requests_total', 'Restore browse requests that read an index.', 'counter');
+            metrics.family (timing + 'seconds_total', 'Time spent answering them.', 'counter');
+            metrics.family (timing + 'max_seconds', 'Longest of them.');
+            for (const sample of browse?.samples () ?? []) {
+                const labels = { index: sample.format, view: sample.view };
+                metrics.sample (timing + 'requests_total', labels, sample.count);
+                metrics.sample (timing + 'seconds_total', labels, sample.seconds);
+                metrics.sample (timing + 'max_seconds', labels, sample.max);
             }
         }
         const active = state.activeJobs ([...SERVICE_KINDS, 'restore', 'download']);

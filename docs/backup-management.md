@@ -34,6 +34,7 @@ The primary files, relative to the server's working directory, are:
 | `log/backups/JOB_ID.log` | Readable Borg/SSH output (one progress summary a minute) and JSON statistics, with the passphrase redacted |
 | `log/HANDLE.log` | Output of a restore request (`borg extract --list`) |
 | `data/managed/ID-data-tree.bin` | Restore index of a destination (`TREE.repository.json` binds it to its repository) |
+| `data/managed/ID-data-tree.sqlite` | SQLite restore index of a destination in [shadow mode](#sqlite-restore-index-shadow-mode), with its `-wal`/`-shm` files and its own `.repository.json` |
 
 `var/state.db` is written in WAL mode; `state.db-wal` and `state.db-shm` belong to
 it and must be kept (or backed up) together with it. Stop the server before
@@ -181,7 +182,9 @@ A backup run:
    maintenance time on Sundays instead).
 6. Refresh the binary restore tree through `tree.js -c -a`; newly indexed backups
    appear in both restore views. Index failure makes the run fail even if the
-   archive itself was created successfully. Logs distinguish these stages.
+   archive itself was created successfully. Logs distinguish these stages. In
+   [shadow mode](#sqlite-restore-index-shadow-mode) the SQLite index follows; its
+   failure is only a warning.
 
 Local mode reads the filesystem on the server, or a filesystem already mounted
 there. A repository's SSH host key must already be trusted by the service account.
@@ -228,6 +231,42 @@ like the index stage of a backup; there is no create, prune or compact, and the
 destination has no retention or compression. A destination with `index: false` keeps
 no index and never runs. `indexFile` keeps a migrated legacy tree where it is; it must
 be named `DESTINATION-data-tree.bin`.
+
+### SQLite restore index (shadow mode)
+
+For the evaluation in [VALIDATE_SQLITE_FOR_INDEX.md](../VALIDATE_SQLITE_FOR_INDEX.md) a
+destination can keep an SQLite index next to its bOt file. Both fields are set in
+`management.json` or through the API; the destination form only shows them.
+
+| Field | Values | Absent |
+| --- | --- | --- |
+| `indexFormats` | `["bot"]`, or `["bot", "sqlite"]` (shadow mode) | `["bot"]` |
+| `servedIndex` | `"bot"`, or `"sqlite"` (needs `sqlite` in `indexFormats`) | `"bot"` |
+
+In shadow mode the index stage refreshes bOt exactly as before (its failure fails the
+run), then the SQLite index `ID-data-tree.sqlite` in a stage of its own, `index-sqlite`.
+If its archives were bOt's before the refresh, `index-cli sync` removes and adds the same
+archives (one transaction each, with a shared repository lock); otherwise (new, built
+from another repository, unreadable, or behind after a failure) it is rebuilt by
+converting the fresh bOt file, which takes no Borg access. An SQLite failure is logged
+and ends the stage with exit code 1, a warning in **Jobs**; the run's result stays
+bOt's. The stage counts towards the run's timeout, which matters for the first
+conversion of a large index.
+
+Such runs record in `details.index` (in `/api/jobs`), for `bot` and for `sqlite`: `ms`
+(wall time of the index processes), `writeBytes` (their storage writes, `write_bytes` of
+`/proc/PID/io`; null where unknown), `fileSize` (SQLite with its WAL), for SQLite
+`converted` or the `added` and `removed` archive counts, and `error`.
+
+`servedIndex: "sqlite"` lets every restore view read the SQLite index (bOt while it is not
+open). The answers are the same; only pages of one backup are ordered by name instead
+of first appearance. Administrators can compare both indexes with `?index=bot|sqlite`
+([api.md](api.md#browsing-and-restoring)). Every listing request logs its index and
+duration (`* api/data DESTINATION PATH sqlite 0.8 ms`); `/metrics` counts them per
+index. SQLite reads block the server while they run: a directory with 200 000 entries
+takes about 1.2 s with all versions and 0.4 s for a backup that holds only a few of them
+(bOt: 1.6 s and 4 ms, without blocking other work). Turning shadow mode off keeps the
+SQLite files; delete `ID-data-tree.sqlite*` to remove them or to force a rebuild.
 
 ### Repository identity
 
@@ -412,7 +451,8 @@ and saved to the job every 30 seconds (also when no newer sample follows). Lock 
 Each run records its `stages` (`{ name, startedAt, finishedAt, exitCode }`):
 `connect` (pull mode, until the source host's Borg reaches the repository or starts
 the before hook), `before-hook`, `create`, `after-hook`, `prune`, `compact`, `index`,
-`initialize` or `check`; an index refresh of an external source has only `index`.
+`index-sqlite` ([shadow mode](#sqlite-restore-index-shadow-mode)), `initialize` or
+`check`; an index refresh of an external source has only `index` (and `index-sqlite`).
 **Jobs** shows a running backup's progress bar, numbers and current path, the stages
 with their durations once it has finished, and the log followed live with a Warnings
 tab; the overview shows the percentage.

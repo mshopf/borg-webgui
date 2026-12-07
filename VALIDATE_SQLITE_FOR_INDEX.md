@@ -778,3 +778,85 @@ decisions the plan left open:
   same tree.
 - **`.json.gz`/`.json.zst`** listings are read by `tree.js` through the input adapter of §4.4 (phase V1);
   the generator tests still feed `tree.js` plain `.json`.
+
+### V5 notes (server integration)
+
+§4.7 adapted to configuration version 2 (legacy `server.json` trees no longer exist; their
+external sources are ordinary destinations). Operator documentation:
+`docs/backup-management.md#sqlite-restore-index-shadow-mode`.
+
+- **Configuration**: destination fields `indexFormats` (`["bot"]` or `["bot", "sqlite"]`, any
+  order, `bot` required) and `servedIndex` (`"bot"` | `"sqlite"`), both **optional**: absent means
+  the default, so existing documents, API responses and plans stay byte for byte as they were and
+  nothing needs migrating. `servedIndex: "sqlite"` without `sqlite` in `indexFormats` is rejected
+  by `managementSchema` (400 from the API). Changes are source saves: new source revision and the
+  usual `source.save` audit entry. The destination form shows a read-only hint and keeps the fields.
+- **Files**: `ID-data-tree.sqlite` next to `treeFile` (`sqliteFile` in `backup-index.ts`), schema
+  v2, bound by its own sidecar `ID-data-tree.sqlite.repository.json` (same format as bOt's).
+- **Reader switch** (`trees.ts`): one `TreeIndex` per destination with a `BotReader` (the old
+  `TreeEntry`, still serialized with `withTree` on it, reloaded by the unchanged file watcher;
+  `max_cache_entries` is read per call as before, `BotReader` now accepts a function) and, when
+  configured and bound, a `SqliteReader`. `served` is the configured reader, or bOt while the SQLite
+  index is not open (logged). SQLite needs no watcher: commits show through `data_version`; a
+  rebuilt file (new inode) is reopened by `RestoreTrees.sync`, which the index stage calls.
+  `indexRevision` moved to `index/revision.ts` (re-exported by `trees.ts`), so that the readers do
+  not import the server's modules (that would have been an import cycle).
+- **API**: the cursor is a string `[A-Za-z0-9_-]{1,512}`; absent or `0` is every reader's first
+  page. bOt cursors stay decimal positions (now at most 15 digits instead of `MAX_SAFE_INTEGER`;
+  larger positions cannot exist in bOt), SQLite cursors get an `s` prefix at the API layer, so a
+  cursor of one reader is a 400 at the other instead of a wrong page. `next` is a JSON string for
+  both (old clients pass it through `String()` anyway). The revision header of bOt is unchanged;
+  SQLite's is `sha256("sqlite:" + revision)`, so switching the served reader is a 409 for clients
+  that send `revision` (the web client always does). The reader's own revision is passed to
+  every call, so an archive table that changes between the check and the read is a 409 as well.
+  `?index=bot|sqlite` works on `/api/archives` and `/api/data` (403 for non-administrators, 404
+  when that reader is not open); the archive list still ignores other parameters. The web client
+  sends `0` for the first page (unchanged URLs) and echoes `next` as an opaque string.
+- **Timing**: the one log line per browse request moved to the end of the request and carries
+  the reader and the duration (`* api/data DEST PATH sqlite 0.8 ms`). `/metrics` (token and
+  administrators) has `borg_webgui_browse_requests_total`, `…_seconds_total` (counters, a new
+  type in the exposition) and `…_max_seconds` per `index` and `view` (`files`, `backup`).
+- **Shadow mode in the index stage**: bOt runs exactly as before, only wrapped in
+  `index/run-metered.js` (shadow mode only) for its `write_bytes`. The SQLite index is then
+  updated by `index-cli.js` child processes (no event-loop blocking in the server, separate
+  `/proc` counters): **incrementally** (`sync`, shared repository lock, waiting in
+  `RepositoryLocks` like bOt but without the retry loop for outside locks) only if its archive
+  table equaled bOt's *before* tree.js ran — then both apply the same removals and additions in
+  the same order and stay equal, including `C`/`S`, which depend on the order of operations;
+  **otherwise** (missing, foreign, unreadable, or out of step after any failure) it is rebuilt by
+  `convert` from the fresh bOt file into a temporary file in the same directory, which replaces
+  the old file after its sidecar was removed and its `-wal`/`-shm` were deleted. Deviation from
+  the brief: no `sync` after `convert`, because the conversion already holds bOt's archive set and
+  a sync could only make it differ from bOt (an archive created in between); the next run syncs.
+- **Warnings**: an SQLite failure (including a missed lock deadline or a cancellation during
+  its stage) is logged (`Warning: the SQLite restore index (shadow mode) was not updated: …`)
+  and ends the `index-sqlite` stage with exit code 1 (shown as a warning stage); the run keeps
+  bOt's exit code, state and message, so health, notifications and metrics are unaffected. The
+  SQLite stage counts towards the run's timeout; a timeout during it still marks the run as
+  timed out (bOt is already current then). The first conversion of a large index needs time.
+- **Run statistics**: `details.index.{bot,sqlite}` of the job (shadow mode only):
+  `ms` (wall time of the index processes, measured by the engine, without waiting for locks),
+  `writeBytes` (`write_bytes` of the index process: tree.js, or index-cli including SQLite's WAL
+  and checkpoint writes; children such as `borg list` are not counted), `fileSize` (SQLite with
+  its WAL), for SQLite `converted` or `added`/`removed`, and `error`.
+- **Measured** (this machine, XFS on NVMe, warm cache; `scratchpad` script, not a test): one
+  directory with 200 000 maildir-like files in 3 archives (the third holds only 10 of them):
+
+  | Request | bOt | SQLite (inline) |
+  | --- | --- | --- |
+  | files first, the 200 000-entry directory | 1575 ms | 1236 ms |
+  | files first, its parent (root) | 769 ms | < 0.1 ms |
+  | backup-first page 1 (200 children) | 7.1 ms | 0.8 ms |
+  | all 1000 pages of one archive | 5.7 s | 0.86 s |
+  | backup-first page 1, archive with 10 of 200 000 present | 3.6 ms | 441 ms |
+
+  bOt reads are asynchronous (other requests proceed, those of the same tree wait); SQLite
+  blocks the event loop for the whole call. Ordinary directories take well under a
+  millisecond, but wide directories block for 0.4–1.2 s. **No worker thread yet**: before
+  serving SQLite for maildir-like trees, move `filesFirst` of directories above a size threshold
+  and sparse backup-first pages (the §4.6 weak spot) to a worker, or add the per-directory
+  presence table of §4.6. Index stage on the same listings (half the files change per archive,
+  archive 3 drops 99.995 %): first run bOt build 4.3 s / 33.6 MB written vs. SQLite convert
+  2.7 s / 15.4 MB; adding archive 3: bOt 2.6 s / 16.9 MB vs. SQLite sync 7.2 s / 49.4 MB;
+  removing archive 1: bOt 2.9 s / 16.7 MB vs. SQLite 7.2 s / 49.4 MB; files 16.9 MB (bOt) and
+  15.3 MB (SQLite). These change sets are extreme; realistic ones are the subject of V6/V7.

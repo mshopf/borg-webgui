@@ -412,6 +412,9 @@ function DestinationEditor ({ destination, source, config, saved, nextRun, onCha
                 <label class="hint">Stop after <NumberInput label="Timeout in minutes" value={destination.timeoutMinutes} min={1} max={10080} width={72}
                     onChange={timeoutMinutes => { onChange (item => ({ ...item, timeoutMinutes })); }} /> min</label>
                 <Check checked={destination.index} onChange={index => { onChange (item => ({ ...item, index })); }}>Keep a restore index</Check>
+                {destination.index && destination.indexFormats?.includes ('sqlite') && (
+                    <span class="hint" title="indexFormats in management.json">{destination.servedIndex === 'sqlite' ? 'serves SQLite, keeps bOt' : '+ SQLite shadow index'}</span>
+                )}
             </div>
             {managed && <>
                 <span>Also exclude</span>

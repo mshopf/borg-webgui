@@ -8,10 +8,11 @@ import { once } from 'node:events';
 import { DEFAULT_RETENTION } from './management-schema';
 import type { Hook } from './management-schema';
 import type { DestinationPlan, RepositoryPlan } from './destinations';
+import { indexFormatsOf } from './destinations';
 import { removeRestoreFolders } from './restore-cleanup';
 import type { CleanupPlan } from './restore-cleanup';
 import { backupStatisticsSchema } from './state-store';
-import type { BackupStatistics } from './state-store';
+import type { BackupStatistics, IndexCost } from './state-store';
 import type { ExecutionContext, RunRef, StageName } from './backup-runtime';
 import { BackupLog, BORG_TERMINATION_GRACE_MS, OutputTail, command, credentialEnvironment, privateRunDirectory, shellQuote, sleep, terminate } from './backup-process';
 import { RepositoryLocks, describeHolders, externalLockHolder, isLockTimeout } from './repository-lock';
@@ -19,12 +20,50 @@ import { BorgLogFormatter } from './borg-log';
 import type { StageMarker } from './borg-log';
 import type { LockMode } from './repository-lock';
 import { effectiveExclusions } from './exclusion-templates';
-import { treeFile, indexMatchesRepository, recordIndexRepository } from './backup-index';
+import { treeFile, indexMatchesRepository, recordIndexRepository, forgetIndexRepository, sqliteFile } from './backup-index';
+import { openTreeEntry } from './index/bot-reader';
+import { SqliteReader } from './index/sqlite-reader';
+import type { ResourceMetrics } from './index/types';
 export { treeFile } from './backup-index';
 
 // This suffix works as both a Borg glob and a JavaScript regular expression.
 const digit = '[0-9]';
 const archiveSuffix = digit.repeat (4) + '-' + digit.repeat (2) + '-' + digit.repeat (2) + '-' + digit.repeat (6);
+
+/** Runs tree.js and writes its resource use to a file (shadow mode measures bOt with it). */
+const METERED = path.resolve (__dirname, 'index/run-metered.js');
+/** The restore-index CLI: converts and syncs the SQLite index in shadow mode. */
+const INDEX_CLI = path.resolve (__dirname, 'index-cli.js');
+
+/** Both index files can be read and have the same archive table. */
+async function sameArchives (botFile: string, sqlite: string): Promise<boolean> {
+    try {
+        const entry = await openTreeEntry (botFile);
+        let archives: (string | null)[];
+        try { archives = entry.archives; } finally { await entry.db.close (); }
+        const reader = SqliteReader.open (sqlite);
+        try { return JSON.stringify (reader.archives ()) === JSON.stringify (archives); } finally { await reader.close (); }
+    } catch { return false; }
+}
+/** Size of an index file plus its companions (SQLite: `-wal`); null when the file does not exist. */
+async function indexSize (file: string, companions: readonly string[] = []): Promise<number | null> {
+    let size: number;
+    try {
+        const stat = await fs.stat (file);
+        if (!stat.isFile ()) return null;
+        size = stat.size;
+    } catch { return null; }
+    for (const suffix of companions) {
+        try { size += (await fs.stat (file + suffix)).size; } catch { /* none */ }
+    }
+    return size;
+}
+/** What the index CLI prints with `--metrics` (only the fields used here). */
+interface IndexCliResult { added?: unknown; removed?: unknown; metrics?: { self?: Partial<ResourceMetrics> } }
+function writtenBytes (usage: Partial<ResourceMetrics> | undefined): number | null {
+    const bytes = usage?.writeBytes;
+    return typeof bytes === 'number' && Number.isSafeInteger (bytes) && bytes >= 0 ? bytes : null;
+}
 
 /** Seconds Borg itself waits for a lock held outside this server (our own jobs wait in RepositoryLocks). */
 export const DEFAULT_LOCK_WAIT_SECONDS = 600;
@@ -340,25 +379,121 @@ export function createBackupExecutor (onIndexed: (plan: DestinationPlan) => Prom
                 await sleep (delay, signal);
             }
         };
-        /** Rebuilds or extends the restore index from `borg list`; a repository change starts a new index file. */
+        /** Runs the index CLI with `--metrics` inside the current stage of the log; returns its exit code, result and wall time. */
+        const indexCli = async (label: string, args: string[], extraEnv: NodeJS.ProcessEnv = {}) => {
+            const chunks: Buffer[] = [];
+            let bytes = 0;
+            const start = performance.now ();
+            const outcome = await stage (label, process.execPath, [INDEX_CLI, ...args, '--metrics'], { extraEnv, onStdout: chunk => {
+                bytes += chunk.length;
+                if (bytes <= 1024 * 1024) chunks.push (chunk);
+            } });
+            const ms = performance.now () - start;
+            let result: IndexCliResult | undefined;
+            try { if (outcome.code === 0) result = JSON.parse (Buffer.concat (chunks).toString ('utf8')) as IndexCliResult; } catch { /* checked by the caller */ }
+            return { code: outcome.code, result, ms };
+        };
+        /**
+         * Shadow mode, after bOt was refreshed: the SQLite index follows it. From the same archive table
+         * (`inStep`) it is synced with the repository like tree.js does (one transaction per archive);
+         * otherwise (new, foreign, unreadable, or behind after a failure) it is converted from the fresh bOt
+         * file, which yields exactly bOt's state. Failures are logged and recorded as a warning stage; they
+         * never change the result of the run.
+         */
+        const refreshSqlite = async (destination: DestinationPlan, botFile: string, match: string, inStep: boolean): Promise<void> => {
+            const file = sqliteFile (destination);
+            const cost: IndexCost = { ms: 0, writeBytes: null, fileSize: null };
+            let temporary: string | undefined;
+            let exitCode = 0;
+            mark ('index-sqlite');
+            try {
+                if (!inStep || !await indexMatchesRepository (destination, file)) {
+                    // Unbound first: nobody opens the old file while the new one is built next to it.
+                    await forgetIndexRepository (file);
+                    temporary = await fs.mkdtemp (path.join (path.dirname (file), '.rebuild-sqlite-'));
+                    const target = path.join (temporary, path.basename (file));
+                    const converted = await indexCli ('Convert restore index to SQLite', ['convert', '--from-index', botFile, '--index', target]);
+                    cost.ms = Math.round (converted.ms);
+                    if (converted.code !== 0) throw Error ('converting the bOt file failed with exit code ' + String (converted.code));
+                    cost.writeBytes = writtenBytes (converted.result?.metrics?.self);
+                    for (const suffix of ['', '-wal', '-shm']) await fs.rm (file + suffix, { force: true });
+                    await fs.rename (target, file);
+                    cost.converted = true;
+                } else {
+                    let synced: Awaited<ReturnType<typeof indexCli>> | undefined;
+                    // `borg list` only needs a shared lock, as for bOt.
+                    const code = await withRepository ('shared', 'refresh SQLite index', async () => {
+                        synced = await indexCli ('SQLite index', ['sync', '--format', 'sqlite', '--index', file, '--match', match, '--lock-wait', String (borgLockWait ())],
+                            { BORG_WEBGUI_INDEX_REPO: repository.location });
+                        // A shadow index does not wait for an outside lock once more.
+                        return { code: synced.code, output: '', lockTimeout: false };
+                    });
+                    cost.ms = Math.round (synced?.ms ?? 0);
+                    if (code !== 0) throw Error ('the SQLite sync failed with exit code ' + String (code));
+                    const result = synced?.result;
+                    cost.writeBytes = writtenBytes (result?.metrics?.self);
+                    if (Array.isArray (result?.added)) cost.added = result.added.length;
+                    if (Array.isArray (result?.removed)) cost.removed = result.removed.length;
+                }
+                await recordIndexRepository (destination, file);
+            } catch (error) {
+                exitCode = 1;
+                cost.error = error instanceof Error ? error.message : 'unknown error';
+                log.write ('Warning: the SQLite restore index (shadow mode) was not updated: ' + cost.error + '\n');
+            } finally {
+                if (temporary) await fs.rm (temporary, { recursive: true, force: true });
+                mark ('index-sqlite', exitCode);
+            }
+            cost.fileSize = await indexSize (file, ['-wal']);
+            context.indexCost?.('sqlite', cost);
+        };
+        /**
+         * Rebuilds or extends the restore index from `borg list`; a repository change starts a new index file.
+         * With the SQLite index in shadow mode, tree.js runs metered and the SQLite index follows bOt.
+         */
         const refreshIndex = async (destination: DestinationPlan): Promise<number> => {
             const file = treeFile (destination);
             await fs.mkdir (path.dirname (file), { recursive: true, mode: 0o700 });
             const filter = destination.id.replace (/[.*+?^${}()|[\]\\]/g, '\\$&');
+            const match = '^' + filter + '-' + archiveSuffix + '$';
             const reusable = await indexMatchesRepository (destination);
+            const shadow = indexFormatsOf (destination).includes ('sqlite');
+            // Read before tree.js changes bOt: may the SQLite index follow incrementally?
+            const inStep = shadow && reusable && await sameArchives (file, sqliteFile (destination));
             const directory = reusable ? path.dirname (file) : await fs.mkdtemp (path.join (path.dirname (file), '.rebuild-'));
             const target = path.join (directory, path.basename (file));
+            const metrics = shadow ? await privateRunDirectory (run.id) : undefined;
+            const tree = [path.resolve (__dirname, '../tree.js'), '-c', '-a', target, '/' + match];
+            let code: number;
             try {
+                let ms = 0;
                 // `borg list` only needs a shared lock: restores of this repository may run meanwhile.
-                const code = await withRepository ('shared', 'refresh restore index', () => stage ('Tree index', process.execPath,
-                    [path.resolve (__dirname, '../tree.js'), '-c', '-a', target, '/^' + filter + '-' + archiveSuffix + '$'],
-                    { name: 'index', extraEnv: { BORG_WEBGUI_INDEX_REPO: repository.location, BORG_WEBGUI_LOCK_WAIT: String (borgLockWait ()) } }));
+                code = await withRepository ('shared', 'refresh restore index', async () => {
+                    const start = performance.now ();
+                    try {
+                        return await stage ('Tree index', process.execPath, metrics ? [METERED, path.join (metrics, 'tree.json'), ...tree] : tree,
+                            { name: 'index', extraEnv: { BORG_WEBGUI_INDEX_REPO: repository.location, BORG_WEBGUI_LOCK_WAIT: String (borgLockWait ()) } });
+                    } finally { ms = performance.now () - start; }
+                });
                 if (code === 0) {
                     if (!reusable) await fs.rename (target, file);
                     await recordIndexRepository (destination); await onIndexed (destination);
                 }
-                return code;
-            } finally { if (!reusable) await fs.rm (directory, { recursive: true, force: true }); }
+                if (metrics) {
+                    let usage: Partial<ResourceMetrics> | undefined;
+                    try { usage = JSON.parse (await fs.readFile (path.join (metrics, 'tree.json'), 'utf8')) as Partial<ResourceMetrics>; } catch { /* killed */ }
+                    context.indexCost?.('bot', { ms: Math.round (ms), writeBytes: writtenBytes (usage), fileSize: await indexSize (file),
+                        ...code === 0 ? {} : { error: 'tree.js failed with exit code ' + String (code) } });
+                }
+            } finally {
+                if (!reusable) await fs.rm (directory, { recursive: true, force: true });
+                if (metrics) await fs.rm (metrics, { recursive: true, force: true });
+            }
+            if (code === 0 && shadow) {
+                await refreshSqlite (destination, file, match, inStep);
+                await onIndexed (destination);
+            }
+            return code;
         };
         try {
             if (plan.kind === 'initialize') {
