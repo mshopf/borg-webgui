@@ -14,7 +14,7 @@ import argon2 from 'argon2';
 import { openTreeEntry } from '../index/bot-reader';
 import { seededRandom } from '../index/compare';
 import { archiveNameFromListing } from '../index/listing';
-import { recordIndexRepository } from '../backup-index';
+import { recordIndexRepository, sqliteFile } from '../backup-index';
 import { destinationPlans } from '../destinations';
 import { ManagementStore } from '../management-store';
 import { runGenerator, type ArchiveReport } from './mockgen';
@@ -37,8 +37,6 @@ export const FORMAT_IDS: readonly FormatId[] = ['bot', 'sq1', 'sq2', 'sq2d'];
 const FORMAT_ARGS: Record<FormatId, string[]> = {
     bot: ['--format', 'bot'], sq1: ['--format', 'sqlite', '--schema', 'v1'], sq2: ['--format', 'sqlite', '--schema', 'v2'], sq2d: ['--format', 'sqlite', '--schema', 'v2']
 };
-/** Formats the server of this checkout can serve (stage 6); the others are recorded as skipped. */
-const SERVER_FORMATS: readonly FormatId[] = ['bot'];
 
 export type CompareMode = 'all' | 'dirs' | 'sample';
 const COMPARE_ARGS: Record<CompareMode, string[]> = {
@@ -490,20 +488,47 @@ class SpaceRun {
         }
     }
 
+    /**
+     * The index files the server of stage 6 opens for a format. bot: the bot index itself. SQLite formats: the
+     * shadow-mode layout (`SPACE-data-tree.bin` with `SPACE-data-tree.sqlite` next to it) in `cwd/index`, as
+     * hard links (copies across file systems) after the SQLite file's WAL has been checkpointed into it.
+     */
+    private serverIndex (f: FormatId, cwd: string): string {
+        if (f === 'bot') return this.file ('bot');
+        const source = this.file (f);
+        if (!fs.existsSync (this.file ('bot'))) throw Error ('the server needs the bot index next to the SQLite index: run with bot in --formats');
+        const db = new DatabaseSync (source);
+        try { db.exec ('PRAGMA wal_checkpoint(TRUNCATE)'); } finally { db.close (); }
+        if ((fileSize (source + '-wal') ?? 0) > 0) throw Error ('the WAL of ' + source + ' could not be checkpointed');
+        const dir = path.join (cwd, 'index');
+        fs.mkdirSync (dir, { recursive: true, mode: 0o700 });
+        const bot = path.join (dir, this.space + '-data-tree.bin');
+        const link = (from: string, to: string) => {
+            try { fs.linkSync (from, to); }
+            catch (error) {
+                if ((error as NodeJS.ErrnoException).code !== 'EXDEV') throw error;
+                fs.copyFileSync (from, to);
+            }
+        };
+        link (this.file ('bot'), bot);
+        link (source, bot.replace (/\.bin$/, '.sqlite'));
+        return bot;
+    }
+
     /** Stage 6: the real server with its generated configuration per format, select-sim --http with 1/4/16 clients. */
     private async stage6 (): Promise<void> {
         for (const f of this.h.formats) {
-            if (!SERVER_FORMATS.includes (f)) {
-                this.h.record ('server', { stage: 6, space: this.space, format: f, skipped: true, reason: 'the server of this checkout serves bOt files only (phase V5 adds the SQLite reader)' });
-                continue;
-            }
             const cwd = path.join (this.dir, 'server-' + f);
             fs.rmSync (cwd, { recursive: true, force: true });
             fs.mkdirSync (path.join (cwd, 'etc'), { recursive: true, mode: 0o700 });
             const password = randomBytes (18).toString ('base64url');
-            await serverConfiguration (cwd, this.space, this.file (f), password);
+            await serverConfiguration (cwd, this.space, this.serverIndex (f, cwd), password, f !== 'bot');
             const server = await startServer (cwd);
             try {
+                // The server falls back to bOt when it cannot open the SQLite index; that must not count as SQLite.
+                if (f !== 'bot' && !fs.readFileSync (path.join (cwd, 'server.log'), 'utf8').includes ('Opened SQLite index ' + this.space + ':')) {
+                    throw Error ('the server did not open the SQLite index (see ' + path.join (cwd, 'server.log') + ')');
+                }
                 for (const clients of this.h.profile.clients) {
                     const m = await measure ([NODE, SIM, '--http', server.url, '--backup', this.space, '--label', 'http-' + f, '--workflow', 'W1,W4', '--runs', String (this.h.profile.serverRuns),
                         '--concurrency', String (clients), '--seed', String (this.h.seed), '--out', this.h.result (`server-${this.space}-${f}-${String (clients)}.jsonl`)],
@@ -626,19 +651,21 @@ function processRss (pid: number | undefined): number | null {
 }
 
 /** A configuration for `dist/server.js` in `cwd`: one external source whose destination `space` serves `indexFile`, and a browse-only user. */
-async function serverConfiguration (cwd: string, space: string, indexFile: string, password: string): Promise<void> {
+/** A server configuration with one destination; `sqlite`: shadow mode serving the SQLite index next to `indexFile`. */
+async function serverConfiguration (cwd: string, space: string, indexFile: string, password: string, sqlite = false): Promise<void> {
     fs.writeFileSync (path.join (cwd, 'etc', 'server.json'), JSON.stringify ({ httpPort: 0 }) + '\n', { mode: 0o600 });
     const store = await ManagementStore.open (path.join (cwd, 'etc'));
     const passwordHash = await argon2.hash (password);
     await store.update (draft => {
         draft.repositories.push ({ id: 'bench', name: 'Benchmark', location: path.join (cwd, 'no-repository') } as typeof draft.repositories[number]);
         draft.sources.push ({ id: 'bench', name: 'Benchmark', origin: { type: 'external' },
-            destinations: [{ id: space, name: space, repository: 'bench', indexFile }] } as unknown as typeof draft.sources[number]);
+            destinations: [{ id: space, name: space, repository: 'bench', indexFile, ...sqlite ? { indexFormats: ['bot', 'sqlite'], servedIndex: 'sqlite' } : {} }] } as unknown as typeof draft.sources[number]);
         draft.users.push ({ id: 'bench', enabled: true, admin: false, passwordHash, access: { bench: 'browse' } } as unknown as typeof draft.users[number]);
     });
     const plan = destinationPlans (store.snapshot ()).find (item => item.id === space);
     if (!plan) throw Error ('no destination plan for ' + space);
     await recordIndexRepository (plan);
+    if (sqlite) await recordIndexRepository (plan, sqliteFile (plan));
 }
 
 /** Starts `dist/server.js` in `cwd` and waits until it listens and has opened its trees. */

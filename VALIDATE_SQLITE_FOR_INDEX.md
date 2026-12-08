@@ -841,8 +841,9 @@ plan left open:
   it is recorded as skipped.
 - **Stage 6** starts `dist/server.js` with a configuration generated through `ManagementStore`
   (external source, destination = space, `indexFile` = the bOt index, browse user with a random
-  password passed only in the environment). The server of this checkout serves bOt only. The SQLite
-  formats are recorded as skipped until phase V5 lets the server serve them.
+  password passed only in the environment). The reduced runs of V4 served bOt only. Since V5, the
+  SQLite formats run too, each in shadow mode with `servedIndex: sqlite` (bOt and SQLite file
+  hard-linked into the server's directory); a server that falls back to bOt fails the step.
 - **Stage 7** kills the CLI's whole process group, because the bOt CLI runs tree.js as a child
   process that a plain `kill -9` of the CLI would leave running. After the kill it opens the file
   read-only in a fresh process, as a reader would. If that fails, a read-write open recovers the
