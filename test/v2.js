@@ -1,6 +1,6 @@
 // Builds version 2 configurations for tests from the compact version 1 destination shape.
-const { migrateDocument } = require ('../dist/management-migrate');
-const { destinationPlan } = require ('../dist/destinations');
+const { migrateDocument } = require ('../dist/config/management-migrate');
+const { destinationPlan } = require ('../dist/config/destinations');
 
 /** A version 2 document from v1-style backups ({ id, name, mode, repository, sources, sourceId?, ... }). */
 function documentOf (backups = [], credentials = []) {

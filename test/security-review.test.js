@@ -6,7 +6,7 @@ const os = require ('node:os');
 const path = require ('node:path');
 const express = require ('express');
 const { errorHandler } = require ('../dist/http/errors');
-const { extract } = require ('../dist/restore');
+const { extract } = require ('../dist/restore/restore');
 
 /** A temporary working directory with a fake `borg` (a Node script) first in PATH. */
 async function sandbox (t, borg) {
@@ -55,7 +55,7 @@ setTimeout(() => { process.stderr.write(process.env.BORG_PASSPHRASE.slice(5) + '
 });
 
 test ('a secret that cannot be written leaves the document and its revisions unchanged; secrets of interrupted saves are removed on open', async t => {
-    const { ManagementStore } = require ('../dist/management-store');
+    const { ManagementStore } = require ('../dist/config/management-store');
     const dir = await sandbox (t);
     const store = await ManagementStore.open (path.join (dir, 'etc'));
     await store.update ((draft, secrets) => { draft.credentials.push ({ id: 'key', name: 'Key' }); secrets.set ('key', 'first-secret'); });
@@ -86,7 +86,7 @@ test ('a secret that cannot be written leaves the document and its revisions unc
 });
 
 test ('revisions stay monotonic across deleting and recreating an object', async t => {
-    const { ManagementStore, expectRevision } = require ('../dist/management-store');
+    const { ManagementStore, expectRevision } = require ('../dist/config/management-store');
     const dir = await sandbox (t);
     const store = await ManagementStore.open (path.join (dir, 'etc'));
     await store.update (draft => { draft.credentials.push ({ id: 'key', name: 'Key' }); });
@@ -162,11 +162,11 @@ net.createServer().listen('srv/socket', () => { console.log('srv/'); process.exi
 
 test ('a reused restore handle never sees an old log; pruning removes the logs of pruned restores but keeps restores awaiting cleanup', async t => {
     const crypto = require ('node:crypto');
-    const { StateStore } = require ('../dist/state-store');
-    const { RestoreQueue } = require ('../dist/restore');
-    const { RepositoryLocks } = require ('../dist/repository-lock');
-    const { ManagementStore } = require ('../dist/management-store');
-    const { BackupService } = require ('../dist/backup-runtime');
+    const { StateStore } = require ('../dist/state/state-store');
+    const { RestoreQueue } = require ('../dist/restore/restore');
+    const { RepositoryLocks } = require ('../dist/backup/repository-lock');
+    const { ManagementStore } = require ('../dist/config/management-store');
+    const { BackupService } = require ('../dist/backup/backup-runtime');
     const { seed } = require ('./v2');
     const dir = await sandbox (t);
     const state = await StateStore.open (path.join (dir, 'var'));
@@ -213,10 +213,10 @@ test ('a reused restore handle never sees an old log; pruning removes the logs o
 
 test ('/api/status lists only the jobs a "* = browse" user may see', async t => {
     const argon2 = require ('argon2');
-    const { ManagementStore } = require ('../dist/management-store');
-    const { StateStore } = require ('../dist/state-store');
-    const { BackupService } = require ('../dist/backup-runtime');
-    const { AccessControl } = require ('../dist/access-control');
+    const { ManagementStore } = require ('../dist/config/management-store');
+    const { StateStore } = require ('../dist/state/state-store');
+    const { BackupService } = require ('../dist/backup/backup-runtime');
+    const { AccessControl } = require ('../dist/auth/access-control');
     const { statusRoutes } = require ('../dist/http/status');
     const { seed } = require ('./v2');
     const dir = await sandbox (t);

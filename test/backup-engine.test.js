@@ -4,11 +4,11 @@ const fs = require ('node:fs/promises');
 const os = require ('node:os');
 const path = require ('node:path');
 const { randomUUID } = require ('node:crypto');
-const { createBackupExecutor, createArguments, pruneArguments, pullInvocation } = require ('../dist/backup-engine');
+const { createBackupExecutor, createArguments, pruneArguments, pullInvocation } = require ('../dist/backup/backup-engine');
 const { planOf } = require ('./v2');
-const { RedactingStream } = require ('../dist/backup-process');
-const DBuffer = require ('../dbuffer');
-const { browseArchive } = require ('../dist/archive-browse');
+const { RedactingStream } = require ('../dist/backup/backup-process');
+const DBuffer = require ('../src/bot/dbuffer');
+const { browseArchive } = require ('../dist/restore/archive-browse');
 
 async function sandbox (t) {
     const dir = await fs.mkdtemp (path.join (os.tmpdir (), 'borg-engine-'));
@@ -144,7 +144,7 @@ test ('successful backups refresh the binary restore index through the real CLI'
         const listing = await browseArchive ({ db, offset }, 'dir', 1);
         assert.equal (listing.c.file.s, 7);
     } finally { await db.close (); }
-    const { indexMatchesRepository } = require ('../dist/backup-index');
+    const { indexMatchesRepository } = require ('../dist/backup/backup-index');
     const changed = backup ({ index: true, repository: './different-repo' });
     assert.equal (changed.repository.location, path.resolve ('different-repo'));
     assert.equal (await indexMatchesRepository (changed), false);
@@ -161,7 +161,7 @@ test ('successful backups refresh the binary restore index through the real CLI'
 
 test ('log sink errors terminate a live command and Unicode outside secrets stays intact', { timeout: 10000 }, async () => {
     const { Writable } = require ('node:stream');
-    const { command } = require ('../dist/backup-process');
+    const { command } = require ('../dist/backup/backup-process');
     const output = new Writable ({ write (_chunk, _encoding, callback) { callback (Error ('disk full')); } });
     await assert.rejects (command (process.execPath, ['-e', 'process.stdout.write("ready");setInterval(()=>process.stdout.write("more"),100);'], output, { signal: new AbortController ().signal }), /disk full/);
     const redacted = new RedactingStream ('abc'); let text = '';
@@ -173,7 +173,7 @@ test ('log sink errors terminate a live command and Unicode outside secrets stay
 
 test ('cancellation kills descendants even after the process-group leader exits', { timeout: 10000 }, async () => {
     const { PassThrough } = require ('node:stream');
-    const { command } = require ('../dist/backup-process');
+    const { command } = require ('../dist/backup/backup-process');
     const output = new PassThrough (); const controller = new AbortController ();
     let text = '', leader, rescued = false;
     output.on ('data', chunk => {
@@ -260,8 +260,8 @@ test ('the first backup records the repository ID; a different repository fails 
 test ('an external destination only refreshes its index, into its configured tree file', async t => {
     await sandbox (t);
     const { documentOf } = require ('./v2');
-    const { migrateDocument } = require ('../dist/management-migrate');
-    const { destinationPlan } = require ('../dist/destinations');
+    const { migrateDocument } = require ('../dist/config/management-migrate');
+    const { destinationPlan } = require ('../dist/config/destinations');
     const document = migrateDocument (documentOf ([]), { data: [{ file: 'legacy/borg-backup-data-tree.bin', restore: '/restore', enable: true }], borg_repo: '/external/repo' }).document;
     const plan = destinationPlan (document, 'borg-backup');
     assert.equal (plan.origin.type, 'external');
@@ -276,6 +276,6 @@ test ('an external destination only refreshes its index, into its configured tre
     assert.deepEqual (stages.filter (report => report.finished).map (report => report.name), ['index']);
     await fs.access ('legacy/borg-backup-data-tree.bin');
     // Bound to its repository now: the next refresh extends the same file.
-    const { indexMatchesRepository } = require ('../dist/backup-index');
+    const { indexMatchesRepository } = require ('../dist/backup/backup-index');
     assert.equal (await indexMatchesRepository (plan), true);
 });

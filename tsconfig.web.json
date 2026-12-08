@@ -7,7 +7,7 @@
     "types": [],
     "jsx": "react-jsx",
     "jsxImportSource": "preact",
-    "rootDir": "web",
+    "rootDir": "src/web",
     "outDir": "public/app",
     "strict": true,
     "noUncheckedIndexedAccess": true,
@@ -16,5 +16,5 @@
     "sourceMap": true,
     "inlineSources": true
   },
-  "include": ["web/**/*.ts", "web/**/*.tsx"]
+  "include": ["src/web/**/*.ts", "src/web/**/*.tsx"]
 }

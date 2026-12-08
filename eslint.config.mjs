@@ -30,13 +30,13 @@ export default tseslint.config (
     },
     {
         files: ['**/*.ts'],
-        ignores: ['web/**'],
+        ignores: ['src/web/**'],
         extends: [js.configs.recommended, ...tseslint.configs.recommendedTypeChecked],
         languageOptions: { parserOptions: { project: './tsconfig.json', tsconfigRootDir: import.meta.dirname } },
         rules: typedRules
     },
     {
-        files: ['web/**/*.{ts,tsx}'],
+        files: ['src/web/**/*.{ts,tsx}'],
         extends: [js.configs.recommended, ...tseslint.configs.recommendedTypeChecked],
         languageOptions: { globals: globals.browser, parserOptions: { project: './tsconfig.web.json', tsconfigRootDir: import.meta.dirname } },
         rules: typedRules

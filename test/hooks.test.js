@@ -5,10 +5,10 @@ const fs = require ('node:fs/promises');
 const os = require ('node:os');
 const path = require ('node:path');
 const { randomUUID } = require ('node:crypto');
-const { createBackupExecutor } = require ('../dist/backup-engine');
-const { BackupService } = require ('../dist/backup-runtime');
-const { ManagementStore } = require ('../dist/management-store');
-const { StateStore } = require ('../dist/state-store');
+const { createBackupExecutor } = require ('../dist/backup/backup-engine');
+const { BackupService } = require ('../dist/backup/backup-runtime');
+const { ManagementStore } = require ('../dist/config/management-store');
+const { StateStore } = require ('../dist/state/state-store');
 const { planOf } = require ('./v2');
 
 /** A working directory with a fake borg (commands.jsonl) and a fake ssh that runs the remote script with `sh -s`. */

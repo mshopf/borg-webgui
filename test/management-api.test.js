@@ -4,14 +4,14 @@ const fs = require ('node:fs/promises');
 const path = require ('node:path');
 const os = require ('node:os');
 const express = require ('express');
-const { ManagementStore } = require ('../dist/management-store');
-const { BackupService } = require ('../dist/backup-runtime');
-const { StateStore } = require ('../dist/state-store');
-const { AccessControl, protectMutation } = require ('../dist/access-control');
-const { managementRouter } = require ('../dist/management-api');
+const { ManagementStore } = require ('../dist/config/management-store');
+const { BackupService } = require ('../dist/backup/backup-runtime');
+const { StateStore } = require ('../dist/state/state-store');
+const { AccessControl, protectMutation } = require ('../dist/auth/access-control');
+const { managementRouter } = require ('../dist/http/management-api');
 const { jobRoutes } = require ('../dist/http/jobs');
-const { RestoreQueue } = require ('../dist/restore');
-const { RepositoryLocks } = require ('../dist/repository-lock');
+const { RestoreQueue } = require ('../dist/restore/restore');
+const { RepositoryLocks } = require ('../dist/backup/repository-lock');
 
 async function fixture (t, execute = async () => 0) {
     const dir = await fs.mkdtemp (path.join (os.tmpdir (), 'borg-admin-api-'));
