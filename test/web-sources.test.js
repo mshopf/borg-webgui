@@ -4,7 +4,7 @@ const { test } = require ('node:test');
 const assert = require ('node:assert/strict');
 const { webDom, settle, reply, texts, button } = require ('./web-dom');
 const { admin, emptyStatus, emptyOverview } = require ('./web-fixtures');
-const { sourceSchema } = require ('../dist/management-schema');
+const { sourceSchema } = require ('../dist/config/management-schema');
 
 const schedule = { frequency: 'daily', timezone: 'Europe/Berlin', times: ['03:00'], weekdays: [1, 2, 3, 4, 5, 6, 7], monthdays: [1], catchUpHours: 0 };
 const fileserver = () => ({ id: 'fileserver', name: 'File server', revision: 3, origin: { type: 'local' }, paths: ['/srv/projects', '/home'],

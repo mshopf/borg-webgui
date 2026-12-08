@@ -5,7 +5,7 @@ const os = require ('node:os');
 const path = require ('node:path');
 const { execFile, spawnSync } = require ('node:child_process');
 const { promisify } = require ('node:util');
-const { restorePatterns } = require ('../dist/restore-patterns');
+const { restorePatterns } = require ('../dist/restore/restore-patterns');
 
 const run = promisify (execFile);
 const version = spawnSync ('borg', ['--version'], { encoding: 'utf8' });

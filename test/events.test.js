@@ -6,11 +6,11 @@ const path = require ('node:path');
 const express = require ('express');
 const argon2 = require ('argon2');
 const { seed } = require ('./v2');
-const { ManagementStore } = require ('../dist/management-store');
-const { BackupService } = require ('../dist/backup-runtime');
-const { StateStore } = require ('../dist/state-store');
-const { AccessControl, protectMutation } = require ('../dist/access-control');
-const { EventBus } = require ('../dist/events');
+const { ManagementStore } = require ('../dist/config/management-store');
+const { BackupService } = require ('../dist/backup/backup-runtime');
+const { StateStore } = require ('../dist/state/state-store');
+const { AccessControl, protectMutation } = require ('../dist/auth/access-control');
+const { EventBus } = require ('../dist/state/events');
 const { sessionRoutes } = require ('../dist/http/session');
 const { eventRoutes } = require ('../dist/http/events');
 

@@ -9,21 +9,21 @@ const { randomUUID } = require ('node:crypto');
 const { spawnSync } = require ('node:child_process');
 const express = require ('express');
 const argon2 = require ('argon2');
-const { ManagementStore } = require ('../dist/management-store');
-const { BackupService } = require ('../dist/backup-runtime');
-const { createBackupExecutor } = require ('../dist/backup-engine');
-const { StateStore } = require ('../dist/state-store');
-const { Maintenance } = require ('../dist/maintenance');
-const { AccessControl, protectMutation } = require ('../dist/access-control');
-const { RepositoryLocks } = require ('../dist/repository-lock');
-const { RestoreQueue } = require ('../dist/restore');
-const { RestoreTrees } = require ('../dist/trees');
-const { destinationPlans } = require ('../dist/destinations');
-const { recordIndexRepository } = require ('../dist/backup-index');
+const { ManagementStore } = require ('../dist/config/management-store');
+const { BackupService } = require ('../dist/backup/backup-runtime');
+const { createBackupExecutor } = require ('../dist/backup/backup-engine');
+const { StateStore } = require ('../dist/state/state-store');
+const { Maintenance } = require ('../dist/backup/maintenance');
+const { AccessControl, protectMutation } = require ('../dist/auth/access-control');
+const { RepositoryLocks } = require ('../dist/backup/repository-lock');
+const { RestoreQueue } = require ('../dist/restore/restore');
+const { RestoreTrees } = require ('../dist/restore/trees');
+const { destinationPlans } = require ('../dist/config/destinations');
+const { recordIndexRepository } = require ('../dist/backup/backup-index');
 const { restoreRoutes } = require ('../dist/http/restore');
 const { jobRoutes } = require ('../dist/http/jobs');
 const { overviewRoutes } = require ('../dist/http/overview');
-const { restorePatterns } = require ('../dist/restore-patterns');
+const { restorePatterns } = require ('../dist/restore/restore-patterns');
 
 const password = 'download-test-password';
 const ARCHIVE = '2026-12-01-030000';
@@ -68,7 +68,7 @@ if (mode === 'big') setTimeout(() => process.stdout.write('y'.repeat(2000)), 200
     });
     await fs.writeFile (ARCHIVE + '.json', JSON.stringify ({ type: '-', path: 'etc/hosts', size: 5, isomtime: '2026-12-01T03:00:00' }) + '\n');
     await fs.mkdir ('data/managed', { recursive: true });
-    const built = spawnSync (process.execPath, [path.resolve (__dirname, '../tree.js'), '-c', '-m', 'data/managed/web-local-data-tree.bin', '+' + ARCHIVE + '.json'], { encoding: 'utf8' });
+    const built = spawnSync (process.execPath, [path.resolve (__dirname, '../src/bot/tree.js'), '-c', '-m', 'data/managed/web-local-data-tree.bin', '+' + ARCHIVE + '.json'], { encoding: 'utf8' });
     assert.equal (built.status, 0, built.stderr);
     const plans = () => destinationPlans (store.snapshot ());
     await recordIndexRepository (plans ().find (plan => plan.id === 'web-local'));
@@ -242,7 +242,7 @@ test ('download_max_bytes limits the bytes sent, not only the estimate; a cancel
 });
 
 test ('a download link works once, for the user (and session) that asked for it, for 60 seconds', { timeout: 30000 }, async t => {
-    const { DownloadTickets } = require ('../dist/download');
+    const { DownloadTickets } = require ('../dist/restore/download');
     const { call, ticket, locks, state, store } = await fixture (t);
     const answer = await ticket ('restore');
     assert.equal (answer.status, 200);

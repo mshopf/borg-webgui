@@ -4,8 +4,8 @@ const fs = require ('node:fs/promises');
 const os = require ('node:os');
 const path = require ('node:path');
 const { spawnSync } = require ('node:child_process');
-const { parseConfigValue, convertLegacyConfig, initializeJsonSettings, requireJsonSettings } = require ('../dist/config');
-const { BORG_TERMINATION_GRACE_MS } = require ('../dist/backup-process');
+const { parseConfigValue, convertLegacyConfig, initializeJsonSettings, requireJsonSettings } = require ('../dist/config/config');
+const { BORG_TERMINATION_GRACE_MS } = require ('../dist/backup/backup-process');
 
 async function inTemporaryDirectory (t) {
     const dir = await fs.mkdtemp (path.join (os.tmpdir (), 'borg-config-'));
@@ -95,7 +95,7 @@ test ('setup -- migrate converts config.js once: users, server.json and legacy t
     assert.deepEqual ([source.id, source.origin.type, source.restore.directory, source.restore.extractArgs], ['borg-backup', 'external', '/restore', ['--sparse']]);
     assert.deepEqual (management.repositories.map (repository => [repository.id, repository.location]), [['borg-backup', '/backup/borg']]);
     // The migration is in the audit log; config.js itself stays for reference.
-    const { StateStore } = require ('../dist/state-store');
+    const { StateStore } = require ('../dist/state/state-store');
     const state = await StateStore.open (path.join (dir, 'var'));
     try {
         const [entry] = state.auditEntries (undefined, 10);

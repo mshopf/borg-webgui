@@ -403,13 +403,13 @@ through `/api/admin`; only Argon2 hashes are stored.
 > below are for maintenance and for indexes the server does not manage. The equivalent
 > of the server's refresh is
 > ```Shell
-> BORG_WEBGUI_INDEX_REPO=/path/to/repository node ./tree.js -c -a server-data-tree.bin /server-
+> BORG_WEBGUI_INDEX_REPO=/path/to/repository node src/bot/tree.js -c -a server-data-tree.bin /server-
 > ```
 > if the backups are named like `server-2023-12-31-011505`.
 
 The [data structure](INTERNALS.txt) required for out-of-core direct access to all backup data is initially created with
 ```
-node ./tree.js -c -m server-data-tree.bin
+node src/bot/tree.js -c -m server-data-tree.bin
 ```
 Use separate data trees for different backups. Data trees tend to get pretty big for large backup sets, choose their location accordingly.
 
@@ -420,7 +420,7 @@ Data trees have to be named the same way as the included backups, with the exten
 
 You can combine initial creation (`-c`) with adding (several) backups to the data tree. Without `-c` the old data tree is read in and additional backups are added or removed to/from it. For initial setup and not too large backup sets, it is reasonable to [do that in-memory](#in-memory-parameters):
 ```
-node ./tree.js -c -m server-data-tree.bin +BACKUP_1 +BACKUP_2 -BACKUP_3
+node src/bot/tree.js -c -m server-data-tree.bin +BACKUP_1 +BACKUP_2 -BACKUP_3
 ```
 This will add BACKUP_1 and BACKUP_2 and remove the data from BACKUP_3 (not useful while creating a data tree for the first time). Archives are read with `borg list` from the repository in `BORG_WEBGUI_INDEX_REPO`; an argument ending in `.json` (`+server-2023-12-31-011505.json`) instead reads a saved `borg list --json-lines` listing of that archive.
 Using `/REGEX` will use `borg list` to find available backup names automatically, and add and/or remove backups that are (still) accessible automatically. Note that due to the strict naming requirements, the regex must typically be the same as the base name at the moment.
@@ -430,7 +430,7 @@ For larger backup sets, it requires much less RAM when doing this out-of-core, i
 All `tree.js` output uses the indexed `bOt1` format, which one-backup mode needs to be fast; older `bOt0` files remain readable but are scanned. Normal archive additions and removals upgrade a file; to upgrade one at once, without accessing Borg, use:
 
 ```Shell
-node ./tree.js -i server-data-tree.bin
+node src/bot/tree.js -i server-data-tree.bin
 ```
 
 Back up the data tree before upgrading if you need to run an older server: older releases cannot read `bOt1`. See [INTERNALS.txt](INTERNALS.txt) for index storage and query costs.
@@ -462,10 +462,25 @@ promises, misused async callbacks, explicit `any`, and non-null assertions, and 
 common JavaScript correctness rules in the index CLI, binary reader, build script, and
 tests.
 
-The web UI lives in `web/` (TypeScript with JSX, `tsconfig.web.json`) and is served
-through an import map, without a bundler. The shared binary reader (`dbuffer.js`) and
-the index CLI (`tree.js`) remain JavaScript; `dbuffer.d.ts` describes the reader for the
-server.
+All sources live in `src/`:
+
+| Folder | Contents |
+| --- | --- |
+| `src/` | entry points `server.ts` (the server) and `setup.ts` (`npm run setup`), shared types |
+| `src/http/` | Express routes of the API, the pages and `/metrics` |
+| `src/auth/` | users, grants, sessions and sign-in throttling |
+| `src/config/` | `server.json`, `management.json` (schema, store, migration), destinations, exclusion templates |
+| `src/backup/` | backup runs and their runtime, schedules, Borg processes and logs, repository locks, maintenance |
+| `src/restore/` | restore jobs and folders, downloads, restore patterns, browsing the restore index |
+| `src/state/` | job, session and event state (`var/`), the event bus, the instance lock |
+| `src/monitoring/` | destination health and e-mail notifications |
+| `src/bot/` | the index CLI (`tree.js`) and the binary reader (`dbuffer.js`) |
+| `src/web/` | the web UI |
+
+The web UI (TypeScript with JSX, `tsconfig.web.json`) compiles to `public/app/` and is
+served through an import map, without a bundler; `public/` also holds the static page and
+icons. The binary reader and the index CLI remain JavaScript; `dbuffer.d.ts` describes
+the reader for the server, and the build copies both to `dist/bot/`. Tests are in `test/`.
 
 `npm test` builds and runs the tree, index, server and UI regression tests: every view
 in jsdom against a fake API and event stream, and one end-to-end test of the compiled

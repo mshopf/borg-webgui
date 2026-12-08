@@ -4,9 +4,9 @@ const fs = require ('node:fs/promises');
 const os = require ('node:os');
 const path = require ('node:path');
 const { spawnSync } = require ('node:child_process');
-const DBuffer = require ('../dbuffer');
-const { browseArchive, withTree } = require ('../dist/archive-browse');
-const cli = path.resolve (__dirname, '../tree.js');
+const DBuffer = require ('../src/bot/dbuffer');
+const { browseArchive, withTree } = require ('../dist/restore/archive-browse');
+const cli = path.resolve (__dirname, '../src/bot/tree.js');
 
 function file (name, size = 1) {
     return { type: '-', path: name, size, isomtime: '2024-01-01T12:00:00' };
@@ -163,7 +163,7 @@ test ('bOt0 files remain readable and can be upgraded without Borg', async t => 
 
 test ('symlink targets longer than the read window stay readable in both views', async t => {
     const { dir, run } = await fixture (t);
-    const { browseFiles } = require ('../dist/archive-browse');
+    const { browseFiles } = require ('../dist/restore/archive-browse');
     // Linux allows targets up to 4095 bytes; multi-byte characters make the byte length larger still.
     const target = '/very/long/target/' + 'ü'.repeat (1500) + '/end';
     const name = '2024-02-01-120000.json';
@@ -182,7 +182,7 @@ test ('symlink targets longer than the read window stay readable in both views',
 });
 
 test ('the revision of an archive table changes when a prune and a new backup keep the count', () => {
-    const { indexRevision } = require ('../dist/trees');
+    const { indexRevision } = require ('../dist/restore/trees');
     assert.equal (indexRevision ([null, 'a-2024-01-01-120000']), indexRevision ([null, 'a-2024-01-01-120000']));
     assert.notEqual (indexRevision ([null, 'a-2024-01-01-120000', 'a-2024-01-02-120000']), indexRevision ([null, 'a-2024-01-02-120000', 'a-2024-01-03-120000']));
 });

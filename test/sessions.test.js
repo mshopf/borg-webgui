@@ -7,11 +7,11 @@ const https = require ('node:https');
 const { spawnSync } = require ('node:child_process');
 const express = require ('express');
 const argon2 = require ('argon2');
-const { ManagementStore } = require ('../dist/management-store');
-const { BackupService } = require ('../dist/backup-runtime');
-const { StateStore } = require ('../dist/state-store');
-const { AccessControl, protectMutation } = require ('../dist/access-control');
-const { managementRouter } = require ('../dist/management-api');
+const { ManagementStore } = require ('../dist/config/management-store');
+const { BackupService } = require ('../dist/backup/backup-runtime');
+const { StateStore } = require ('../dist/state/state-store');
+const { AccessControl, protectMutation } = require ('../dist/auth/access-control');
+const { managementRouter } = require ('../dist/http/management-api');
 const { sessionRoutes } = require ('../dist/http/session');
 
 const password = 'session-test-password';

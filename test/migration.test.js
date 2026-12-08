@@ -3,9 +3,9 @@ const assert = require ('node:assert/strict');
 const fs = require ('node:fs/promises');
 const os = require ('node:os');
 const path = require ('node:path');
-const { ManagementStore } = require ('../dist/management-store');
-const { repositoryIdentity } = require ('../dist/backup-repository');
-const { exclusionTemplates } = require ('../dist/exclusion-templates');
+const { ManagementStore } = require ('../dist/config/management-store');
+const { repositoryIdentity } = require ('../dist/backup/backup-repository');
+const { exclusionTemplates } = require ('../dist/config/exclusion-templates');
 
 const hash = '$argon2id$test';
 async function sandbox (t) {

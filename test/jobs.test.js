@@ -5,9 +5,9 @@ const os = require ('node:os');
 const path = require ('node:path');
 const { randomUUID } = require ('node:crypto');
 const { seed } = require ('./v2');
-const { ManagementStore } = require ('../dist/management-store');
-const { BackupService } = require ('../dist/backup-runtime');
-const { StateStore } = require ('../dist/state-store');
+const { ManagementStore } = require ('../dist/config/management-store');
+const { BackupService } = require ('../dist/backup/backup-runtime');
+const { StateStore } = require ('../dist/state/state-store');
 
 const definition = extra => ({ id: 'web', name: 'Local array', sourceId: 'web-files', sourceName: 'Web', mode: 'local',
     repository: '/backup/web', sources: ['/srv'], index: false, enabled: true, schedule: { timezone: 'UTC', times: ['03:00'] }, ...extra });
@@ -243,7 +243,7 @@ test ('an older state.db is migrated in place and a newer one is refused', async
 
 test ('external destinations refresh their index on schedule, as index jobs without an archive', async t => {
     const { store, open } = await sandbox (t, []);
-    const { migrateDocument } = require ('../dist/management-migrate');
+    const { migrateDocument } = require ('../dist/config/management-migrate');
     const external = migrateDocument (undefined, { data: [{ file: 'data/legacy-data-tree.bin', restore: '/restore', enable: true }], borg_repo: '/backup/legacy' }).document;
     await store.update (draft => {
         draft.repositories = external.repositories;

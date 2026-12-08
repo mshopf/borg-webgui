@@ -3,12 +3,12 @@ const assert = require ('node:assert/strict');
 const fs = require ('node:fs/promises');
 const os = require ('node:os');
 const path = require ('node:path');
-const { BackupService } = require ('../dist/backup-runtime');
-const { ManagementStore } = require ('../dist/management-store');
+const { BackupService } = require ('../dist/backup/backup-runtime');
+const { ManagementStore } = require ('../dist/config/management-store');
 const { seed } = require ('./v2');
-const { StateStore } = require ('../dist/state-store');
-const { EventBus } = require ('../dist/events');
-const { BorgLogFormatter, progressSummary } = require ('../dist/borg-log');
+const { StateStore } = require ('../dist/state/state-store');
+const { EventBus } = require ('../dist/state/events');
+const { BorgLogFormatter, progressSummary } = require ('../dist/backup/borg-log');
 
 const delay = ms => new Promise (resolve => { setTimeout (resolve, ms); });
 async function until (predicate, what) {

@@ -9,14 +9,14 @@ const path = require ('node:path');
 const { randomUUID } = require ('node:crypto');
 const express = require ('express');
 const argon2 = require ('argon2');
-const { ManagementStore } = require ('../dist/management-store');
-const { BackupService } = require ('../dist/backup-runtime');
-const { StateStore } = require ('../dist/state-store');
-const { Maintenance } = require ('../dist/maintenance');
-const { Notifier, notificationRoutes, sendMail } = require ('../dist/notifications');
-const { metricsRoutes } = require ('../dist/metrics');
-const { AccessControl, protectMutation } = require ('../dist/access-control');
-const { managementRouter } = require ('../dist/management-api');
+const { ManagementStore } = require ('../dist/config/management-store');
+const { BackupService } = require ('../dist/backup/backup-runtime');
+const { StateStore } = require ('../dist/state/state-store');
+const { Maintenance } = require ('../dist/backup/maintenance');
+const { Notifier, notificationRoutes, sendMail } = require ('../dist/monitoring/notifications');
+const { metricsRoutes } = require ('../dist/http/metrics');
+const { AccessControl, protectMutation } = require ('../dist/auth/access-control');
+const { managementRouter } = require ('../dist/http/management-api');
 
 const password = 'notification-test-password';
 

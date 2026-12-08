@@ -5,10 +5,10 @@ const path = require ('node:path');
 const os = require ('node:os');
 const { execFile, spawnSync } = require ('node:child_process');
 const { promisify } = require ('node:util');
-const { ManagementStore } = require ('../dist/management-store');
-const { BackupService } = require ('../dist/backup-runtime');
-const { createBackupExecutor } = require ('../dist/backup-engine');
-const { StateStore } = require ('../dist/state-store');
+const { ManagementStore } = require ('../dist/config/management-store');
+const { BackupService } = require ('../dist/backup/backup-runtime');
+const { createBackupExecutor } = require ('../dist/backup/backup-engine');
+const { StateStore } = require ('../dist/state/state-store');
 const { seed } = require ('./v2');
 
 const borg = promisify (execFile);
@@ -136,7 +136,7 @@ test ('Borg 1 checks repositories (a damaged segment is a failed check) and expo
     skip: hasBorg1 ? false : 'Borg 1 is required for the real repository test', timeout: 60000
 }, async () => {
     const { randomUUID } = require ('node:crypto');
-    const { exportKey } = require ('../dist/maintenance');
+    const { exportKey } = require ('../dist/backup/maintenance');
     const root = await fs.mkdtemp (path.join (os.tmpdir (), 'borg-real-check-'));
     const cwd = process.cwd ();
     const previous = process.env;
@@ -179,8 +179,8 @@ test ('Borg 1 exports a selection as a tar file with the restore patterns', {
 }, async t => {
     const express = require ('express');
     const { planOf } = require ('./v2');
-    const { Downloads } = require ('../dist/download');
-    const { RepositoryLocks } = require ('../dist/repository-lock');
+    const { Downloads } = require ('../dist/restore/download');
+    const { RepositoryLocks } = require ('../dist/backup/repository-lock');
     const root = await fs.mkdtemp (path.join (os.tmpdir (), 'borg-real-tar-'));
     const cwd = process.cwd ();
     const previous = process.env;

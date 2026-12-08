@@ -19,7 +19,7 @@ test ('the server migrates legacy settings at startup, serves snapshots and unio
     const filename = '2024-01-01-120000.json';
     await fs.writeFile (path.join (dir, filename), [{ type: '-', path: 'dir/file', size: 5, isomtime: '2024-01-01T12:00:00' },
         { type: '-', path: 'dir/sub dir/deep', size: 3, isomtime: '2024-01-01T12:00:00' }].map (entry => JSON.stringify (entry)).join ('\n') + '\n');
-    const build = spawnSync (process.execPath, [path.resolve (__dirname, '../tree.js'), '-c', '-m', 'api-data-tree.bin', '+' + filename], { cwd: dir, encoding: 'utf8' });
+    const build = spawnSync (process.execPath, [path.resolve (__dirname, '../src/bot/tree.js'), '-c', '-m', 'api-data-tree.bin', '+' + filename], { cwd: dir, encoding: 'utf8' });
     assert.equal (build.status, 0, build.stderr);
     await fs.mkdir (path.join (dir, 'log'));
     await fs.mkdir (path.join (dir, 'bin'));
@@ -199,9 +199,9 @@ if (fs.existsSync(hold) && args.at(-1).includes(fs.readFileSync(hold, 'utf8'))) 
     // Prototype-shaped IDs are legitimate, and a repository change hides an old index.
     const managedFile = path.join (dir, 'data/managed/constructor-data-tree.bin');
     await fs.mkdir (path.dirname (managedFile), { recursive: true });
-    const managedBuild = spawnSync (process.execPath, [path.resolve (__dirname, '../tree.js'), '-c', '-m', managedFile, '+' + filename], { cwd: dir, encoding: 'utf8' });
+    const managedBuild = spawnSync (process.execPath, [path.resolve (__dirname, '../src/bot/tree.js'), '-c', '-m', managedFile, '+' + filename], { cwd: dir, encoding: 'utf8' });
     assert.equal (managedBuild.status, 0, managedBuild.stderr);
-    const { repositoryIdentity } = require ('../dist/backup-repository');
+    const { repositoryIdentity } = require ('../dist/backup/backup-repository');
     await fs.writeFile (managedFile + '.repository.json', JSON.stringify ({ version: 1, repository: repositoryIdentity (path.join (dir, 'repo-a')) }));
     await admin ('/credentials/snapshot', 'PUT', { revision: null, credential: { id: 'snapshot', name: 'Snapshot', passphrase: 'snapshot-secret-A' } });
     await admin ('/repositories/repo', 'PUT', { revision: null, repository: { id: 'repo', name: 'Repository', location: './repo-a', credential: 'snapshot' } });

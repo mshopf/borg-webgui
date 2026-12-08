@@ -3,13 +3,13 @@ const assert = require ('node:assert/strict');
 const fs = require ('node:fs/promises');
 const os = require ('node:os');
 const path = require ('node:path');
-const { scheduleSchema, managementSchema, sourceSchema, accessLevel, permits, publicCredential, publicUser } = require ('../dist/management-schema');
-const { ManagementStore, expectRevision } = require ('../dist/management-store');
-const { nextOccurrence, dueOccurrence } = require ('../dist/backup-schedule');
-const { BackupService } = require ('../dist/backup-runtime');
-const { StateStore } = require ('../dist/state-store');
-const { effectiveExclusions } = require ('../dist/exclusion-templates');
-const { scheduleSummary } = require ('../dist/destinations');
+const { scheduleSchema, managementSchema, sourceSchema, accessLevel, permits, publicCredential, publicUser } = require ('../dist/config/management-schema');
+const { ManagementStore, expectRevision } = require ('../dist/config/management-store');
+const { nextOccurrence, dueOccurrence } = require ('../dist/backup/backup-schedule');
+const { BackupService } = require ('../dist/backup/backup-runtime');
+const { StateStore } = require ('../dist/state/state-store');
+const { effectiveExclusions } = require ('../dist/config/exclusion-templates');
+const { scheduleSummary } = require ('../dist/config/destinations');
 const { planOf, seed } = require ('./v2');
 const hash = '$argon2id$test';
 const definition = extra => ({ id: 'host-root', name: 'Root', mode: 'local', repository: '/backup/repo', sources: ['/'], ...extra });
@@ -235,7 +235,7 @@ test ('automatic exclusions use literal Borg path prefixes while user patterns s
 
 test ('remembered password verifications end with a password change or a disabled account', async t => {
     const argon2 = require ('argon2');
-    const { AccessControl } = require ('../dist/access-control');
+    const { AccessControl } = require ('../dist/auth/access-control');
     const dir = await fs.mkdtemp (path.join (os.tmpdir (), 'borg-access-'));
     t.after (() => fs.rm (dir, { recursive: true, force: true }));
     const store = await ManagementStore.open (dir);
@@ -265,7 +265,7 @@ test ('remembered password verifications end with a password change or a disable
 });
 
 test ('a queued plan carries the repository passphrase only, never the SSH credential\'s', () => {
-    const { withSecrets, destinationPlan } = require ('../dist/destinations');
+    const { withSecrets, destinationPlan } = require ('../dist/config/destinations');
     const { documentOf } = require ('./v2');
     const document = documentOf ([{ id: 'mail', name: 'Mail', mode: 'pull', remote: { host: 'mail', user: 'root' }, repository: '/repo/mail', sources: ['/var/mail'], credentialId: 'both' }],
         [{ id: 'both', name: 'Both', sshIdentityFile: '/root/.ssh/id' }]);

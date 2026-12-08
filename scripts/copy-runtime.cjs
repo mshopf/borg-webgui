@@ -9,12 +9,12 @@ const copy = (from, to) => {
     copyFileSync (from, to);
 };
 
-// The CLI still shares the JavaScript binary reader; copy it beside emitted imports.
-copy (join (root, 'dbuffer.js'), join (root, 'dist/dbuffer.js'));
+// The bOt index tool and its binary reader stay JavaScript: copy both beside the emitted code that uses them.
+for (const file of ['tree.js', 'dbuffer.js']) copy (join (root, 'src/bot', file), join (root, 'dist/bot', file));
 
 // The web UI: compiled modules are ES modules (also when tests import them), plus the stylesheet.
 writeFileSync (join (root, 'public/app/package.json'), '{ "type": "module" }\n');
-copy (join (root, 'web/styles.css'), join (root, 'public/app/styles.css'));
+copy (join (root, 'src/web/styles.css'), join (root, 'public/app/styles.css'));
 
 // Preact, loaded through the import map in public/index.html.
 const vendor = join (root, 'public/vendor');

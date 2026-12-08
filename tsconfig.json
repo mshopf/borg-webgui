@@ -3,7 +3,7 @@
     "target": "ES2022",
     "module": "NodeNext",
     "moduleResolution": "NodeNext",
-    "rootDir": ".",
+    "rootDir": "src",
     "outDir": "dist",
     "types": ["node"],
     "strict": true,
@@ -12,5 +12,6 @@
     "forceConsistentCasingInFileNames": true,
     "sourceMap": true
   },
-  "include": ["*.ts", "http/*.ts"]
+  "include": ["src/**/*.ts"],
+  "exclude": ["src/web"]
 }

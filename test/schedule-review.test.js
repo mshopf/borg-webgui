@@ -5,12 +5,12 @@ const assert = require ('node:assert/strict');
 const fs = require ('node:fs/promises');
 const os = require ('node:os');
 const path = require ('node:path');
-const { ManagementStore } = require ('../dist/management-store');
-const { BackupService } = require ('../dist/backup-runtime');
-const { StateStore } = require ('../dist/state-store');
-const { scheduleSchema } = require ('../dist/management-schema');
-const { destinationHealth } = require ('../dist/health');
-const { destinationPlan } = require ('../dist/destinations');
+const { ManagementStore } = require ('../dist/config/management-store');
+const { BackupService } = require ('../dist/backup/backup-runtime');
+const { StateStore } = require ('../dist/state/state-store');
+const { scheduleSchema } = require ('../dist/config/management-schema');
+const { destinationHealth } = require ('../dist/monitoring/health');
+const { destinationPlan } = require ('../dist/config/destinations');
 
 const DAY = 86400000;
 const destination = (id, extra) => ({ id, name: id, repository: 'repo', enabled: true, schedule: { timezone: 'UTC', times: ['03:00'] }, ...extra });
@@ -134,7 +134,7 @@ test ('a single early progress sample reaches the job row even when Borg stalls 
     assert.equal (state.job (job.id).progress.files, 3);
 });
 
-const { Maintenance, checkDue } = require ('../dist/maintenance');
+const { Maintenance, checkDue } = require ('../dist/backup/maintenance');
 /** Maintenance for a sandbox, its repository `repo` checked every `days` days; the maintenance time is 05:00 UTC. */
 function maintenanceOf (store, state, service, extra = {}) {
     return new Maintenance (store, state, service, { config: () => ({ maintenance_time: '05:00', low_disk_percent: 10 }), timezone: 'UTC', statfs: async () => { throw Error ('none'); }, ...extra });
@@ -292,7 +292,7 @@ test ('a stalled free-space reading neither delays the other locations nor stop 
     assert.ok (Date.now () - stopping < 40);
 });
 
-const { lastFailure } = require ('../dist/health');
+const { lastFailure } = require ('../dist/monitoring/health');
 let sequence = 0;
 /** A finished job of `target`, queued at `queuedAt`. */
 const finished = (target, fields) => ({ id: 'job-' + String (++sequence), kind: 'backup', target, origin: 'manual', state: 'done', message: 'done',
@@ -368,7 +368,7 @@ test ('pruning goes by when jobs finished and keeps the outcomes health is compu
 test ('with job_history_days 1 and keepDays 3, a restore stays until the cleanup removed its folder', async t => {
     const { store, state, defer, dir } = await sandbox (t);
     await store.update (draft => { draft.sources[0].restore.keepDays = 3; });
-    const { createBackupExecutor } = require ('../dist/backup-engine');
+    const { createBackupExecutor } = require ('../dist/backup/backup-engine');
     let now = new Date ('2026-12-01T10:00:00Z');
     const service = new BackupService (store, state, createBackupExecutor (), { historyDays: () => 1, clock: () => now });
     defer (() => service.stop ());
@@ -399,8 +399,8 @@ test ('with job_history_days 1 and keepDays 3, a restore stays until the cleanup
 test ('running downloads count in the running-jobs gauge', async t => {
     const express = require ('express');
     const argon2 = require ('argon2');
-    const { AccessControl } = require ('../dist/access-control');
-    const { metricsRoutes } = require ('../dist/metrics');
+    const { AccessControl } = require ('../dist/auth/access-control');
+    const { metricsRoutes } = require ('../dist/http/metrics');
     const { store, state } = await sandbox (t);
     const passwordHash = await argon2.hash ('metrics-test-password');
     await store.update (draft => { draft.settings.metrics.enabled = true; draft.users.push ({ id: 'admin', admin: true, passwordHash }); });
