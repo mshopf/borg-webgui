@@ -53,7 +53,7 @@ async function stream (url, headers) {
 }
 const ofType = (client, type) => client.events.filter (event => event.type === type).map (event => event.data);
 
-async function fixture (t, { execute = async () => 0 } = {}) {
+async function fixture (t, { execute = async () => 0, heartbeatMs = 40 } = {}) {
     const dir = await fs.mkdtemp (path.join (os.tmpdir (), 'borg-events-'));
     const cwd = process.cwd ();
     process.chdir (dir);
@@ -74,7 +74,7 @@ async function fixture (t, { execute = async () => 0 } = {}) {
     app.use ('/api', sessionRoutes ({ access }));
     app.use ('/api', access.authenticate);
     app.use ('/api', protectMutation);
-    app.use ('/api', eventRoutes ({ access, events, service, state, store, heartbeatMs: 40, logPollMs: 10 }));
+    app.use ('/api', eventRoutes ({ access, events, service, state, store, heartbeatMs, logPollMs: 10 }));
     app.use ((error, _req, res, _next) => { res.status (error.status ?? 500).json ({ error: error.message }); });
     const server = app.listen (0);
     await new Promise (resolve => { server.once ('listening', resolve); });
@@ -204,3 +204,34 @@ test ('the log stream sends the last 64 KiB, then appended text, and ends with t
     assert.deepEqual (ofType (missing, 'output'), [{ text: '', truncated: false, available: false }]);
 });
 
+
+test ('streams recheck access before sending, not only at the heartbeat', async t => {
+    let finish;
+    const finished = new Promise (resolve => { finish = resolve; });
+    t.after (() => { finish (); });
+    let started;
+    const running = new Promise (resolve => { started = resolve; });
+    const { open, service, store } = await fixture (t, { heartbeatMs: 60000, execute: async (_plan, run) => {
+        await fs.mkdir ('log/backups', { recursive: true });
+        await fs.writeFile ('log/backups/' + run.id + '.log', 'first line\n');
+        started ();
+        await finished;
+        return 0;
+    } });
+    const run = service.enqueue ('web');
+    await running;
+    const log = await open ('alice', '/api/jobs/' + run.id + '/log/stream');
+    const events = await open ('alice');
+    await until (() => ofType (log, 'output').length === 1, 'initial output');
+    // Alice is moved down to browse: the log stream ends before the next piece, without an end event.
+    await store.update (draft => { draft.users.find (user => user.id === 'alice').access = { web: 'browse' }; });
+    await fs.appendFile ('log/backups/' + run.id + '.log', 'secret line\n');
+    await until (() => log.ended, 'the log stream of the downgraded user to end');
+    assert.deepEqual ([ofType (log, 'append'), ofType (log, 'end')], [[], []]);
+    // A new password ends the event stream at its next event, even though no session was deleted.
+    assert.equal (events.ended, false);
+    const hash = await argon2.hash ('another-events-password');
+    await store.update (draft => { draft.users.find (user => user.id === 'alice').passwordHash = hash; });
+    await until (() => events.ended, 'the event stream after the password change to end');
+    assert.equal (ofType (events, 'config').length, 1);
+});

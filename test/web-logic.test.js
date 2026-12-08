@@ -25,6 +25,9 @@ test ('archive names become dates; backups before 6 a.m. belong to the previous 
     const archives = parseArchives ([null, '2026-11-25-013000', 'web-2026-11-25-090000', 'odd-name'], now);
     assert.deepEqual (archives.map (archive => [archive.index, archive.day, archive.title]), [
         [1, '24 Nov', 'Wed 25 Nov 2026, 02:30'], [2, '25 Nov', 'Wed 25 Nov 2026, 10:00'], [3, 'odd-name', 'odd-name']]);
+    // 06:00 on the clock, also on the days summer time starts (06:30 CEST) and ends (05:30 CET).
+    assert.deepEqual (parseArchives ([null, '2026-03-29-043000', '2026-10-25-043000'], now).map (archive => [archive.day, archive.title]), [
+        ['29 Mar', 'Sun 29 Mar 2026, 06:30'], ['24 Oct', 'Sun 25 Oct 2026, 05:30']]);
     // Monthly, then weekly, then daily backups form three bands; one missed day does not start a band.
     const names = [null];
     for (let month = 1; month <= 6; month++) names.push ('2026-0' + month + '-01-020000');
@@ -48,6 +51,10 @@ test ('histories become version segments', async () => {
     // Directories mark every archive as a new version; only gaps split them.
     assert.deepEqual (versions.segments ([-1, -2, -3, -6], true), [{ from: 1, to: 3, version: 0 }, { from: 6, to: 6, version: 3 }]);
     assert.equal (versions.versions ([-1, 2, -3]), 2);
+    // A gap is absence, not a change: one version in two bars.
+    assert.deepEqual (versions.segments ([-1, 3], false), [{ from: 1, to: 1, version: 0 }, { from: 3, to: 3, version: 0 }]);
+    assert.equal (versions.versions ([-1, 3, -5, 7]), 2);
+    assert.equal (versions.inLatestVersion ([-1, 3], 1), true);
     assert.equal (versions.present ([-1, 2, -5], 2), true);
     assert.equal (versions.present ([-1, 2, -5], 3), false);
     assert.equal (versions.lastArchive ([-1, 2, -5]), 5);
@@ -63,7 +70,10 @@ test ('selection: tri-state, directories, paging and the backups to restore from
     s.toggle (dir);
     // A selected directory counts all its entries, also those not loaded, and restores as a whole.
     assert.deepEqual (s.selectedPaths (root), ['dir/']);
-    assert.deepEqual (s.summarize (root, true), { archives: [-1, -2, -3], count: 4, size: 30 });
+    assert.deepEqual (s.summarize (root, true), { archives: [-1, -2, -3], count: 4, size: 30, sizeKnown: true });
+    // The index keeps only the newest sizes: restoring an older version of the directory, they do not hold.
+    assert.equal (s.summarize (root, true, 3, 3).sizeKnown, true);
+    assert.equal (s.summarize (root, true, 2, 3).sizeKnown, false);
     // Children loaded later are selected too; unselecting one makes the directory partial.
     s.addChildren (dir, { 'x': { s: 10, a: [-1, 2, 3] }, 'y': { s: 20, a: [-2, 3] } });
     assert.equal (dir.children.get ('x').selected, true);
@@ -100,9 +110,39 @@ test ('selection: tri-state, directories, paging and the backups to restore from
     s.toggle (big.children.get ('p3'));
     assert.equal (big.selected, true);
     assert.deepEqual (s.selectedPaths (paged), ['big/']);
-    assert.deepEqual (s.summarize (paged, false), { archives: null, count: 1, size: 0 });
+    assert.deepEqual (s.summarize (paged, false), { archives: null, count: 1, size: 0, sizeKnown: true });
+    // Without histories (one page of a large directory) only the newest backup has the newest sizes.
+    assert.equal (s.summarize (paged, false, 4, 4).sizeKnown, true);
+    assert.equal (s.summarize (paged, false, 3, 4).sizeKnown, false);
     assert.equal (s.find (paged, 'big/p3'), big.children.get ('p3'));
     assert.equal (s.entryPath (big.children.get ('p3')), 'big/p3');
+    // Selected because all its children are: restored whole here, carried over as the entries chosen.
+    assert.deepEqual (s.selectedPaths (paged, true), ['big/p1', 'big/p2', 'big/p3']);
+    s.toggle (big);
+    s.toggle (big);
+    assert.deepEqual ([s.selectedPaths (paged), s.selectedPaths (paged, true)], [['big/'], ['big/']]);
+});
+
+test ('selection: entries not listed yet stay selected until the last page of their directory', async () => {
+    const s = await load ('selection');
+    const root = s.createRoot ();
+    s.addChildren (root, { '/big': { c: null } });
+    const big = root.children.get ('/big');
+    s.addChildren (big, { a: { s: 1 } }, 1);
+    const later = s.ensureChild (big, 'later');
+    const gone = s.ensureChild (big, 'gone');
+    s.select (later, true);
+    s.select (gone, true);
+    assert.equal (s.unresolvedCount (root), 2);
+    assert.equal (s.dropUnresolved (root), 0);
+    // The last page lists one of them: the other is not in this backup.
+    s.addChildren (big, { later: { s: 2 } }, null);
+    assert.equal (later.unresolved, undefined);
+    assert.equal (s.dropUnresolved (root), 1);
+    assert.deepEqual ([...big.children.keys ()].sort (), ['a', 'later']);
+    assert.deepEqual (s.selectedPaths (root), ['big/later']);
+    assert.equal (big.selected, false);
+    assert.equal (s.unresolvedCount (root), 0);
 });
 
 test ('routes', async () => {
@@ -268,4 +308,12 @@ test ('audit entries in words', async () => {
     assert.deepEqual (['settings.save', 'check.run', 'download.cancel', 'repository.key-export', 'restore.download', 'restore.cleanup', 'notification.test', 'notification.failed'].map (model.auditAction),
         ['Saved settings', 'Started check', 'Cancelled download', 'Exported key', 'Downloaded', 'Removed old restores', 'Sent test notification', 'Notification failed']);
     assert.equal (model.auditDetail ({ results: [{ channel: 'email', ok: true }] }), 'results: {"channel":"email","ok":true}');
+});
+
+test ('the log kept in the page ends at whole lines, or inside one long line', async () => {
+    const { capLog } = await load ('jobs-model');
+    assert.deepEqual (capLog ('short\n', 10), { text: 'short\n', truncated: false });
+    assert.deepEqual (capLog ('first line\nsecond\n', 10), { text: 'second\n', truncated: true });
+    // No line break after the cut: the limit still holds.
+    assert.deepEqual (capLog ('x'.repeat (30), 10), { text: 'x'.repeat (10), truncated: true });
 });

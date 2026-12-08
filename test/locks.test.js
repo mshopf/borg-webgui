@@ -184,7 +184,10 @@ test ('service shows waiting runs, explains queued ones, starts the timeout with
 
 test ('restores run one at a time per repository, in parallel across repositories, and wait visibly for backups', async t => {
     const dir = await fs.mkdtemp (path.join (os.tmpdir (), 'borg-restore-queue-'));
-    t.after (() => fs.rm (dir, { recursive: true, force: true }));
+    const cwd = process.cwd ();
+    // Restore logs are created in log/ of the working directory.
+    process.chdir (dir);
+    t.after (async () => { process.chdir (cwd); await fs.rm (dir, { recursive: true, force: true }); });
     const state = await StateStore.open (dir);
     t.after (() => state.close ());
     const locks = new RepositoryLocks ();
@@ -198,7 +201,7 @@ test ('restores run one at a time per repository, in parallel across repositorie
     };
     const queue = new RestoreQueue (state, locks, { runner, retryDelaysMs: [20] });
     const request = (user = 'alice') => ({ backup: 'b', sourceId: 'b', archive: '2026-12-01-030000', list: ['x'], user, directory: '/restore' });
-    const context = repository => ({ repository, args: [], env: {} });
+    const context = repository => ({ repository, root: '/restore', args: [], env: {} });
     const saved = item => state.job (item.id);
     const backup = await locks.acquire ('/repo/a', 'exclusive', 'backup Web to Local array (create archive)');
     const first = queue.enqueue (request (), context ('/repo/a'));
@@ -230,7 +233,9 @@ test ('restores run one at a time per repository, in parallel across repositorie
 
 test ('a restore that completes while being cancelled stays done; one that is cut short ends cancelled', async t => {
     const dir = await fs.mkdtemp (path.join (os.tmpdir (), 'borg-restore-cancel-'));
-    t.after (() => fs.rm (dir, { recursive: true, force: true }));
+    const cwd = process.cwd ();
+    process.chdir (dir);
+    t.after (async () => { process.chdir (cwd); await fs.rm (dir, { recursive: true, force: true }); });
     const state = await StateStore.open (dir);
     t.after (() => state.close ());
     let queue;
@@ -241,8 +246,8 @@ test ('a restore that completes while being cancelled stays done; one that is cu
     };
     queue = new RestoreQueue (state, new RepositoryLocks (), { runner });
     const request = list => ({ backup: 'b', archive: 'a', list, user: 'alice', directory: '/restore' });
-    const completed = queue.enqueue (request (['complete']), { repository: '/repo', args: [], env: {} });
-    const cut = queue.enqueue (request (['cut']), { repository: '/repo', args: [], env: {} });
+    const completed = queue.enqueue (request (['complete']), { repository: '/repo', root: '/restore', args: [], env: {} });
+    const cut = queue.enqueue (request (['cut']), { repository: '/repo', root: '/restore', args: [], env: {} });
     await queue.idle ();
     assert.equal (state.job (completed.id).state, 'done');
     assert.equal (state.job (cut.id).state, 'cancelled');

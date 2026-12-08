@@ -228,10 +228,43 @@ test ('preview-exclusions shows the patterns of an unsaved source and one of its
     const preview = body => admin ('/preview-exclusions', 'POST', body);
     const unsaved = source ('files', [destination ('files-local', 'local', { extraPatterns: ['*.vdi'] })], { exclude: { templates: ['webgui'], patterns: ['*.iso'] } });
     const withDestination = await (await preview ({ source: unsaved, destinationId: 'files-local' })).json ();
-    assert.deepEqual (withDestination, ['*.iso', '*.vdi', 'pp:' + path.resolve ('log'), 'pp:' + path.resolve ('data/managed'), 'pp:' + path.resolve ('restore'), 'pp:/repo/local']);
+    assert.deepEqual (withDestination, ['*.iso', '*.vdi', 'pp:' + path.resolve ('log'), 'pp:' + path.resolve ('data/managed'), 'pp:' + path.resolve ('restore'),
+        'pp:' + path.resolve ('etc'), 'pp:' + path.resolve ('var'), 'pp:/repo/local']);
     const sourceOnly = await (await preview ({ source: unsaved })).json ();
     assert.equal (sourceOnly.includes ('*.vdi'), false);
     assert.ok (sourceOnly.includes ('pp:/repo/local'));
     assert.equal ((await preview ({ source: unsaved, destinationId: 'missing' })).status, 400);
     assert.equal ((await preview ({ source: { ...unsaved, paths: ['relative'] } })).status, 400);
+});
+
+test ('a destination ID with job history of another source cannot be added; recreated users do not own older restores', { timeout: 30000 }, async t => {
+    const { admin, call, state, store } = await fixture (t);
+    assert.equal ((await admin ('/repositories/local', 'PUT', { revision: null, repository: repository ('local') })).status, 200);
+    assert.equal ((await admin ('/sources/files', 'PUT', { revision: null, source: source ('files', [destination ('files-local', 'local')]) })).status, 200);
+    state.putJob ({ id: 'old-backup', kind: 'backup', target: 'files-local', sourceId: 'files', origin: 'manual', state: 'done', queuedAt: '2026-12-01T03:00:00.000Z', message: 'done' });
+    // Removed from its source, the destination ID still has that source's history.
+    assert.equal ((await admin ('/sources/files', 'PUT', { revision: 1, source: source ('files', []) })).status, 200);
+    const reused = await admin ('/sources/mail', 'PUT', { revision: null, source: source ('mail', [destination ('files-local', 'local')]) });
+    assert.equal (reused.status, 409);
+    assert.equal ((await reused.json ()).error, 'Destination ID files-local has job history of source files; choose another ID');
+    // Its own source may add it again.
+    assert.equal ((await admin ('/sources/files', 'PUT', { revision: 2, source: source ('files', [destination ('files-local', 'local')]) })).status, 200);
+
+    const password = 'recreated-user-password';
+    const save = (revision, body) => admin ('/users/alice', 'PUT', { revision, user: { id: 'alice', enabled: true, admin: false, access: {}, ...body } });
+    assert.equal ((await save (null, { password })).status, 200);
+    const createdAt = store.user ('alice').createdAt;
+    assert.ok (Date.parse (createdAt) <= Date.now ());
+    assert.equal ((await save (store.user ('alice').revision, {})).status, 200);
+    assert.equal (store.user ('alice').createdAt, createdAt);
+    const restore = (id, queuedAt) => state.putJob ({ id, kind: 'restore', target: 'files-local', sourceId: 'files', origin: 'manual', requestedBy: 'alice', state: 'done',
+        queuedAt, message: 'done', handle: id.slice (0, 8).padEnd (8, '0'), params: { archive: 'a', list: ['etc/'], short: 'etc/...', directory: '/restore/' + id } });
+    restore ('aaaaaaaa-old', '2026-01-01T00:00:00.000Z');
+    restore ('bbbbbbbb-new', new Date (Date.now () + 1000).toISOString ());
+    // The restore queued before this account existed belonged to an earlier "alice".
+    const alice = { Authorization: 'Basic ' + Buffer.from ('alice:' + password).toString ('base64') };
+    const statuses = [];
+    for (const id of ['aaaaaaaa-old', 'bbbbbbbb-new']) statuses.push ((await call ('/jobs/' + id, 'GET', undefined, 'alice', alice)).status);
+    assert.deepEqual (statuses, [404, 200]);
+    assert.deepEqual ((await (await call ('/jobs?kind=restore', 'GET', undefined, 'alice', alice)).json ()).map (job => job.id), ['bbbbbbbb-new']);
 });

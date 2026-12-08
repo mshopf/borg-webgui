@@ -1,6 +1,9 @@
 // The browsed tree and its tri-state selection. The rules are those of the original restore page:
 // a selected directory restores all of it, including children not loaded yet; a directory becomes
-// selected when all its children are, but only once its last page is loaded.
+// selected when all its children are, but only once its last page is loaded. Such a directory is only
+// selected in this tree: another backup may hold more entries, so the selection carried over to another
+// tree keeps the entries chosen in it.
+import { inLatestVersion } from './versions.js';
 import type { TreeNode } from './types.js';
 
 /** true: selected; false: partly selected (some descendants); undefined: not selected. */
@@ -18,6 +21,10 @@ export interface Entry {
     /** Cursor of the next page in one-backup mode; null when every child is loaded. */
     next: number | null;
     selected: Selected;
+    /** Selected because all its children are (in this tree), not chosen itself. */
+    inferred?: boolean;
+    /** Not listed by the loaded pages of its directory yet: it may not be in this backup. */
+    unresolved?: boolean;
     open: boolean;
     /** Entries of other backups shown beside the children in one-backup mode; never selectable. */
     ghosts?: Entry[];
@@ -38,7 +45,7 @@ export function addChildren (entry: Entry, children: Record<string, TreeNode>, n
     entry.children ??= new Map ();
     for (const [key, node] of Object.entries (children)) {
         const existing = entry.children.get (key);
-        if (existing) existing.node = { ...node, c: existing.node.c ?? node.c };
+        if (existing) { existing.node = { ...node, c: existing.node.c ?? node.c }; existing.unresolved = undefined; }
         else entry.children.set (key, createEntry (key, node, entry));
     }
     entry.next = next;
@@ -48,10 +55,46 @@ export function ensureChild (entry: Entry, key: string): Entry {
     entry.children ??= new Map ();
     let child = entry.children.get (key);
     if (!child) {
-        child = createEntry (key, key.startsWith ('/') ? { c: null } : {}, entry);
+        child = { ...createEntry (key, key.startsWith ('/') ? { c: null } : {}, entry), unresolved: true };
         entry.children.set (key, child);
     }
     return child;
+}
+/**
+ * Removes unresolved entries of directories whose last page is loaded now without them; returns how
+ * many of them were selected.
+ */
+export function dropUnresolved (root: Entry): number {
+    let dropped = 0;
+    const visit = (entry: Entry) => {
+        let removed = false;
+        for (const [key, child] of entry.children ?? []) {
+            if (child.unresolved && entry.next === null) {
+                entry.children?.delete (key);
+                removed = true;
+                if (child.selected === true) dropped++;
+            } else if (child.directory) visit (child);
+        }
+        if (removed && entry.parent && entry.selected === false) {
+            entry.selected = entry.children?.size ? parentState (entry) : undefined;
+            entry.inferred = entry.selected === true;
+            propagateUp (entry);
+        }
+    };
+    visit (root);
+    return dropped;
+}
+/** Selected entries whose presence in this backup is not known yet. */
+export function unresolvedCount (root: Entry): number {
+    let count = 0;
+    const visit = (entry: Entry) => {
+        for (const child of entry.children?.values () ?? []) {
+            if (child.unresolved && child.selected === true) count++;
+            else if (child.selected !== undefined) visit (child);
+        }
+    };
+    visit (root);
+    return count;
 }
 export function byName (a: Entry, b: Entry): number { return a.name.localeCompare (b.name); }
 export function sortedChildren (entry: Entry): Entry[] { return [...entry.children?.values () ?? []].sort (byName); }
@@ -86,12 +129,16 @@ function parentState (parent: Entry): Selected {
 }
 /** Recomputes the ancestors of `entry` from their children. */
 export function propagateUp (entry: Entry): void {
-    for (let parent = entry.parent; parent?.parent; parent = parent.parent) parent.selected = parentState (parent);
+    for (let parent = entry.parent; parent?.parent; parent = parent.parent) {
+        parent.selected = parentState (parent);
+        parent.inferred = parent.selected === true;
+    }
 }
 /** Sets `selected` on an entry and every loaded descendant; a partial state is never pushed down. */
 export function propagateDown (entry: Entry, selected: Selected): void {
     if (selected === false) return;
     entry.selected = selected;
+    entry.inferred = false;
     for (const child of entry.children?.values () ?? []) propagateDown (child, selected);
 }
 /** A click on the checkbox: unselected becomes selected, anything else unselected. */
@@ -132,11 +179,25 @@ export interface SelectionSummary {
     /** Upper bounds: directories count all entries and the size they ever had. */
     count: number;
     size: number;
+    /** False when the backup restored from has older versions of selected entries: the index keeps only the newest size. */
+    sizeKnown: boolean;
 }
-/** What a restore of the current selection covers. `history`: the entries carry archive histories. */
-export function summarize (root: Entry, history: boolean): SelectionSummary {
+/**
+ * What a restore of the current selection covers. `history`: the entries carry archive histories.
+ * `archive`: the backup it would use, and `latest` the newest backup; without `archive` sizes count as known.
+ */
+export function summarize (root: Entry, history: boolean, archive?: number, latest?: number): SelectionSummary {
+    let sizeKnown = true;
+    // A directory's history marks every change below it, so its newest version has its newest sizes too.
+    const newest = (entry: Entry): boolean => {
+        if (archive === undefined) return true;
+        if (entry.unresolved) return false;
+        const own = entry.node.a;
+        return own?.length ? inLatestVersion (own, archive) : archive === latest;
+    };
     const visit = (entry: Entry, archives: readonly number[] | null): [readonly number[] | null, number, number] => {
         if (entry.selected === true) {
+            if (!newest (entry)) sizeKnown = false;
             const own = entry.node.a?.length ? entry.node.a : null;
             return [history ? mergeArchives (archives, own) : null, entry.node.C !== undefined ? entry.node.C + 1 : 1, entry.node.S ?? entry.node.s ?? 0];
         }
@@ -151,14 +212,18 @@ export function summarize (root: Entry, history: boolean): SelectionSummary {
         return [archives, count, size];
     };
     const [archives, count, size] = visit (root, null);
-    return { archives, count, size };
+    return { archives, count, size, sizeKnown };
 }
 
-/** Paths to restore: fully selected directories (ending with "/") and files, sorted. */
-export function selectedPaths (root: Entry): string[] {
+/**
+ * Paths to restore: fully selected directories (ending with "/") and files, sorted. `chosen`: the
+ * selection as chosen, for another tree: directories selected only because all their children are
+ * list those children instead.
+ */
+export function selectedPaths (root: Entry, chosen = false): string[] {
     const paths: string[] = [];
     const visit = (entry: Entry, path: string) => {
-        if (entry.selected === true) { paths.push (path); return; }
+        if (entry.selected === true && !(chosen && entry.inferred)) { paths.push (path); return; }
         if (entry.selected === undefined) return;
         for (const child of entry.children?.values () ?? []) visit (child, path + child.name + (child.directory ? '/' : ''));
     };

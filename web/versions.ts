@@ -4,16 +4,19 @@
 /** Consecutive archives with the same version of an entry; `from` and `to` are archive indexes, inclusive. */
 export interface Segment { from: number; to: number; version: number }
 
-/** Presence runs of an entry. Files start a new segment with every version; directories only after a gap. */
+/**
+ * Presence runs of an entry. A gap starts a new segment of the same version: only a negative entry marks a
+ * change. Files also start a new segment with every version; directories only after a gap.
+ */
 export function segments (history: readonly number[] | undefined, directory: boolean): Segment[] {
     const result: Segment[] = [];
     let version = -1;
     for (const value of history ?? []) {
         const index = Math.abs (value);
         const last = result.at (-1);
-        const newVersion = value < 0 || !last || last.to !== index - 1;
-        if (newVersion) version++;
-        if (last && last.to === index - 1 && (directory || !newVersion)) last.to = index;
+        const changed = value < 0 || !last;
+        if (changed) version++;
+        if (last && last.to === index - 1 && (directory || !changed)) last.to = index;
         else result.push ({ from: index, to: index, version });
     }
     return result;

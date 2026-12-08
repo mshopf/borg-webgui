@@ -168,11 +168,27 @@ const { setTimeout: delay } = require('node:timers/promises');
 })();
 `, { mode: 0o755 });
     const job = { id: 'j', kind: 'restore', target: 'b', origin: 'manual', state: 'running', queuedAt: new Date ().toISOString (), message: '',
-        handle: 'lines001', requestedBy: 'alice', params: { archive: '2026-12-01-030000', list: ['srv/'], short: 'srv/', directory: path.join (dir, 'restore') } };
-    const result = await extract (job, { repository: '/repo/b', args: [], env: process.env }, 1);
-    assert.deepEqual (result, { lines: 6, target: path.join (dir, 'restore') });
+        handle: 'lines001', requestedBy: 'alice', params: { archive: '2026-12-01-030000', list: ['srv/'], short: 'srv/', directory: path.join (dir, 'restore/b/2026-12-01-030000/alice-lines001') } };
+    const result = await extract (job, { repository: '/repo/b', root: path.join (dir, 'restore/b'), args: [], env: process.env }, 1);
+    assert.deepEqual (result, { lines: 6, target: path.join (dir, 'restore/b/2026-12-01-030000/alice-lines001') });
     const log = await fs.readFile ('log/lines001.log', 'utf8');
     for (const line of ['srv/a', 'srv/b', 'srv/c', 'srv/ä', 'srv/last', 'warning: one']) assert.ok (log.includes ('\n' + line + '\n'), line);
     assert.ok (!log.includes ('\r'));
     assert.match (log, /Exit code 0, signal null, lines 6\n/);
+});
+
+test ('a restore fails instead of hanging when Borg cannot be started', { timeout: 10000 }, async t => {
+    const dir = await fs.mkdtemp (path.join (os.tmpdir (), 'borg-restore-missing-'));
+    const cwd = process.cwd ();
+    process.chdir (dir);
+    t.after (async () => { process.chdir (cwd); await fs.rm (dir, { recursive: true, force: true }); });
+    // No borg on this PATH: the spawn fails with ENOENT.
+    await fs.mkdir ('empty');
+    const job = { id: 'j', kind: 'restore', target: 'b', origin: 'manual', state: 'running', queuedAt: new Date ().toISOString (), message: '',
+        handle: 'missing01', requestedBy: 'alice', params: { archive: '2026-12-01-030000', list: ['srv/'], short: 'srv/', directory: path.join (dir, 'restore/b/2026-12-01-030000/alice-missing01') } };
+    await fs.mkdir (job.params.directory, { recursive: true });
+    await fs.chmod (job.params.directory, 0o755);
+    await assert.rejects (extract (job, { repository: '/repo/b', root: path.join (dir, 'restore/b'), args: [], env: { PATH: path.join (dir, 'empty') } }, 1), /ENOENT/);
+    // The folder, closed while Borg runs, is open again after the failed attempt.
+    assert.equal ((await fs.stat (job.params.directory)).mode & 0o777, 0o755);
 });

@@ -223,18 +223,19 @@ test ('an older state.db is migrated in place and a newer one is refused', async
     // Version 1 had no sessions table, no job progress, stages or details, and no repository status.
     const db = new DatabaseSync (path.join (dir, 'var/state.db'));
     db.exec (`DROP TABLE sessions; ALTER TABLE jobs DROP COLUMN progress; ALTER TABLE jobs DROP COLUMN stages; ALTER TABLE jobs DROP COLUMN details;
-        DROP TABLE repository_status; DROP TABLE notifications; UPDATE meta SET value = '1' WHERE key = 'schema_version'`);
+        DROP TABLE repository_status; DROP TABLE notifications; ALTER TABLE schedule_destinations DROP COLUMN schedule_hash; ALTER TABLE schedule_destinations DROP COLUMN schedule_since;
+        ALTER TABLE schedule_destinations DROP COLUMN repository; ALTER TABLE schedule_destinations DROP COLUMN repository_since; UPDATE meta SET value = '1' WHERE key = 'schema_version'`);
     db.close ();
     const migrated = await open ();
     assert.equal (runs (migrated).length, 1);
-    migrated.createSession ({ idHash: 'h', user: 'alice', created: 'c', lastSeen: 'l', expires: 'e', address: 'a', userAgent: 'u' });
-    assert.equal (migrated.session ('h').user, 'alice');
+    migrated.createSession ({ idHash: 'h', user: 'alice', created: 'c', lastSeen: 'l', expires: 'e', address: 'a', userAgent: 'u', credential: 'tag' });
+    assert.deepEqual ([migrated.session ('h').user, migrated.session ('h').credential], ['alice', 'tag']);
     migrated.updateJob (runs (migrated)[0].id, item => { item.stages = [{ name: 'create', startedAt: 's', finishedAt: 'f', exitCode: 0 }]; });
     assert.deepEqual (runs (migrated)[0].stages, [{ name: 'create', startedAt: 's', finishedAt: 'f', exitCode: 0 }]);
     migrated.updateRepositoryStatus ('repo', '/backup/repo', status => { status.sizeBytes = 5; });
     assert.equal (migrated.repositoryStatus ('repo', '/backup/repo').sizeBytes, 5);
     const version = Number (migrated.meta ('schema_version'));
-    assert.equal (version, 5);
+    assert.equal (version, 7);
     migrated.setMeta ('schema_version', String (version + 1));
     migrated.close ();
     await assert.rejects (open (), /schema version \d+; this server supports up to version \d+/);

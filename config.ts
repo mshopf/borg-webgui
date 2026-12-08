@@ -70,8 +70,12 @@ export function parseConfigValue (input: unknown): Config {
         }
     };
 }
+/** `etc`, or the directory `BORG_WEBGUI_CONFIG_DIR` names: server.json, management.json and the secrets. */
+export function configurationDirectory (): string {
+    return path.resolve (process.env.BORG_WEBGUI_CONFIG_DIR ?? './etc');
+}
 export function configurationFile (): string {
-    return path.resolve (process.env.BORG_WEBGUI_CONFIG_DIR ?? './etc', 'server.json');
+    return path.join (configurationDirectory (), 'server.json');
 }
 export const MIGRATE_COMMAND = 'npm run setup -- migrate';
 /** Startup refuses a deployment that still only has config.js: it is converted once, never evaluated by the server. */

@@ -1,5 +1,4 @@
-import fs from 'node:fs';
-import { promises as fs_p } from 'node:fs';
+import { closeSync, mkdirSync, openSync, promises as fs_p } from 'node:fs';
 import { promises as stream_p } from 'node:stream';
 import cp from 'node:child_process';
 import { randomBytes, randomUUID } from 'node:crypto';
@@ -8,18 +7,20 @@ import path from 'node:path';
 import readline from 'node:readline';
 import { normalizeRepository } from './backup-repository';
 import { DEFAULT_LOCK_WAIT_SECONDS } from './backup-engine';
-import { BORG_TERMINATION_GRACE_MS, sleep, terminate } from './backup-process';
+import { BORG_TERMINATION_GRACE_MS, BackupLog, sleep, terminate } from './backup-process';
 import { describeHolders, externalLockHolder, isLockTimeout } from './repository-lock';
 import type { RepositoryLocks } from './repository-lock';
 import { permits } from './management-schema';
 import type { ManagedUser } from './management-schema';
+import { INTERRUPTED } from './state-store';
 import type { Job, JobState, RestoreParams, StateStore } from './state-store';
 import { restorePatterns } from './restore-patterns';
+import { plainBelow, sanitizeRestore } from './restore-folder';
 import { Downloads } from './download';
 import type { DownloadOptions } from './download';
 
-/** Snapshot taken when a restore is accepted, so later edits cannot redirect it. Never persisted. */
-export interface RestoreContext { repository?: string; args: string[]; env: NodeJS.ProcessEnv }
+/** Snapshot taken when a restore is accepted, so later edits cannot redirect it; `root` is the restore folder of its destination. Never persisted. */
+export interface RestoreContext { repository?: string; root: string; args: string[]; env: NodeJS.ProcessEnv }
 export interface RestoreRequest {
     /** Destination ID. */
     backup: string;
@@ -50,14 +51,32 @@ export function restoreJob (job: Job | undefined): RestoreJob | undefined {
     if (job?.kind !== 'restore' || !job.handle || !job.requestedBy || !job.params) return undefined;
     return { ...job, kind: 'restore', handle: job.handle, requestedBy: job.requestedBy, params: job.params };
 }
-/** Who may see a restore, read its log and cancel it: the requester, administrators, users with `restore` on its source. */
+/**
+ * Who may see a restore, read its log and cancel it: the requester, administrators, users with `restore`
+ * on its source. A requester is only the account that existed then, not a later one of the same name.
+ */
 export function mayAccessRestore (user: ManagedUser, job: Job, sourceId: string | undefined): boolean {
-    return user.enabled && (user.admin || job.requestedBy === user.id || permits (user, sourceId, 'restore'));
+    const requester = job.requestedBy === user.id && (user.createdAt === undefined || Date.parse (job.queuedAt) >= Date.parse (user.createdAt));
+    return user.enabled && (user.admin || requester || permits (user, sourceId, 'restore'));
 }
 function queuedBehind (job: RestoreJob): string {
     return 'Queued until restore ' + job.handle + ' (' + job.requestedBy + ') has finished';
 }
 function now (): string { return new Date ().toISOString (); }
+function redact (text: string, secret: string | undefined): string { return secret ? text.replaceAll (secret, '[redacted]') : text; }
+/**
+ * A handle no job has, whose log file is created now (exclusively): a handle of a pruned job may come
+ * again, and its new requester must not read the old log.
+ */
+function newHandle (state: StateStore): string {
+    mkdirSync ('log', { recursive: true });
+    for (;;) {
+        const handle = randomBytes (4).toString ('hex');
+        if (state.jobByHandle (handle)) continue;
+        try { closeSync (openSync (path.join ('log', handle + '.log'), 'wx', 0o600)); return handle; }
+        catch (error) { if (!(error instanceof Error && 'code' in error && error.code === 'EEXIST')) throw error; }
+    }
+}
 
 /**
  * Restores run one at a time per repository ("lane") and in parallel across repositories. Before Borg
@@ -79,8 +98,7 @@ export class RestoreQueue {
 
     enqueue (request: RestoreRequest, context: RestoreContext): RestoreJob {
         if (this.stopping) throw Object.assign (Error ('The server is stopping'), { status: 503 });
-        let handle: string;
-        do handle = randomBytes (4).toString ('hex'); while (this.state.jobByHandle (handle));
+        const handle = newHandle (this.state);
         const lane = context.repository ? normalizeRepository (context.repository) : '';
         const ahead = this.current.get (lane);
         const job: RestoreJob = { id: randomUUID (), kind: 'restore', target: request.backup, sourceId: request.sourceId, origin: 'manual', requestedBy: request.user,
@@ -120,13 +138,13 @@ export class RestoreQueue {
     /** Ends every restore; they are recorded as interrupted. */
     async stop (): Promise<void> {
         this.stopping = true;
-        this.downloads.stop ();
+        const downloads = this.downloads.stop ();
         for (const ids of this.pending.values ()) for (const id of ids.splice (0)) {
             this.active.delete (id);
-            this.finish (id, 'interrupted', 'Server stopped before this restore finished');
+            this.finish (id, 'interrupted', INTERRUPTED.restore);
         }
         for (const { controller } of this.active.values ()) controller.abort ();
-        await this.idle ();
+        await Promise.all ([this.idle (), downloads]);
     }
 
     private finish (id: string, state: JobState, message: string): void {
@@ -145,13 +163,14 @@ export class RestoreQueue {
                 this.current.set (lane, job);
                 for (const other of this.pending.get (lane) ?? []) this.state.updateJob (other, item => { item.message = queuedBehind (job); });
                 console.log ('Starting restore process ' + job.handle);
-                const result = await this.runOne (job, entry.context, entry.controller.signal)
+                const outcome = await this.runOne (job, entry.context, entry.controller.signal)
                     .catch ((error: unknown) => ({ error: String (error), lines: 0, target: undefined }));
+                const result = outcome.error === undefined ? outcome : { ...outcome, error: redact (outcome.error, entry.context.env.BORG_PASSPHRASE) };
                 this.active.delete (id);
                 // A cancellation that arrives after Borg completed does not undo the restore.
                 if (result.error === undefined) this.finish (id, 'done', 'finished restoring ' + String (result.lines) + ' entries into ' + String (result.target));
                 else if (!entry.controller.signal.aborted) this.finish (id, 'error', 'error ' + result.error);
-                else if (this.stopping) this.finish (id, 'interrupted', 'Server stopped before this restore finished');
+                else if (this.stopping) this.finish (id, 'interrupted', INTERRUPTED.restore);
                 else this.finish (id, 'cancelled', 'Cancelled');
                 console.log ('Finished restore process ' + job.handle + ' - ' + JSON.stringify (result));
             }
@@ -208,15 +227,14 @@ export async function extract (q: RestoreJob, context: RestoreContext, lockWait 
     // Restore selections can be sensitive: keep the pattern file in a private directory.
     const workDirectory = await fs_p.mkdtemp (path.join (os.tmpdir (), 'borg-restore-'));
     const patternPath = path.join (workDirectory, 'borg-restore-' + q.handle + '.patterns');
-    // Appends: a retried attempt (lock held outside this server) keeps the earlier output.
-    const log = fs.createWriteStream ('log/'+q.handle+'.log', { flags: 'a', mode: 0o600 });
-    // use absolute path for patterns, as borg runs in a directory somewhere else
-    const logFinished = stream_p.finished (log);
-    // Observe write errors immediately, including before Borg's pipelines exist.
-    void logFinished.catch (() => {});
+    // Appends: a retried attempt (lock held outside this server) keeps the earlier output. Borg's
+    // output passes the same passphrase redaction as backup logs.
+    const log = new BackupLog ('log/' + q.handle + '.log', context.env.BORG_PASSPHRASE);
     let pat: fs_p.FileHandle | undefined;
     let killTimer: ReturnType<typeof setTimeout> | undefined;
     let abort: (() => void) | undefined;
+    /** Checks the extracted files and opens the folder again; set once the folder is closed. */
+    let release: (() => Promise<string | undefined>) | undefined;
     try {
         pat = await fs_p.open (patternPath, 'wx', 0o600);
         // Make log data human readable
@@ -233,7 +251,23 @@ export async function extract (q: RestoreJob, context: RestoreContext, lockWait 
 
         const cwd = q.params.directory;
         log.write (`\n***********\n\nrestore path: ${cwd}\n`);
-        await fs_p.mkdir (cwd, { recursive: true });
+        await fs_p.mkdir (context.root, { recursive: true });
+        if (!(await plainBelow (context.root, cwd, { create: true }))) throw Error ('the restore folder is not a plain directory below ' + context.root);
+        // Nobody else may enter the folder until what Borg extracted is checked.
+        const mode = (await fs_p.stat (cwd)).mode & 0o7777;
+        await fs_p.chmod (cwd, 0o700);
+        release = async () => {
+            release = undefined;
+            try {
+                await sanitizeRestore (cwd, change => { log.write (change + '\n'); });
+                await fs_p.chmod (cwd, mode);
+                return undefined;
+            } catch (error) {
+                const problem = 'cannot check the restored files (the folder stays closed): ' + (error instanceof Error ? error.message : String (error));
+                log.write (problem + '\n');
+                return problem;
+            }
+        };
 
         const repo = context.repository;
         if (!repo) throw Error ('No Borg repository configured');
@@ -271,14 +305,19 @@ export async function extract (q: RestoreJob, context: RestoreContext, lockWait 
             }
         };
         const linesOf = (input: NodeJS.ReadableStream) => readline.createInterface ({ input, crlfDelay: Infinity });
-        const stdoutDone = stream_p.pipeline (linesOf (borg.stdout), countit (false), log, { end: false });
-        const stderrDone = stream_p.pipeline (linesOf (borg.stderr), countit (true), log, { end: false });
+        const stdoutLines = linesOf (borg.stdout), stderrLines = linesOf (borg.stderr);
+        const stdoutDone = stream_p.pipeline (stdoutLines, countit (false), log.stream, { end: false });
+        const stderrDone = stream_p.pipeline (stderrLines, countit (true), log.stream, { end: false });
 
         const [ { code, signal: exitSignal } ] = await Promise.all ( [ borg_promise, stdoutDone, stderrDone ] ).catch (async (error: unknown) => {
             terminate (borg);
             // readline only pauses its input; unread output would keep Borg's 'close' from ever firing.
             borg.stdout.destroy ();
             borg.stderr.destroy ();
+            // A destroyed input does not end readline (Borg not started at all, e.g. not installed): without
+            // closing it, the pipelines never settle and the restore lane stays blocked.
+            stdoutLines.close ();
+            stderrLines.close ();
             await Promise.allSettled ([borg_promise, stdoutDone, stderrDone]);
             throw error;
         });
@@ -286,19 +325,19 @@ export async function extract (q: RestoreJob, context: RestoreContext, lockWait 
         log.write ('\n\n***********\n');
         log.write (`Exit code ${code}, signal ${exitSignal}, lines ${lines}\n`);
         if (signal.aborted) log.write ('Cancelled\n');
+        // Also after a failure or a cancellation: a partial restore may contain such files, too.
+        const problem = await release ();
         if (code !== 0 || exitSignal != null) {
             return { error: `Exit code ${code}, signal ${exitSignal}`, lines, target: cwd, lockTimeout: code === 2 && isLockTimeout (tail.join ('\n')) };
         }
+        if (problem !== undefined) return { error: problem, lines, target: cwd };
         return { lines, target: cwd };
     } finally {
         if (abort) signal.removeEventListener ('abort', abort);
         if (killTimer) clearTimeout (killTimer);
+        await release?.();
         await pat?.close ();
-        log.end ();
-        try { await logFinished; }
-        finally {
-            log.destroy ();
-            await fs_p.rm (workDirectory, { recursive: true, force: true });
-        }
+        try { await log.close (); }
+        finally { await fs_p.rm (workDirectory, { recursive: true, force: true }); }
     }
 }

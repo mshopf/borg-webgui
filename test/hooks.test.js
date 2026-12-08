@@ -158,5 +158,8 @@ test ('pull hooks run on the source host in the SSH session, around the remote c
         /The before hook failed with exit code 4; nothing was backed up/);
     await assert.rejects (execute ({ kind: 'backup', destination: pull ({ before: { command: 'sleep 5', timeoutMinutes: 1 } }) }, run (), new AbortController ().signal),
         /The before hook timed out after 1 minute/);
-    assert.deepEqual ((await commands ()).filter (op => op === 'create').length, 1);
+    // Exit code 1 without a trailing newline in the hook output: still a failure, and nothing is pruned.
+    await assert.rejects (execute ({ kind: 'backup', destination: pull ({ before: { command: 'printf snapshot-failed >&2; exit 1', timeoutMinutes: 1 } }) }, run (), new AbortController ().signal),
+        /The before hook failed with exit code 1; nothing was backed up/);
+    assert.deepEqual ((await commands ()).filter (op => op === 'create' || op === 'prune'), ['create', 'prune']);
 });

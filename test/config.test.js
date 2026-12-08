@@ -108,6 +108,30 @@ test ('setup -- migrate converts config.js once: users, server.json and legacy t
     assert.deepEqual (JSON.parse (await fs.readFile ('etc/management.json', 'utf8')), management);
 });
 
+test ('setup -- migrate validates everything before writing, and a retry still imports the users of config.js', { timeout: 60000 }, async t => {
+    const dir = await inTemporaryDirectory (t);
+    const setup = () => spawnSync (process.execPath, [path.resolve (__dirname, '../dist/setup.js'), 'migrate'], { cwd: dir, encoding: 'utf8', timeout: 30000 });
+    // A legacy tree with a forbidden extract argument fails the migration: nothing is written.
+    await fs.writeFile ('config.js', legacyConfig (false).replace ("borg_args: ['--sparse']", "borg_args: ['--exclude-from', '/etc/shadow']"));
+    const refused = setup ();
+    assert.equal (refused.status, 1);
+    assert.match (refused.stderr, /borg_args "--exclude-from" is not allowed/);
+    await assert.rejects (fs.access ('etc/server.json'));
+    await assert.rejects (fs.access ('etc/management.json'));
+    await fs.writeFile ('config.js', legacyConfig (false));
+    const fixed = setup ();
+    assert.equal (fixed.status, 0, fixed.stderr);
+    const users = async () => JSON.parse (await fs.readFile ('etc/management.json', 'utf8')).users.map (user => user.id);
+    assert.deepEqual (await users (), ['admin', 'reader']);
+    // An earlier attempt that stopped after writing server.json: the retry imports the users all the same.
+    await fs.rm ('etc', { recursive: true });
+    await fs.mkdir ('etc');
+    await fs.writeFile ('etc/server.json', JSON.stringify ({ httpPort: 9000 }));
+    const retried = setup ();
+    assert.equal (retried.status, 0, retried.stderr);
+    assert.deepEqual (await users (), ['admin', 'reader']);
+});
+
 test ('the systemd unit starts the built server and lets Borg release its locks on stop', async () => {
     const unit = await fs.readFile (path.resolve (__dirname, '../etc/borg-webgui.service'), 'utf8');
     const settings = {};

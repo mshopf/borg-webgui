@@ -50,7 +50,14 @@ class RepositoryLock {
             signal?.addEventListener ('abort', abort, { once: true });
             this.queue.push (waiter);
             this.pump ();
-            if (this.queue.includes (waiter)) onWait?.([...this.holders]);
+            if (!onWait || !this.queue.includes (waiter)) return;
+            // A failing report must not leave a waiter behind that would later hold the lock with nobody to release it.
+            try { onWait ([...this.holders]); } catch (error) {
+                signal?.removeEventListener ('abort', abort);
+                this.queue = this.queue.filter (item => item !== waiter);
+                reject (error instanceof Error ? error : Error (String (error)));
+                this.pump ();
+            }
         });
     }
     private pump (): void {

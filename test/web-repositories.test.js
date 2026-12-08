@@ -110,13 +110,12 @@ test ('repositories: list, a new repository, Borg ID, Initialize and delete', as
 
 test ('credentials: passphrases are write-only, removable, and conflicts keep the draft', async t => {
     const puts = [];
-    let conflict = false;
     const page = await open (t, (url, options, body, state) => {
         if (url.startsWith ('/api/admin/credentials/') && options.method === 'PUT') {
             puts.push (body);
-            if (conflict) return reply ({ error: 'Credential local-key was changed meanwhile; reload before saving' }, 409);
             const { passphrase, clearPassphrase, ...rest } = body.credential;
             const previous = state.config.credentials.find (item => item.id === rest.id);
+            if (previous && previous.revision !== body.revision) return reply ({ error: 'Credential local-key was changed meanwhile; reload before saving' }, 409);
             const credential = { ...rest, revision: (body.revision ?? 0) + 1, hasPassphrase: passphrase !== undefined || (previous?.hasPassphrase === true && !clearPassphrase) };
             state.config.credentials = [...state.config.credentials.filter (item => item.id !== credential.id), credential];
             return { revision: credential.revision, credential, changes: [] };
@@ -139,22 +138,25 @@ test ('credentials: passphrases are write-only, removable, and conflicts keep th
     // Removing it disables the field and sends only the request to remove it.
     [...panel (1).querySelectorAll ('.edg input[type=checkbox]')][0].click (); await settle ();
     assert.equal (control ('Passphrase').disabled, true);
-    // Someone else changes the credential meanwhile.
-    state.config.credentials[0] = { ...state.config.credentials.find (item => item.id === 'local-key'), name: 'Renamed', revision: 9 };
-    EventSource.instances[0].emit ('config', { changes: [{ collection: 'credentials', id: 'local-key', revision: 9 }] });
-    await settle ();
-    assert.match (panel (1).querySelector ('.notice.warn').textContent, /^Changed by someone else/);
-    conflict = true;
+    // Someone else changes the credential meanwhile; the save is refused before the change event arrives.
+    state.config.credentials = state.config.credentials.map (item => item.id === 'local-key' ? { ...item, name: 'Renamed', revision: 9 } : item);
     button (document, 'Save credential').click (); await settle ();
     assert.deepEqual (puts.at (-1), { revision: 5, credential: { id: 'local-key', name: 'Local array key', clearPassphrase: true } });
     assert.match (panel (1).querySelector ('[role=alert]').textContent, /Not saved: Credential local-key was changed meanwhile/);
+    assert.match (panel (1).querySelector ('.notice.warn').textContent, /^Changed by someone else/);
+    assert.equal (button (document, 'Save credential').disabled, true);
+    // Reload reads the stored credential, not the outdated copy of the page.
     button (panel (1), 'Reload').click (); await settle ();
     assert.equal (control ('Credential name').value, 'Renamed');
     assert.equal (control ('Passphrase').disabled, false);
+    await input (control ('Credential name'), 'Local key');
+    button (document, 'Save credential').click (); await settle ();
+    assert.deepEqual (puts.at (-1), { revision: 9, credential: { id: 'local-key', name: 'Local key' } });
+    EventSource.instances[0].emit ('config', { changes: [{ collection: 'credentials', id: 'local-key', revision: 10 }] });
+    await settle ();
     // Deleting a credential in use is not offered.
     assert.equal (button (document, 'Delete credential').disabled, true);
     // A new credential with only an SSH key.
-    conflict = false;
     button (document, 'Close').click (); await settle ();
     button (panel (1), 'Add credential').click (); await settle ();
     await input (control ('Credential name'), 'Web SSH key');
@@ -227,4 +229,10 @@ test ('repositories: maintenance, Run check, Export key, and checks or disk spac
     assert.equal (row.querySelector ('.st.warn').textContent, '6 days ago');
     assert.equal (row.querySelector ('.disk').className, 'disk low');
     assert.equal (row.querySelector ('.disk').title, '2.9 TB of 12.6 TB free');
+    // A check that timed out or was interrupted shows like a failed one.
+    state.repositories = [{ ...local (), lock: { holders: [], waiting: [] }, lastCheckResult: 'incomplete' }];
+    EventSource.instances[0].emit ('job', { kind: 'check', job: { id: 'chk-3', kind: 'check', repositoryId: 'local', state: 'interrupted', queuedAt: new Date ().toISOString (), origin: 'manual', message: 'Stopped' } });
+    await new Promise (resolve => { setTimeout (resolve, 1100); });
+    await settle ();
+    assert.equal (panel (0).querySelector ('tbody tr .st.fail').textContent, 'Incomplete 6 days ago');
 });

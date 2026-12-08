@@ -1,19 +1,21 @@
 // Restore browser: one backup destination's tree, either with all versions of every entry or as one
 // backup, an archive timeline per entry, and the restore tray (restore, or download as a tar file).
 import { useEffect, useMemo, useRef, useState } from 'preact/hooks';
-import { ApiError, errorText, json, pathUrl, request, saveFile } from './api.js';
+import { ApiError, errorText, json, openDownload, pathUrl, request } from './api.js';
 import { parseArchives, workingDay } from './archives.js';
+import { atLeast } from './access.js';
 import { bytes, count, date } from './format.js';
 import { restoreTarget, stateLabel, tone } from './jobs-model.js';
-import { RestoreModel } from './restore-model.js';
+import { IndexChanged, RestoreModel } from './restore-model.js';
 import { byName, entryPath } from './selection.js';
 import { Check, Empty, Notice, Seg, StatusLabel, useNow, useStore } from './components.js';
 import { Ruler, VersionBars } from './timeline.js';
 import { formatRoute, navigate } from './route.js';
 import { inLatestVersion, lastArchive, present, versions } from './versions.js';
+import type { Loader } from './restore-model.js';
 import type { Entry } from './selection.js';
 import type { RestoreMode, Route } from './route.js';
-import type { ArchivePage, ClientConfig, Job, Overview, Status, TreeNode } from './types.js';
+import type { AccessLevel, ArchivePage, ClientConfig, Job, Overview, Status, TreeNode } from './types.js';
 
 type RestoreRoute = Extract<Route, { view: 'restore' }>;
 const ROW_HEIGHT = 30;
@@ -23,11 +25,11 @@ const OVERSCAN = 20;
 const PIN_SETTLE_MS = 250;
 const modes = [{ value: 'all', label: 'All versions' }, { value: 'one', label: 'One backup' }] as const;
 
-export interface BrowsableSource { id: string; name: string; destinations: { id: string; name: string }[] }
+export interface BrowsableSource { id: string; name: string; access: AccessLevel; destinations: { id: string; name: string }[] }
 /** Sources with the destinations whose restore index the user may browse, by name. */
 export function browsable (overview: Overview, status: Status): BrowsableSource[] {
     const byName = (a: { name: string }, b: { name: string }) => a.name.localeCompare (b.name);
-    return overview.sources.map (source => ({ id: source.id, name: source.name,
+    return overview.sources.map (source => ({ id: source.id, name: source.name, access: source.access,
         destinations: source.destinations.filter (destination => destination.id in status.backups).map (({ id, name }) => ({ id, name })).sort (byName) }))
         .filter (source => source.destinations.length > 0).sort (byName);
 }
@@ -56,15 +58,27 @@ export function RestoreView ({ route }: { route: RestoreRoute }) {
     return <Browser key={route.destination} route={route} destination={route.destination} source={source} sources={sources} config={status.config} />;
 }
 
-function loader (destination: string) {
+/** Requests of the restore browser; each names the revision of the archive table its archive numbers refer to. */
+function loader (destination: string): Loader {
     const base = '/api/data/' + encodeURIComponent (destination) + '/';
-    const notFound = (error: unknown) => {
+    const query = (parameters: Record<string, string | number | undefined>) => {
+        const search = new URLSearchParams ();
+        for (const [key, value] of Object.entries (parameters)) if (value !== undefined) search.set (key, String (value));
+        const text = search.toString ();
+        return text ? '?' + text : '';
+    };
+    const failed = (revision: string | undefined) => (error: unknown): null => {
         if (error instanceof ApiError && error.status === 404) return null;
+        if (error instanceof ApiError && error.status === 409) throw new IndexChanged (revision);
         throw error;
     };
     return {
-        union: (path: string) => json<TreeNode> (base + pathUrl (path)).catch (notFound),
-        page: (path: string, archive: number, cursor: number) => json<ArchivePage> (base + pathUrl (path) + '?archive=' + String (archive) + '&cursor=' + String (cursor)).catch (notFound)
+        archives: async () => {
+            const response = await request ('/api/archives/' + encodeURIComponent (destination));
+            return { names: await response.json () as (string | null)[], revision: response.headers.get ('X-Index-Revision') ?? undefined };
+        },
+        union: (path, revision) => json<TreeNode> (base + pathUrl (path) + query ({ revision })).catch (failed (revision)),
+        page: (path, archive, cursor, revision) => json<ArchivePage> (base + pathUrl (path) + query ({ archive, cursor, revision })).catch (failed (revision))
     };
 }
 
@@ -103,9 +117,10 @@ function Browser ({ route, destination, source, sources, config }: {
     // Load the backups once, then build the tree the route asks for.
     useEffect (() => {
         let cancelled = false;
-        json<(string | null)[]> ('/api/archives/' + encodeURIComponent (destination)).then (names => {
+        const load = loader (destination);
+        load.archives ().then (({ names, revision }) => {
             if (cancelled) return;
-            const created = new RestoreModel (parseArchives (names), loader (destination));
+            const created = new RestoreModel (parseArchives (names), load, revision);
             created.onChange (() => { setVersion (version => version + 1); });
             void created.rebuild (route.mode, created.indexByName (route.archive) ?? created.pin, route.path);
             setModel (created);
@@ -117,7 +132,7 @@ function Browser ({ route, destination, source, sources, config }: {
     // Follow the route: mode and backup rebuild the tree (stepping waits until the pin rests), the path enters a folder.
     useEffect (() => {
         if (!model) return undefined;
-        const pin = model.indexByName (route.archive) ?? model.archives.at (-1)?.index ?? 0;
+        const pin = model.indexByName (route.archive) ?? model.latest ();
         const rebuild = route.mode !== model.mode || (route.mode === 'one' && pin !== model.pin) || (model.busy && route.path !== model.path);
         if (rebuild) {
             const timer = window.setTimeout (() => { void model.rebuild (route.mode, pin, route.path); }, route.mode === model.mode ? PIN_SETTLE_MS : 0);
@@ -129,7 +144,11 @@ function Browser ({ route, destination, source, sources, config }: {
     }, [model, route.mode, route.archive, route.path]);
 
     const go = (change: Partial<RestoreRoute>, replace = true) => { navigate ({ ...route, ...change }, replace); };
-    const pinPosition = model?.position (model.pin);
+    // The backup the route asks for: the ruler and stepping follow it at once, the tree once it is loaded.
+    const requested = model ? model.indexByName (route.archive) ?? model.latest () : undefined;
+    const pinPosition = requested === undefined ? undefined : model?.position (requested);
+    // Restore and download only what the tree shows for the mode and backup asked for.
+    const ready = model !== undefined && !model.busy && model.mode === route.mode && (route.mode === 'all' || model.pin === requested);
     const pinAt = (position: number) => {
         const archive = model?.archives[position];
         if (archive) go ({ archive: archive.name });
@@ -170,13 +189,16 @@ function Browser ({ route, destination, source, sources, config }: {
             {error && <Notice>{error}</Notice>}
             {model && !model.archives.length && <div class="panel"><Empty>This destination has no backups yet.</Empty></div>}
             {model && model.archives.length > 0 && pinPosition !== undefined &&
-                <Tree model={model} route={route} hideMissing={hideMissing} pin={pinPosition} onPin={pinAt} destination={destination} config={config} />}
+                <Tree model={model} route={route} hideMissing={hideMissing} pin={pinPosition} onPin={pinAt} ready={ready} selectable={atLeast (source.access, 'restore')}
+                    destination={destination} config={config} />}
         </div>
     );
 }
 
-function Tree ({ model, route, hideMissing, pin, onPin, destination, config }: {
-    model: RestoreModel; route: RestoreRoute; hideMissing: boolean; pin: number; onPin: (position: number) => void; destination: string; config: ClientConfig;
+/** `selectable`: the user may restore from this source (others only browse). */
+function Tree ({ model, route, hideMissing, pin, onPin, ready, selectable, destination, config }: {
+    model: RestoreModel; route: RestoreRoute; hideMissing: boolean; pin: number; onPin: (position: number) => void; ready: boolean; selectable: boolean;
+    destination: string; config: ClientConfig;
 }) {
     const body = useRef<HTMLDivElement> (null);
     const [scroll, setScroll] = useState ({ top: 0, height: 0 });
@@ -219,18 +241,19 @@ function Tree ({ model, route, hideMissing, pin, onPin, destination, config }: {
         const inPin = model.mode === 'one' ? !ghost : present (history, model.pin);
         const lastIndex = lastArchive (history);
         const deletedAt = inPin && lastIndex !== undefined && lastIndex < latest ? model.archive (lastIndex) : undefined;
-        const tag = !inPin ? <span class="tag">Not in this backup</span>
+        const tag = entry.unresolved ? <span class="tag" title="Not among the loaded entries of this folder; load more entries to check">Not checked</span>
+            : !inPin ? <span class="tag">Not in this backup</span>
             : deletedAt ? <span class="tag gone">Deleted after {deletedAt.time === undefined ? deletedAt.day : workingDay (deletedAt.time)}</span> : null;
         const fileVersions = entry.directory ? 0 : versions (history);
         // Size and time describe the newest version; in one backup they only apply when it holds that version.
-        const latestMetadata = model.mode === 'all' || (history !== undefined && inLatestVersion (history, model.pin));
-        const size = entry.directory ? entry.node.S : entry.node.s;
+        const latestMetadata = model.mode === 'all' || (history === undefined ? !ghost && model.pin === latest : inLatestVersion (history, model.pin));
+        const size = entry.directory ? entry.node.S : latestMetadata ? entry.node.s : undefined;
         const name = entry.name + (entry.directory ? '/' : '');
         return (
             <div key={entryPath (entry) + (ghost ? ' ghost' : '')} class={'row' + (entry.selected === true ? ' selected' : '') + (inPin ? '' : ' dim')}>
                 <span>
-                    <input type="checkbox" checked={entry.selected === true} indeterminate={entry.selected === false} disabled={ghost}
-                        aria-label={'Select ' + name} onChange={() => { model.toggle (entry); }} />
+                    {selectable && <input type="checkbox" checked={entry.selected === true} indeterminate={entry.selected === false} disabled={ghost}
+                        aria-label={'Select ' + name} onChange={() => { model.toggle (entry); }} />}
                 </span>
                 <span class="name" style={indent}>
                     {entry.directory && !ghost
@@ -263,15 +286,16 @@ function Tree ({ model, route, hideMissing, pin, onPin, destination, config }: {
                 <span>Modified</span>
                 <span class="timeline"><Ruler archives={model.archives} pin={pin} onPin={onPin} /></span>
             </div>
-            <div class="tbody" ref={body} aria-busy={model.busy}>
+            <div class="tbody" ref={body} aria-busy={!ready}>
                 {model.error && <Notice action={<button type="button" class="btn s" onClick={() => { model.error = undefined; void model.rebuild (model.mode, model.pin); }}>Reload</button>}>{model.error}</Notice>}
+                {model.notice && <Notice tone="info">{model.notice}</Notice>}
                 {!base && !model.busy && model.missing && <Empty>This folder is not in {model.mode === 'one' ? 'this backup' : 'any backup'}. <a href={formatRoute ({ ...route, path: '' })}>Show the top folder</a></Empty>}
                 {!base && model.busy && <Empty>Loading…</Empty>}
                 <div style={{ height: String (first * ROW_HEIGHT) + 'px' }} />
                 {rows.slice (first, last).map ((item, index) => row (item, first + index))}
                 <div style={{ height: String ((rows.length - last) * ROW_HEIGHT) + 'px' }} />
             </div>
-            <Tray model={model} destination={destination} config={config} onPin={index => { const position = model.position (index); if (position !== undefined) onPin (position); }} />
+            {selectable && <Tray model={model} ready={ready} destination={destination} config={config} onPin={index => { const position = model.position (index); if (position !== undefined) onPin (position); }} />}
         </div>
     );
 }
@@ -283,7 +307,8 @@ function describe (paths: readonly string[]): string {
     return names.slice (0, 2).join (', ') + ' and ' + String (names.length - 2) + ' more';
 }
 
-function Tray ({ model, destination, config, onPin }: { model: RestoreModel; destination: string; config: ClientConfig; onPin: (index: number) => void }) {
+/** `ready`: the tree and the selection belong to the backup and mode the route asks for. */
+function Tray ({ model, ready, destination, config, onPin }: { model: RestoreModel; ready: boolean; destination: string; config: ClientConfig; onPin: (index: number) => void }) {
     const store = useStore ();
     const now = useNow (5000);
     const [confirming, setConfirming] = useState (false);
@@ -297,19 +322,22 @@ function Tray ({ model, destination, config, onPin }: { model: RestoreModel; des
     const paths = model.selectedPaths ();
     const options = model.mode === 'all' ? model.options (summary) : [];
     const archive = model.archive (model.restoreArchive ());
+    const unresolved = model.unresolved ();
     const job = handle ? store.restoreByHandle (handle) : undefined;
-    const large = summary.count > config.max_restore_entries_trivial || summary.size > config.max_restore_size_trivial;
+    // The index keeps only the newest size of an entry: older versions of unknown size always need a confirmation.
+    const large = !summary.sizeKnown || summary.count > config.max_restore_entries_trivial || summary.size > config.max_restore_size_trivial;
     const downloads = store.status?.downloads;
     const maxBytes = downloads?.maxBytes ?? null;
-    const tooLarge = maxBytes !== null && summary.size > maxBytes;
-    const amount = (summary.count === 1 ? '1 file' : 'up to ' + count (summary.count) + ' files') + ', ' + bytes (summary.size);
+    const tooLarge = maxBytes !== null && summary.sizeKnown && summary.size > maxBytes;
+    const files = summary.count === 1 ? '1 file' : 'up to ' + count (summary.count) + ' files';
+    const amount = files + ', ' + (summary.sizeKnown ? bytes (summary.size) : 'size unknown for older versions');
     // Any change of the selection or the backup ends a pending confirmation.
     const key = paths.join ('\n') + '|' + String (archive?.index);
     useEffect (() => { setConfirming (false); setError (undefined); setRefused (undefined); }, [key]);
     const unavailable = (reason: unknown) => reason instanceof ApiError && reason.status === 404 ? 'this backup is no longer available. Reload the page.' : errorText (reason);
 
     const restore = async () => {
-        if (!archive) return;
+        if (!archive || !ready) return;
         if (large && !confirming) { setConfirming (true); return; }
         setConfirming (false);
         setRefused (undefined);
@@ -323,7 +351,7 @@ function Tray ({ model, destination, config, onPin }: { model: RestoreModel; des
             setError ('Restore not started: ' + unavailable (reason));
         } finally { setSubmitting (false); }
     };
-    // The browser receives the whole file before saving it; the selection stays for a restore instead.
+    // The server checks the download and answers a one-time link; the browser saves the file itself. The selection stays for a restore instead.
     const download = async () => {
         if (!archive) return;
         setConfirming (false);
@@ -331,9 +359,10 @@ function Tray ({ model, destination, config, onPin }: { model: RestoreModel; des
         setDownloading (true);
         setError (undefined);
         try {
-            const response = await request ('/api/restore/' + encodeURIComponent (destination) + '/tar',
-                { method: 'POST', body: { archive: archive.name, list: paths, estimatedBytes: summary.size } });
-            await saveFile (response, destination + '-' + archive.name + '.tar');
+            const { url } = await json<{ url: string }> ('/api/restore/' + encodeURIComponent (destination) + '/tar',
+                // Without a known size the server checks its limit on the bytes it sends.
+                { method: 'POST', body: { archive: archive.name, list: paths, ...summary.sizeKnown ? { estimatedBytes: summary.size } : {} } });
+            openDownload (url);
         } catch (reason) {
             if (reason instanceof ApiError && (reason.status === 409 || reason.status === 413)) setRefused (reason.message);
             else setError ('Not downloaded: ' + unavailable (reason));
@@ -376,17 +405,18 @@ function Tray ({ model, destination, config, onPin }: { model: RestoreModel; des
                     ) : <span class="tag gone">No backup holds all selected entries</span>}
             </div>
             {model.dropped > 0 && <span class="muted">{model.dropped === 1 ? '1 selected item is' : String (model.dropped) + ' selected items are'} not in this backup.</span>}
-            {confirming && <span class="tag gone">Large restore: {amount}</span>}
+            {unresolved > 0 && <span class="muted">{unresolved === 1 ? '1 selected item is' : String (unresolved) + ' selected items are'} not checked in this backup yet.</span>}
+            {confirming && <span class="tag gone">{summary.sizeKnown ? 'Large restore: ' + amount : 'Size unknown: ' + files}</span>}
             <div class="acts">
                 <button type="button" class="btn" onClick={() => { if (confirming) setConfirming (false); else model.clearSelection (); }}>{confirming ? 'Cancel' : 'Clear'}</button>
                 {downloads?.enabled && !confirming && (
-                    <button type="button" class="btn" disabled={!archive || downloading || tooLarge}
+                    <button type="button" class="btn" disabled={!archive || !ready || downloading || tooLarge}
                         title={tooLarge && maxBytes !== null ? 'Downloads may be up to ' + bytes (maxBytes) + '; restore instead' : 'Save the selection as a tar file'}
                         onClick={() => { void download (); }}>{downloading ? 'Downloading…' : 'Download as .tar'}</button>
                 )}
-                <button type="button" class="btn primary" disabled={!archive || submitting} onClick={() => { void restore (); }}>{confirming ? 'Restore anyway' : 'Restore'}</button>
+                <button type="button" class="btn primary" disabled={!archive || !ready || submitting} onClick={() => { void restore (); }}>{confirming ? 'Restore anyway' : 'Restore'}</button>
             </div>
-            {refused && <Notice tone="warn" action={<button type="button" class="btn s" onClick={() => { void restore (); }}>Restore</button>}>Not downloaded: {refused}</Notice>}
+            {refused && <Notice tone="warn" action={<button type="button" class="btn s" disabled={!ready} onClick={() => { void restore (); }}>Restore</button>}>Not downloaded: {refused}</Notice>}
             {error && <Notice>{error}</Notice>}
         </div>
     );

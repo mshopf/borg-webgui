@@ -4,13 +4,15 @@ const { test } = require ('node:test');
 const assert = require ('node:assert/strict');
 const { webDom, settle, reply, texts, button } = require ('./web-dom');
 const { admin, emptyStatus, emptyOverview } = require ('./web-fixtures');
+const { sourceSchema } = require ('../dist/management-schema');
 
 const schedule = { frequency: 'daily', timezone: 'Europe/Berlin', times: ['03:00'], weekdays: [1, 2, 3, 4, 5, 6, 7], monthdays: [1], catchUpHours: 0 };
 const fileserver = () => ({ id: 'fileserver', name: 'File server', revision: 3, origin: { type: 'local' }, paths: ['/srv/projects', '/home'],
     exclude: { templates: ['linux', 'webgui'], patterns: ['*/.snapshots'] }, options: { oneFileSystem: true, excludeCaches: true }, hooks: { before: null },
-    restore: { directory: './restore', keepDays: 0, extractArgs: [] }, note: 'unknown to the editor',
+    restore: { directory: './restore', keepDays: 0, extractArgs: [] },
+    // indexFile (migrated legacy trees) is a field of the schema that the editor does not show.
     destinations: [{ id: 'fileserver-local', name: 'Local array', repository: 'local', enabled: true, schedule, retention: { enabled: true, daily: 14, weekly: 8, monthly: 24, yearly: 10 },
-        compression: 'lz4', timeoutMinutes: 720, index: true, extraPatterns: [] }] });
+        compression: 'lz4', timeoutMinutes: 720, index: true, extraPatterns: [], indexFile: 'data/legacy/fileserver-local-data-tree.bin' }] });
 const configuration = () => ({
     sources: [fileserver ()],
     repositories: [{ id: 'local', name: 'Local array', revision: 1, location: '/backup/borg', maintenance: { compact: 'never', checkEveryDays: 0, verifyData: false }, keyExportedAt: null },
@@ -160,10 +162,9 @@ test ('sources: edits count changed fields, conflicts keep the draft, external s
     await changed ();
     assert.match (document.querySelector ('.notice.warn').textContent, /^Changed by someone else/);
     assert.equal (field ('Name').value, 'Files');
-    // Saving anyway is refused; the draft stays until Reload.
-    button (document, 'Save source').click (); await settle ();
-    assert.equal (puts.at (-1).revision, 4);
-    assert.match (document.querySelector ('[role=alert]').textContent, /Not saved: Source fileserver was changed meanwhile/);
+    // The revision read is outdated: no saving until Reload; the draft stays until then.
+    assert.equal (button (document, 'Save source').disabled, true);
+    assert.equal (puts.length, 0);
     assert.equal (field ('Name').value, 'Files');
     button (document, 'Reload').click (); await settle ();
     assert.equal (field ('Name').value, 'File server');
@@ -184,8 +185,47 @@ test ('sources: edits count changed fields, conflicts keep the draft, external s
     assert.deepEqual (external.source.paths, []);
     assert.equal ('retention' in external.source.destinations[0], false);
     assert.equal ('compression' in external.source.destinations[0], false);
-    // Fields the editor does not show or did not touch are sent back as read.
-    assert.deepEqual ([external.source.hooks, external.source.restore.keepDays, external.source.note], [{ before: null }, 0, 'unknown to the editor']);
+    // Fields the editor does not show or did not touch are sent back as read, in a form the server accepts.
+    assert.deepEqual ([external.source.hooks, external.source.restore.keepDays, external.source.destinations[0].indexFile], [{ before: null }, 0, 'data/legacy/fileserver-local-data-tree.bin']);
+    assert.equal (sourceSchema.parse (external.source).destinations[0].indexFile, 'data/legacy/fileserver-local-data-tree.bin');
+    assert.equal (document.querySelector ('.head .hint').textContent, 'Saved');
+});
+
+test ('sources: Reload after a refused save reads the stored source; when that fails, the draft stays', async t => {
+    const puts = [];
+    let configDown = false;
+    const page = await open (t, '#/sources/fileserver', (url, options, body, state) => {
+        if (url === '/api/admin/sources/fileserver' && options.method === 'PUT') {
+            puts.push (body);
+            if (body.revision !== state.config.sources[0].revision) return reply ({ error: 'Source fileserver was changed meanwhile; reload before saving' }, 409);
+            const source = { ...body.source, revision: body.revision + 1 };
+            state.config.sources = [source];
+            return { revision: source.revision, source, changes: [] };
+        }
+        if (url === '/api/admin/config' && configDown) return reply ({ error: 'The server is restarting' }, 503);
+        return undefined;
+    });
+    const { document, input, field, state } = page;
+    // Saved elsewhere; the change event has not arrived.
+    state.config.sources[0] = { ...fileserver (), paths: ['/srv'], revision: 4 };
+    await input (field ('Name'), 'Files');
+    button (document, 'Save source').click (); await settle ();
+    assert.match (document.querySelector ('[role=alert]').textContent, /Not saved: Source fileserver was changed meanwhile/);
+    assert.match (document.querySelector ('.notice.warn').textContent, /^Changed by someone else/);
+    assert.equal (button (document, 'Save source').disabled, true);
+    configDown = true;
+    button (document, 'Reload').click (); await settle ();
+    assert.equal (document.querySelector ('[role=alert]').textContent, 'Not reloaded: The server is restarting');
+    assert.equal (field ('Name').value, 'Files');
+    assert.ok (document.querySelector ('.notice.warn'));
+    configDown = false;
+    button (document, 'Reload').click (); await settle ();
+    assert.equal (field ('Paths, one per line').value, '/srv');
+    assert.equal (field ('Name').value, 'File server');
+    assert.equal (document.querySelector ('.notice'), null);
+    await input (field ('Name'), 'Files');
+    button (document, 'Save source').click (); await settle ();
+    assert.deepEqual (puts.map (put => put.revision), [3, 4]);
     assert.equal (document.querySelector ('.head .hint').textContent, 'Saved');
 });
 
@@ -253,7 +293,8 @@ test ('sources: hooks with time limits, removal of old restores, and no hooks fo
     assert.deepEqual (puts[0].source.hooks, { before: { command: 'lvcreate -s -n snap -L 5G vg/home && mount /dev/vg/snap /mnt/snap', timeoutMinutes: 15 },
         after: { command: 'umount /mnt/snap; lvremove -f vg/snap', timeoutMinutes: 10 } });
     assert.equal (puts[0].source.restore.keepDays, 14);
-    assert.equal (puts[0].source.note, 'unknown to the editor');
+    assert.equal (puts[0].source.destinations[0].indexFile, 'data/legacy/fileserver-local-data-tree.bin');
+    assert.equal (sourceSchema.safeParse (puts[0].source).success, true);
     // An empty command removes the hook; on another host the hook runs there.
     await input (control ('Before backup command'), ' ');
     assert.equal (control ('Before backup time limit in minutes'), null);

@@ -20,6 +20,14 @@ export interface JobItem {
 
 export function active (state: JobState): boolean { return state === 'queued' || state === 'waiting' || state === 'running'; }
 
+/** The end of a log, at most `limit` characters: from the first line that starts within them, else cut inside a line. */
+export function capLog (text: string, limit: number): { text: string; truncated: boolean } {
+    if (text.length <= limit) return { text, truncated: false };
+    const start = text.length - limit;
+    const newline = text.indexOf ('\n', start);
+    return { text: text.slice (newline === -1 ? start : newline + 1), truncated: true };
+}
+
 /** "Web to Local array"; a destination named like its source is named alone. */
 export function jobTitle (job: Job, names: JobNames): string {
     const destination = names.destination ?? job.destinationId ?? job.repositoryId ?? '';
