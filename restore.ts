@@ -305,14 +305,19 @@ export async function extract (q: RestoreJob, context: RestoreContext, lockWait 
             }
         };
         const linesOf = (input: NodeJS.ReadableStream) => readline.createInterface ({ input, crlfDelay: Infinity });
-        const stdoutDone = stream_p.pipeline (linesOf (borg.stdout), countit (false), log.stream, { end: false });
-        const stderrDone = stream_p.pipeline (linesOf (borg.stderr), countit (true), log.stream, { end: false });
+        const stdoutLines = linesOf (borg.stdout), stderrLines = linesOf (borg.stderr);
+        const stdoutDone = stream_p.pipeline (stdoutLines, countit (false), log.stream, { end: false });
+        const stderrDone = stream_p.pipeline (stderrLines, countit (true), log.stream, { end: false });
 
         const [ { code, signal: exitSignal } ] = await Promise.all ( [ borg_promise, stdoutDone, stderrDone ] ).catch (async (error: unknown) => {
             terminate (borg);
             // readline only pauses its input; unread output would keep Borg's 'close' from ever firing.
             borg.stdout.destroy ();
             borg.stderr.destroy ();
+            // A destroyed input does not end readline (Borg not started at all, e.g. not installed): without
+            // closing it, the pipelines never settle and the restore lane stays blocked.
+            stdoutLines.close ();
+            stderrLines.close ();
             await Promise.allSettled ([borg_promise, stdoutDone, stderrDone]);
             throw error;
         });
