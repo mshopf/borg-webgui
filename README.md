@@ -44,9 +44,9 @@ npm run setup -- admin      # creates etc/server.json if necessary and the admin
 npm start                   # builds, then runs node --enable-source-maps dist/server.js
 ```
 
-`setup` asks for the password (at least 12 characters) without echoing it and stores only an Argon2 hash; `npm run setup -- NAME` creates another administrator. Open `http://SERVER:8080/` (the default `httpPort`), sign in, and set up **Repositories**, **Sources** and **Access** (see [the web UI](#using-the-web-ui)). For a permanent installation use the [systemd unit](#running-as-a-service).
+`setup` asks for the password (at least 12 characters) without echoing it and stores only an Argon2 hash; `npm run setup -- NAME` creates another administrator. Open `http://127.0.0.1:8080/` (the default `httpPort`), sign in, and set up **Repositories**, **Sources** and **Access** (see [the web UI](#using-the-web-ui)). For a permanent installation use the [systemd unit](#running-as-a-service).
 
-The server log goes to stdout. The server only needs a restart when `httpPort`, `httpsPort` or the server code change; changes of `server.json`, of the configuration and of the restore indexes are picked up by watchers.
+The server log goes to stdout. The server only needs a restart when the listening ports, `httpHost`, `trustProxy` or the server code change; changes of `server.json`, of the configuration and of the restore indexes are picked up by watchers.
 
 ## Configuration files
 
@@ -67,10 +67,16 @@ Configuration and state files are written `0600`; back up `etc` securely. Backup
 
 ### Server settings
 
-`etc/server.json` holds the server's settings (see `etc/server.example.json`); changes apply without a restart, except the ports:
+`etc/server.json` holds the server's settings (see `etc/server.example.json`); changes apply without a restart, except the ports, bind address and proxy trust settings.
 
 - `httpPort`, `httpsPort`:\
   If both are set, http only redirects to https. https requires a [proper certificate](#certificates) in `ssl/server.key` and `ssl/server.crt`
+- `httpHost`, `trustProxy`, `hsts_max_age`
+
+  HTTP binds to `127.0.0.1` by default, including redirects. For remote access use HTTPS directly or a TLS reverse proxy. If the proxy is on a different host, bind HTTP to a private address and restrict access to that proxy. Set `trustProxy` to its address or subnet (or a list), or `false` for direct connections. The default trusts loopback. Preserve Host and overwrite X-Forwarded-For and X-Forwarded-Proto at the proxy so client throttling and secure cookies use the right address and protocol. HTTPS responses advertise HSTS for 31536000 seconds by default. Use 0 to disable this header.
+- Restore limits
+
+  `max_restore_jobs` caps queued and active restores together (100). `restore_queue_timeout_ms` limits the initial wait, including the repository lock (7 days). `restore_timeout_ms` limits each extraction (72 hours) and `restore_kill_grace_ms` allows 60 seconds before forced termination. Timer values are positive milliseconds up to 2147483647. `max_job_log_bytes` caps captured Borg output per extraction (256 MiB). Borg continues after the log fills. Keep restore roots and their parents service-owned and protected against writes by recipients.
 - `max_cache_entries`:\
   Maximum number of cache entries kept in the server before purging
 - `max_status_entries`:\

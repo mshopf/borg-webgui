@@ -21,7 +21,8 @@ export function indexRevision (archives: readonly (string | null)[]): string {
  */
 export class RestoreTrees {
     private trees = Object.create (null) as Record<string, TreeEntry>;
-    private reloads = Object.create (null) as Record<string, number>;
+    private retries = new Map<string, NodeJS.Timeout> ();
+    private closed = false;
     private watchers = Object.create (null) as Record<string, fs.FSWatcher>;
     private syncing: Promise<void> = Promise.resolve ();
     constructor (private destinations: () => DestinationPlan[]) {}
@@ -41,11 +42,13 @@ export class RestoreTrees {
         return this.syncing;
     }
     private async synchronize (): Promise<void> {
+        if (this.closed) return;
         const current = new Map<string, DestinationPlan> ();
         for (const plan of this.destinations ()) if (plan.index && await indexMatchesRepository (plan)) current.set (plan.id, plan);
         for (const [id, entry] of Object.entries (this.trees)) {
             const plan = current.get (id);
             if (plan && treeFile (plan) === entry.file) continue;
+            clearTimeout (this.retries.get (id)); this.retries.delete (id);
             this.watchers[id]?.close (); delete this.watchers[id];
             await withTree (entry, async () => { await entry.db.close (); delete this.trees[id]; });
         }
@@ -53,11 +56,14 @@ export class RestoreTrees {
             if (this.trees[plan.id]) continue;
             // A broken file must not stop the others.
             try { this.watch (await this.load (treeFile (plan))); }
-            catch (error) { console.error ('opening ' + treeFile (plan) + ': ' + String (error)); }
+            catch (error) { this.retry (plan.id, error); }
         }
     }
 
     async close (): Promise<void> {
+        this.closed = true;
+        await this.syncing.catch (() => {});
+        for (const timer of this.retries.values ()) clearTimeout (timer);
         for (const watcher of Object.values (this.watchers)) watcher.close ();
         for (const entry of Object.values (this.trees)) await entry.db.close ();
     }
@@ -88,29 +94,32 @@ export class RestoreTrees {
         return name;
     }
 
+    private retry (name: string, error: unknown): void {
+        if (this.closed) return;
+        console.error ('Cannot reload tree ' + name, error);
+        clearTimeout (this.retries.get (name));
+        this.retries.set (name, setTimeout (() => { this.reload (name); }, 5000).unref ());
+    }
+
+    /** Serialize watcher events with configuration changes. Watch before reopening so a second
+     * replacement during the read queues another reload. Keep the last good tree on read failure. */
+    private reload (name: string): void {
+        if (this.closed) return;
+        this.syncing = this.syncing.catch (() => {}).then (async () => {
+            const entry = this.trees[name];
+            if (!entry) { await this.synchronize (); return; }
+            this.watch (name);
+            await withTree (entry, () => this.load (entry.file, entry));
+        }).catch ((error: unknown) => { this.retry (name, error); });
+    }
+
     private watch (name: string): void {
-        this.reloads[name] ??= 0;
+        clearTimeout (this.retries.get (name)); this.retries.delete (name);
         this.watchers[name]?.close ();
         const entry = this.trees[name];
-        if (!entry) return;
-        this.watchers[name] = fs.watch (entry.file, { persistent: false }, evt => {
-            void (async () => {
-                console.log ('borg_backup_tree watch @' + evt);
-                // A replaced file needs a new watcher.
-                if (evt === 'rename') this.watch (name);
-                // One change can raise several events; reload once more if another arrives meanwhile.
-                this.reloads[name] = (this.reloads[name] ?? 0) + 1;
-                if (this.reloads[name] === 1) {
-                    do {
-                        const current = this.trees[name];
-                        if (current) await withTree (current, () => this.load (current.file, current));
-                        this.reloads[name] = (this.reloads[name] ?? 0) > 1 ? 1 : 0;
-                    } while (this.reloads[name]);
-                }
-            }) ().catch ((error: unknown) => {
-                this.reloads[name] = 0;
-                console.error ('Cannot reload tree ' + name, error);
-            });
-        });
+        if (!entry || this.closed) return;
+        const watcher = fs.watch (entry.file, { persistent: false }, () => { this.reload (name); });
+        watcher.once ('error', error => { this.retry (name, error); });
+        this.watchers[name] = watcher;
     }
 }

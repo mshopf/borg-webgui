@@ -19,5 +19,6 @@ export function errorHandler (error: unknown, _req: Request, res: Response, next
     if (res.headersSent) { next (error); return; }
     const status = typeof error === 'object' && error !== null && 'status' in error &&
         typeof error.status === 'number' && error.status >= 400 && error.status < 600 ? error.status : 500;
+    if (status === 429) res.set ('Retry-After', '60');
     res.status (status).json ({ error: status < 500 && error instanceof Error ? error.message : 'Request failed' });
 }

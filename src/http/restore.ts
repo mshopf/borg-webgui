@@ -12,8 +12,9 @@ import type { Config } from '../types';
 
 // Paths become Borg pattern lines: a line break would inject another pattern.
 const restoreRequest = z.object ({
-    archive: z.string (),
-    list: z.array (z.string ().min (1).refine (item => !/[\r\n\0]/.test (item))).min (1)
+    archive: z.string ().min (1).max (255).regex (/^[^/\\\0\r\n]+$/).refine (name => name !== '.' && name !== '..'),
+    list: z.array (z.string ().min (1).max (4096).refine (item => !/[\r\n\0]/.test (item) &&
+        !item.startsWith ('/') && !item.split ('/').some (part => part === '.' || part === '..'))).min (1).max (10000)
 });
 /** A download may say how large the client expects it to be: over `download_max_bytes`, it is refused at once. */
 const downloadRequest = restoreRequest.extend ({ estimatedBytes: z.number ().int ().min (0).optional () });

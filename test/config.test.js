@@ -26,6 +26,8 @@ const legacyConfig = hooks => `{
 test ('server.json settings have defaults and the example is valid', async () => {
     const result = parseConfigValue ({});
     assert.equal (result.max_cache_entries, 5000);
+    assert.deepEqual ([result.httpHost, result.trustProxy, result.hsts_max_age], ['127.0.0.1', 'loopback', 31536000]);
+    assert.deepEqual ([result.max_restore_jobs, result.restore_timeout_ms, result.max_job_log_bytes], [100, 72 * 3600000, 256 * 1024 * 1024]);
     assert.equal (result.max_status_entries, 30);
     assert.equal (result.stale_hours, 36);
     assert.deepEqual ([result.maintenance_time, result.low_disk_percent, result.sendmail_path], ['05:00', 10, '/usr/sbin/sendmail']);
@@ -38,7 +40,8 @@ test ('server.json settings have defaults and the example is valid', async () =>
 });
 
 test ('invalid settings are rejected at their untyped boundary', () => {
-    for (const value of [null, [], { httpPort: '8080' }, { httpsPort: 65536 }, { max_cache_entries: -1 }, { max_status_entries: 1.5 },
+    for (const value of [null, [], { httpPort: '8080' }, { httpHost: '' }, { trustProxy: true }, { max_restore_jobs: 0 },
+        { restore_timeout_ms: 2147483648 }, { restore_queue_timeout_ms: -1 }, { max_job_log_bytes: 0 }, { httpsPort: 65536 }, { max_cache_entries: -1 }, { max_status_entries: 1.5 },
         { stale_hours: 0 }, { client_config: [] }, { maintenance_time: '5:00' }, { maintenance_time: '24:00' }, { low_disk_percent: 101 }, { sendmail_path: 'sendmail' }, { download_max_bytes: -1 }]) {
         assert.throws (() => parseConfigValue (value));
     }

@@ -186,9 +186,53 @@ test ('a restore fails instead of hanging when Borg cannot be started', { timeou
     await fs.mkdir ('empty');
     const job = { id: 'j', kind: 'restore', target: 'b', origin: 'manual', state: 'running', queuedAt: new Date ().toISOString (), message: '',
         handle: 'missing01', requestedBy: 'alice', params: { archive: '2026-12-01-030000', list: ['srv/'], short: 'srv/', directory: path.join (dir, 'restore/b/2026-12-01-030000/alice-missing01') } };
-    await fs.mkdir (job.params.directory, { recursive: true });
-    await fs.chmod (job.params.directory, 0o755);
     await assert.rejects (extract (job, { repository: '/repo/b', root: path.join (dir, 'restore/b'), args: [], env: { PATH: path.join (dir, 'empty') } }, 1), /ENOENT/);
     // The folder, closed while Borg runs, is open again after the failed attempt.
-    assert.equal ((await fs.stat (job.params.directory)).mode & 0o777, 0o755);
+    assert.equal ((await fs.stat (job.params.directory)).mode & 0o777, 0o777 & ~process.umask ());
+});
+
+test ('restore capacity, queue expiry and extraction timeout release their slots', { timeout: 10000 }, async t => {
+    const dir = await fs.mkdtemp (path.join (os.tmpdir (), 'borg-limits-'));
+    const cwd = process.cwd ();
+    process.chdir (dir);
+    t.after (async () => { process.chdir (cwd); await fs.rm (dir, { recursive: true, force: true }); });
+    const state = await StateStore.open (path.join (dir, 'var'));
+    t.after (() => state.close ());
+    const locks = new RepositoryLocks ();
+    const release = await locks.acquire ('/repo', 'exclusive', 'busy');
+    const queue = new RestoreQueue (state, locks, {
+        limits: () => ({ max_restore_jobs: 2, restore_queue_timeout_ms: 100, restore_timeout_ms: 100 }),
+        runner: (_job, _context, _wait, signal) => new Promise (resolve => {
+            signal.addEventListener ('abort', () => resolve ({ error: 'stopped', target: dir, lines: 0 }), { once: true });
+        })
+    });
+    const submit = () => queue.enqueue ({ backup: 'b', sourceId: 's', archive: 'a', list: ['f'], user: 'alice', directory: dir },
+        { repository: '/repo', root: dir, args: [], env: {} });
+    const first = submit (), pending = submit ();
+    assert.throws (submit, { status: 429 });
+    await until (() => state.job (pending.id).finishedAt, 'queue expiry');
+    release ();
+    await queue.idle ();
+    for (const job of [first, pending]) assert.match (state.job (job.id).message, /expired/);
+    const running = submit ();
+    await until (() => state.job (running.id).finishedAt, 'extraction timeout');
+    assert.match (state.job (running.id).message, /timeout/);
+    assert.equal (state.job (running.id).state, 'error');
+});
+
+test ('restore output is bounded for a long unterminated line and an existing folder is refused', async t => {
+    const dir = await fs.mkdtemp (path.join (os.tmpdir (), 'borg-log-limit-'));
+    const cwd = process.cwd ();
+    process.chdir (dir);
+    t.after (async () => { process.chdir (cwd); await fs.rm (dir, { recursive: true, force: true }); });
+    await fs.writeFile ('borg', '#!/usr/bin/env node\nprocess.stdout.write(Buffer.alloc(8*1024*1024,120));', { mode: 0o755 });
+    const job = { target: 'b', queuedAt: new Date ().toISOString (), handle: 'limit001', requestedBy: 'alice',
+        params: { archive: 'a', list: ['f'], directory: path.join (dir, 'restore/a/alice-limit001') } };
+    const run = () => extract (job, { repository: '/repo', root: path.join (dir, 'restore'), args: [],
+        env: { ...process.env, PATH: dir + path.delimiter + process.env.PATH } }, 1, undefined, { logBytes: 32 });
+    assert.equal ((await run ()).lines, 1);
+    const log = await fs.readFile ('log/limit001.log', 'utf8');
+    assert.equal (log.match (/limit reached/g).length, 1);
+    assert.ok (log.length < 2048);
+    await assert.rejects (run (), { code: 'EEXIST' });
 });

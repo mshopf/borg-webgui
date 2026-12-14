@@ -186,3 +186,15 @@ test ('the revision of an archive table changes when a prune and a new backup ke
     assert.equal (indexRevision ([null, 'a-2024-01-01-120000']), indexRevision ([null, 'a-2024-01-01-120000']));
     assert.notEqual (indexRevision ([null, 'a-2024-01-01-120000', 'a-2024-01-02-120000']), indexRevision ([null, 'a-2024-01-02-120000', 'a-2024-01-03-120000']));
 });
+
+for (const mode of ['-m', '-i']) {
+    test (`index preserves filenames matching Object properties (${mode})`, async t => {
+        const { dir, names, run } = await fixture (t);
+        const keys = ['__proto__', 'constructor', 'hasOwnProperty', 'toString'];
+        await fs.writeFile (path.join (dir, names[0]), keys.map ((name, i) => JSON.stringify (file (name, i + 1))).join ('\n'));
+        run ('-c', mode, 'test-data-tree.bin', '+' + names[0]);
+        const entry = await open (t, path.join (dir, 'test-data-tree.bin'));
+        const { c } = await browseArchive (entry, '', 1);
+        assert.deepEqual (keys.map (key => c[key].s), [1, 2, 3, 4]);
+    });
+}

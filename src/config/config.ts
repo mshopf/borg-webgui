@@ -19,6 +19,20 @@ function positive (value: unknown, label: string, fallback: number): number {
     if (result < 1) throw Error (label + ' must be at least 1');
     return result;
 }
+function timer (value: unknown, label: string, fallback: number): number {
+    const ms = positive (value, label, fallback);
+    if (ms > 2147483647) throw Error (label + ' exceeds the Node.js timer limit');
+    return ms;
+}
+function address (value: unknown, label: string): string {
+    if (typeof value !== 'string' || !value.trim ()) throw Error (label + ' must be a nonempty address');
+    return value;
+}
+function proxy (value: unknown): Config['trustProxy'] {
+    if (value === undefined) return 'loopback';
+    if (value === false) return false;
+    return Array.isArray (value) ? value.map (item => address (item, 'trustProxy')) : address (value, 'trustProxy');
+}
 function percent (value: unknown, label: string, fallback: number): number {
     const result = number (value, label, fallback);
     if (result > 100) throw Error (label + ' must be at most 100');
@@ -51,6 +65,13 @@ export function parseConfigValue (input: unknown): Config {
     const client = object (value.client_config ?? {}, 'client_config');
     return {
         httpPort: port (value.httpPort, 'httpPort'), httpsPort: port (value.httpsPort, 'httpsPort'),
+        httpHost: address (value.httpHost ?? '127.0.0.1', 'httpHost'), trustProxy: proxy (value.trustProxy),
+        hsts_max_age: number (value.hsts_max_age, 'hsts_max_age', 31536000),
+        max_restore_jobs: positive (value.max_restore_jobs, 'max_restore_jobs', 100),
+        restore_timeout_ms: timer (value.restore_timeout_ms, 'restore_timeout_ms', 72 * 3600000),
+        restore_queue_timeout_ms: timer (value.restore_queue_timeout_ms, 'restore_queue_timeout_ms', 7 * 86400000),
+        restore_kill_grace_ms: timer (value.restore_kill_grace_ms, 'restore_kill_grace_ms', 60000),
+        max_job_log_bytes: positive (value.max_job_log_bytes, 'max_job_log_bytes', 256 * 1024 * 1024),
         max_cache_entries: number (value.max_cache_entries, 'max_cache_entries', 5000),
         max_status_entries: number (value.max_status_entries, 'max_status_entries', 30),
         lock_wait_seconds: number (value.lock_wait_seconds, 'lock_wait_seconds', 600),
@@ -95,7 +116,15 @@ export class LiveConfig {
     constructor (public current: Config) {}
     watch (): void {
         this.watcher?.close ();
-        this.watcher = watch (configurationFile (), { persistent: false }, () => { this.reload (); });
+        try {
+            this.watcher = watch (configurationFile (), { persistent: false }, () => { this.reload (); });
+            this.watcher.once ('error', () => { this.scheduleRetry (); });
+        } catch { this.scheduleRetry (); }
+    }
+    private scheduleRetry (): void {
+        clearTimeout (this.retry);
+        this.retry = setTimeout (() => { this.reload (); }, 5000);
+        this.retry.unref ();
     }
     private reload (): void {
         clearTimeout (this.retry);
@@ -104,10 +133,7 @@ export class LiveConfig {
             console.log ('re-loaded config');
             // Editors replace the file; the old watcher would observe the unlinked inode.
             this.watch ();
-        } catch {
-            this.retry = setTimeout (() => { this.reload (); }, 5000);
-            this.retry.unref ();
-        }
+        } catch { this.scheduleRetry (); }
     }
     close (): void { this.watcher?.close (); clearTimeout (this.retry); }
 }
@@ -155,7 +181,7 @@ export function convertLegacyConfig (source: string, dropHooks: boolean): Legacy
     for (const [name, user] of Object.entries (object (plain.auth ?? {}, 'auth'))) {
         const pwd = object (user, 'auth user').pwd;
         if (typeof pwd !== 'string') throw Error ('auth.' + name + '.pwd must be a string');
-        users[name] = { pwd };
+        Object.defineProperty (users, name, { value: { pwd }, enumerable: true });
     }
     const settings = { ...plain };
     delete settings.auth;

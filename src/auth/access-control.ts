@@ -295,10 +295,16 @@ export class AccessControl {
 export function protectMutation (req: Request, _res: Response, next: NextFunction): void {
     if (['GET', 'HEAD', 'OPTIONS'].includes (req.method)) { next (); return; }
     if (!req.is ('application/json')) { next (Object.assign (Error ('JSON content type required'), { status: 415 })); return; }
+    const site = req.headers['sec-fetch-site'];
+    if (site && site !== 'same-origin' && site !== 'none') {
+        next (Object.assign (Error ('Cross-origin writes are not allowed'), { status: 403 })); return;
+    }
     const origin = req.headers.origin;
     if (origin && origin !== req.protocol + '://' + req.get ('host')) { next (Object.assign (Error ('Cross-origin writes are not allowed'), { status: 403 })); return; }
     const marked = req.headers['x-requested-with'] === 'borg-webgui' || req.headers['x-borg-admin'] === '1';
-    if (!marked && (cookieRequests.has (req) || req.path.startsWith ('/admin/'))) {
+    const restore = /^\/restore\//i.test (req.path);
+    const legacy = restore && req.headers['x-borg-webgui'] === '1';
+    if (!marked && !legacy && (cookieRequests.has (req) || /^\/admin\//i.test (req.path) || (restore && site))) {
         next (Object.assign (Error ('Request header X-Requested-With: borg-webgui required'), { status: 403 })); return;
     }
     next ();

@@ -89,7 +89,22 @@ if (fs.existsSync(hold) && args.at(-1).includes(fs.readFileSync(hold, 'utf8'))) 
     assert.equal ((await request ('/api/data/api/?revision=0123456789abcdef')).status, 409);
     // The single-page UI, its scripts and fonts are served without authentication; the pages it replaced redirect to it.
     const shell = await fetch (url + '/');
-    assert.match (await shell.text (), /<div id="app"><\/div>/);
+    const html = await shell.text ();
+    assert.match (html, /<div id="app"><\/div>/);
+    const map = /<script type="importmap">([\s\S]+?)<\/script>/.exec (html)[1];
+    const csp = shell.headers.get ('content-security-policy');
+    assert.ok (csp.includes ("'sha256-" + require ('node:crypto').createHash ('sha256').update (map).digest ('base64') + "'"));
+    assert.doesNotMatch (csp, /unsafe-/);
+    assert.equal (shell.headers.get ('x-powered-by'), null);
+    assert.equal (shell.headers.get ('x-frame-options'), 'DENY');
+    assert.equal (shell.headers.get ('strict-transport-security'), null);
+    const proxied = await fetch (url + '/api/status', { headers: { ...headers, 'X-Forwarded-Proto': 'https' } });
+    assert.equal (proxied.headers.get ('strict-transport-security'), 'max-age=31536000');
+    assert.match (proxied.headers.get ('cache-control'), /no-store/);
+    for (const name of ['11111111', '2'.repeat (32)]) {
+        await fs.symlink ('../etc/server.json', path.join (dir, 'log', name + '.log'));
+        assert.equal ((await request ('/log/' + name + '.log')).status, 404);
+    }
     for (const file of ['/app/main.js', '/app/styles.css', '/vendor/preact/preact.mjs', '/fonts/archivo.css']) assert.equal ((await fetch (url + file)).status, 200, file);
     const location = async route => (await fetch (url + route, { redirect: 'manual' })).headers.get ('location');
     assert.equal (await location ('/listing.html?backup=api'), '/#/restore/api');
@@ -118,6 +133,7 @@ if (fs.existsSync(hold) && args.at(-1).includes(fs.readFileSync(hold, 'utf8'))) 
     const cookieRestore = extra => fetch (url + '/api/restore/api', { method: 'POST', headers: { 'Content-Type': 'application/json', Cookie: sessionCookie, ...extra },
         body: JSON.stringify ({ archive: '2024-01-01-120000', list: ['dir/file'] }) });
     assert.equal ((await cookieRestore ({})).status, 403);
+    assert.equal ((await cookieRestore ({ ...ui, 'Sec-Fetch-Site': 'same-site' })).status, 403);
     const restoreHandle = await (await cookieRestore (ui)).json ();
     let streamed = '';
     for await (const chunk of eventStream.body) {
@@ -130,6 +146,9 @@ if (fs.existsSync(hold) && args.at(-1).includes(fs.readFileSync(hold, 'utf8'))) 
     for (const body of [null, {}, [], { archive: 1, list: ['file'] }, { archive: '2024-01-01-120000', list: [] }, { archive: '2024-01-01-120000', list: [1] },
         { archive: '2024-01-01-120000', list: ['file\n+pp:other'] }]) {
         assert.equal ((await post (body)).status, 400);
+    }
+    for (const list of [['../file'], ['dir/./file'], ['/file'], ['x'.repeat (4097)], Array (10001).fill ('x')]) {
+        assert.equal ((await post ({ archive: '2024-01-01-120000', list })).status, 400);
     }
     assert.equal ((await post ({ archive: 'missing', list: ['dir/file'] })).status, 404);
     const waitForOutput = marker => new Promise ((resolve, reject) => {

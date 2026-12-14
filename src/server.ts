@@ -1,3 +1,4 @@
+import { responsePolicy } from './http/policy';
 import express from 'express';
 import http from 'node:http';
 import https from 'node:https';
@@ -51,10 +52,10 @@ function listen (app: express.Express, config: Config, started: (server: http.Se
                 console.error (error.stack);
                 process.exit (1);
             });
-            redirect.listen (config.httpPort, () => { announce (redirect, 'redirecting http'); });
+            redirect.listen (config.httpPort, config.httpHost, () => { announce (redirect, 'redirecting http'); });
         } else {
             const server = http.createServer (app);
-            server.listen (config.httpPort, () => { announce (server, 'http'); started (server); });
+            server.listen (config.httpPort, config.httpHost, () => { announce (server, 'http'); started (server); });
         }
     }
     if (config.httpsPort !== undefined) {
@@ -89,14 +90,16 @@ async function main (): Promise<void> {
     store.onChange (changes => { events.emit ({ type: 'config', changes }); service.publishSchedule (); });
     const maintenance = new Maintenance (store, state, service, { config });
     const notifier = new Notifier (store, state, maintenance, { config });
-    const restores = new RestoreQueue (state, locks, { lockWaitSeconds });
+    const restores = new RestoreQueue (state, locks, { lockWaitSeconds, limits: config });
     settings.watch ();
     // Trees become browsable once loaded; the server answers meanwhile.
     background (trees.open ());
 
     const app = express ();
+    app.disable ('x-powered-by');
+    app.set ('trust proxy', config ().trustProxy);
+    app.use (responsePolicy (config));
     app.use (express.json ());
-    app.use (express.urlencoded ({ extended: true }));
     app.use (pageRoutes ());
     app.use (express.static (path.join (__dirname, '..', 'public')));
     app.use (logRoutes ({ access, state }));
@@ -112,6 +115,7 @@ async function main (): Promise<void> {
     app.use ('/api', restoreRoutes ({ access, config, restores, state, store, trees }));
     app.use ('/api', jobRoutes ({ access, restores, service, state }));
     app.use ('/api', eventRoutes ({ access, events, service, state, store }));
+    app.use ('/api', (_req, res) => { res.status (404).json ({ error: 'Not found.' }); });
     app.use (errorHandler);
 
     const servers = new Set<http.Server> ();

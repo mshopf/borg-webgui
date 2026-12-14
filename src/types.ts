@@ -8,6 +8,14 @@ export interface ClientConfig {
 /** etc/server.json */
 export interface Config {
     httpPort?: number;
+    httpHost: string;
+    trustProxy: string | string[] | false;
+    hsts_max_age: number;
+    max_restore_jobs: number;
+    restore_timeout_ms: number;
+    restore_queue_timeout_ms: number;
+    restore_kill_grace_ms: number;
+    max_job_log_bytes: number;
     httpsPort?: number;
     max_cache_entries: number;
     /** Finished restores listed in `/api/status`. */

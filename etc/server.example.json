@@ -1,5 +1,13 @@
 {
   "httpPort": 8080,
+  "httpHost": "127.0.0.1",
+  "trustProxy": "loopback",
+  "hsts_max_age": 31536000,
+  "max_restore_jobs": 100,
+  "restore_queue_timeout_ms": 604800000,
+  "restore_timeout_ms": 259200000,
+  "restore_kill_grace_ms": 60000,
+  "max_job_log_bytes": 268435456,
   "max_cache_entries": 5000,
   "max_status_entries": 30,
   "lock_wait_seconds": 600,

@@ -39,6 +39,7 @@ export function browseRoutes ({ access, trees, config }: { access: AccessControl
         res.setHeader (REVISION_HEADER, entry.revision);
         try {
             return await withTree (entry, async () => {
+                if (trees.get (req.params.backup) !== entry) return res.status (409).json ({ error: 'The backups of this destination changed; load them again' });
                 const result = archive === undefined ? await browseFiles (entry, directory, config ().max_cache_entries)
                     : await browseArchive (entry, directory, archive, query.data.cursor ?? 0);
                 return result === null ? res.status (404).send (null) : res.json (result);

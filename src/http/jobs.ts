@@ -1,5 +1,5 @@
 import express from 'express';
-import { promises as fs } from 'node:fs';
+import { sendLog } from './logs';
 import { z } from 'zod';
 import { idSchema } from '../config/management-schema';
 import { REPOSITORY_KINDS, activeJob, jobKinds } from '../state/state-store';
@@ -89,11 +89,7 @@ export function jobRoutes ({ access, restores, service, state }: JobDependencies
     router.get ('/jobs/:id/log', async (req, res) => {
         const { user, job } = visible (req);
         if (!access.mayOperate (user, job)) return res.status (403).json ({ error: 'Access denied' });
-        const filename = jobLogFile (job);
-        try { await fs.access (filename); }
-        catch { return res.status (404).json ({ error: 'This job has no log' }); }
-        res.type ('text/plain'); res.setHeader ('Cache-Control', 'no-store');
-        return res.sendFile (filename);
+        return sendLog (jobLogFile (job), res);
     });
     /** A backup, or an index refresh for external sources, of one destination now. */
     router.post ('/destinations/:id/run', (req, res) => {

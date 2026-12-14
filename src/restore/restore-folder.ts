@@ -11,9 +11,14 @@ function code (error: unknown): unknown { return error instanceof Error && 'code
 export async function plainBelow (root: string, directory: string, { create = false }: { create?: boolean } = {}): Promise<boolean> {
     const relative = path.relative (root, directory);
     if (!relative || relative.startsWith ('..') || path.isAbsolute (relative)) return false;
-    let current = root;
+    if (!(await fs.lstat (root)).isDirectory ()) return false;
+    let current = path.resolve (root);
     for (const part of relative.split (path.sep)) {
         current = path.join (current, part);
+        if (create && current === path.resolve (directory)) {
+            await fs.mkdir (current, { mode: 0o700 });
+            return (await fs.lstat (current)).isDirectory ();
+        }
         try {
             if (!(await fs.lstat (current)).isDirectory ()) return false;
         } catch (error) {

@@ -1,6 +1,6 @@
 import express from 'express';
 import path from 'node:path';
-import { promises as fs } from 'node:fs';
+import { openLog } from './logs';
 import { StringDecoder } from 'node:string_decoder';
 import { permits } from '../config/management-schema';
 import { activeJob } from '../state/state-store';
@@ -53,7 +53,8 @@ function openStream (res: express.Response, heartbeatMs: number, valid: () => bo
     return stream;
 }
 async function readRange (filename: string, start: number, end: number): Promise<Buffer> {
-    const handle = await fs.open (filename, 'r');
+    const handle = await openLog (filename);
+    if (!handle) throw Error ('Log disappeared');
     try {
         const buffer = Buffer.alloc (end - start);
         const { bytesRead } = await handle.read (buffer, 0, buffer.length, start);
@@ -61,11 +62,10 @@ async function readRange (filename: string, start: number, end: number): Promise
     } finally { await handle.close (); }
 }
 async function fileSize (filename: string): Promise<number | undefined> {
-    try { return (await fs.stat (filename)).size; }
-    catch (error) {
-        if (error instanceof Error && 'code' in error && error.code === 'ENOENT') return undefined;
-        throw error;
-    }
+    const handle = await openLog (filename);
+    if (!handle) return undefined;
+    try { return (await handle.stat ()).size; }
+    finally { await handle.close (); }
 }
 
 /** The log file of a job: `log/HANDLE.log` for restores, `log/backups/ID.log` for the others. */
