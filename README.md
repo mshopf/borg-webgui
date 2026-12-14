@@ -1,10 +1,10 @@
 # ![Icon](public/borg.png) borg-webgui
 
-**A web-based UI for the backup system borg, currently for managing restores only**
+**A web-based UI for the backup system borg, for scheduled backups and restores**
 
-There are a number of UIs for borg available, but all of them only manage the backup side of things, not the restore side. Since backing up is typically done by administrators, restoring data is a more common (i.e. the only) end user action, thus a graphical user interface is required.
+borg-webgui combines scheduled backup administration with two restore-browsing workflows. Since backing up is typically done by administrators, restoring data is a more common (i.e. the only) end user action, thus a graphical user interface is required.
 
-borg-webgui does not allow to access data directly, but only manages file/directory selection and the restore processes. Access to restored data has to be performed by regular file system access (NFS, CIFS, ...). Therefore, borg-webgui does *NOT* handle access restrictions. That means, every user that can access the UI can see all directory and file names, their sizes, and when they have been backed up. In situations where that is not acceptable, access to the UI has to be limited to administrators only. As by restoring huge directories you can easily fill up even large file spaces, some access limitation is reasonable anyway.
+borg-webgui manages scheduled backups, file/directory selection, and restore processes. Access to restored data has to be performed by regular file system access (NFS, CIFS, ...). The UI enforces per-backup browsing, restoring and run permissions. Access to restored files remains the responsibility of the operating system, NFS or CIFS permissions. As by restoring huge directories you can easily fill up even large file spaces, some access limitation is reasonable anyway.
 
 borg-webgui does not access borg data structures itself, but uses borg for that. So borg has to be installed on the server. It uses pattern files with `pf` and `pp` directives for restoring data.
 
@@ -20,86 +20,110 @@ The icon is apparently public domain, origins unclear.
 
 # Setup
 
-borg-webgui is implemented as a node/express server, a pure javascript client, and a node based tool for incrementally writing the compressed data structure the express server works with. By working with out-of-core data structures it is designed to work with huge and lots of backup sets.
+borg-webgui is implemented as a TypeScript Node/Express server, a single-page web UI (TypeScript and Preact), and a Node based tool for incrementally writing the compressed data structure the express server works with. By working with out-of-core data structures it is designed to work with huge and lots of backup sets.
 
 
-## Requirements and installation
+## Install, build, and check
 
-Use Node.js 24 (`nvm use` reads the included `.nvmrc`) and install the locked dependencies with `npm ci`.
-Run `npm test` to check server behavior and backup tree processing with isolated test data.
+Use Node.js 24 or newer. Install the locked dependencies and build the server:
 
+```Shell
+npm ci
+npm run build
+```
+
+The server and browsing services are strict TypeScript, with checks for possibly
+missing array/map entries. `npm run build` and `npm run typecheck` use TypeScript **7.0.2**
+(the native `tsc`, installed as `@typescript/native`). The `typescript` dependency
+is an alias for `@typescript/typescript6` **6.0.2**, used only by typescript-eslint's
+compiler API. This follows [TypeScript's side-by-side installation guidance](https://devblogs.microsoft.com/typescript/announcing-typescript-7-0/#running-side-by-side-with-typescript-60).
+The compiler commands never use that older version.
+
+`npm run lint` checks the TypeScript server for unsafe values, unhandled promises,
+misused async callbacks, explicit `any`, and non-null assertions, and checks common
+JavaScript correctness rules in the CLI, binary reader, client, and tests. The legacy
+`test_data.js` fixture script is excluded.
+
+```Shell
+npm run check        # typecheck, lint, build, and regression tests
+npm start            # build, then start server with source maps
+```
+
+The web UI lives in `web/` (TypeScript with JSX, `tsconfig.web.json`). `npm run build`
+compiles it to `public/app/` and copies Preact to `public/vendor/` and the Archivo and
+IBM Plex Mono fonts (SIL Open Font License) to `public/fonts/`; the browser loads them
+from the server through an import map, without a bundler and without requests to
+other hosts. These three folders are generated and not committed. `npm run lint`
+checks the web code with the same typed rules as the server.
+
+The existing `node ./server.js` command still works after building. Compiled files
+and source maps live in `dist/`, which is not committed. The shared binary reader
+and tree-building CLI remain JavaScript; `dbuffer.d.ts` describes the binary
+reader boundary used by the server. Configuration, data, log, and SSL paths remain
+relative to the working directory, and static assets remain in `public/`.
+
+CI runs the same checks on Node.js 24. When updating dependencies, retain the
+lockfile and both TypeScript aliases so building and linting stay reproducible.
+
+
+## Scheduled backups and administration
+
+Use `npm run setup -- admin` to create the first administrator, open the server's address and sign in, then set up **Repositories**, **Sources** and **Access** in the top bar (see [Client Usage](#client-usage)). Scripts keep using HTTP Basic authentication. Runtime settings live in `etc/server.json`; sources, repositories, credentials, schedules and users in `etc/management.json`, with passphrases in `etc/secrets/`.
+
+A **source** is what is backed up: local paths, paths on another host pulled over SSH, or archives written elsewhere (an *external* source, of which the server only keeps the restore index). Each source has one or more **destinations**, each with its own **repository**, schedule, retention and compression. Users get an access level per source: browse, restore or operate. Pages update live from a server event stream instead of polling. Jobs, missed or skipped schedule slots and an audit log of administrative actions and restore requests are kept in `var/state.db`; keep it with the server's persistent data.
+
+See the [backup-management guide](docs/backup-management.md) for local and SSH pull backups, external sources, retention, scheduling, exclusions, access levels, migration and operational details, and the [API reference](docs/api.md) for scripts and the UI.
 
 ## Configuration
 
-Basic configuration is contained in `config.js`. An example configuration `config_example.js` is contained in the repo, copy it to `config.js` and start configuring there.
+`etc/server.json` holds the server's settings (see `etc/server.example.json`); changes apply without a restart, except the ports:
 
 - `httpPort`, `httpsPort`:\
   If both are available, http will be a redirector only. https requires a [proper certificate](#Certificates) in `ssl/server.key` and `ssl/server.crt`
-- `httpHost`:\
-  HTTP binds to `127.0.0.1` by default. HTTP-only service is a backend for a TLS
-  reverse proxy; restrict it to that proxy. Set an explicit private bind address
-  and firewall it when the proxy runs on another host.
-- `trustProxy`:\
-  Express proxy addresses/subnets to trust, default `loopback`. The proxy must
-  overwrite `X-Forwarded-For`, `X-Forwarded-Host`, and `X-Forwarded-Proto`, preserving
-  the external `Host`. Set this to the actual proxy addresses; avoid unrestricted
-  trust. See [Express proxy configuration](https://expressjs.com/en/guide/behind-proxies/).
-- `hsts_max_age`:\
-  HTTPS responses, including HTTPS reported by a trusted proxy, advertise HSTS for
-  31,536,000 seconds by default, without subdomain or preload directives. HSTS
-  requires a certificate trusted by operator devices: browsers cannot bypass
-  certificate errors for a host with active HSTS. Install the intranet CA or
-  self-signed certificate in their trust stores. Setting this to `0` suppresses
-  the application header for deliberately unmanaged certificate testing; the
-  reverse proxy's HSTS policy is independent. See the
-  [HSTS reference](https://developer.mozilla.org/en-US/docs/Web/HTTP/Reference/Headers/Strict-Transport-Security).
-- `borg_backup_log`:\
-  Log is used for displaying when the last backups have been performed. Lines should contain `ERR` to be detected as errors.
-- `borg_repo`:\
-  Default repository used for all commands.
-- `data`: List (array) of configurations, each:
-  - `file`: path to data tree
-  - `restore`: path to where to extract backups to
-  - `borg_repo`: override repository (optional)
-  - `borg_args`: additional borg arguments; useful are e.g. `--sparse`, `'--strip-components` (optional)
-- `auth`: List (object) of users, each:
-  - `pwd`: argon2id [hashed password](#Password-hashing)
 - `max_cache_entries`:\
   Maximum number of cache entries kept in server before purging
-- `auth_limits` (optional, requires restart):\
-  Password checks default to 4 concurrent operations, 64 pending requests and a
-  30-second admission wait. `concurrency`, `max_pending`, and `wait_ms` override
-  these values. Each client IP may fail 20 checks per 15 minutes; `failures` and
-  `window_ms` configure that budget. Tracking is bounded to 4,096 client IPs
-  (`clients`). Correct proxy trust is required for client IP limits. These
-  in-process limits reset on restart; multiple instances need shared proxy limits.
 - `max_status_entries`:\
-  Number of status entries from log and restoring process kept before truncating
-- Restore execution limits (optional):\
-  `max_restore_jobs` defaults to 100 running/pending jobs. `restore_timeout_ms`
-  defaults to 72 hours per extraction; `restore_kill_grace_ms` allows 60 seconds
-  after termination before forced termination. Timer values may be increased up
-  to 2,147,483,647 ms (about 24 days). `restore_queue_timeout_ms` defaults to seven
-  days before a waiting job expires. `max_job_log_bytes` defaults to 256 MiB of
-  Borg output per job; after that output is drained without further listing lines
-  while extraction continues. Manage filesystem quotas and completed output/log
-  retention separately; extracted data is not limited by the log budget.
+  Number of finished restores listed in the restore status (`/api/status`)
+- `lock_wait_seconds`:\
+  Seconds Borg waits for a repository lock held by a program outside this server (default 600)
+- `job_history_days`:\
+  Days of backup/restore job history, schedule records and audit entries kept in `var/state.db` (default 400)
+- `session_idle_minutes`, `session_max_days`:\
+  A web sign-in ends after this many minutes without a request (default 480) and at the latest after this many days (default 7)
+- `login_lockout_failures`, `login_lockout_minutes`:\
+  Failed sign-ins of one user that lock it (default 10), and for how long (default 15 minutes)
+- `stale_hours`:\
+  An enabled destination without a successful run for this many hours is shown as needing attention (default 36)
 - `client_config`: Information sent to client for UI behavior
   - `max_restore_entries_trivial`: User has to explicitly confirm restoration when more files are to be restored
   - `max_restore_size_trivial`: User has to explicitly confirm restoration when larger data is to be restored
-- `hook_preroutes`, `hook_postroutes`, `hook_poststartup`:\
-  Own routes and functionality can be added to server.
 
+Everything else — sources, repositories, credentials and users — is edited through the administration API (`/api/admin`, see [docs/api.md](docs/api.md)) and stored in `etc/management.json`.
+
+### Upgrading from `config.js`
+
+The server no longer reads `config.js` and refuses to start with only that file. Convert it once:
+
+```Shell
+npm run setup -- migrate              # refuses when config.js contains hooks
+npm run setup -- migrate --drop-hooks # leaves the hooks out
+```
+
+This writes `etc/server.json`, imports the users of `auth` (the account `admin`, or else the first one, becomes administrator; the others may browse and restore everything) and then migrates `etc/management.json`. JavaScript hooks (`hook_preroutes`, `hook_postroutes`, `hook_poststartup`) are no longer supported. `config.js` stays where it is and can be deleted afterwards.
+
+The legacy restore trees (`data`, with `borg_repo`) become *external sources*: one per tree, named after the tree, with its restore directory and `borg_args` as extract arguments (only `--sparse`, `--numeric-ids` and `--strip-components N` are allowed; anything else stops the migration with a message). Their index files stay where they are. The external backup log (`borg_backup_log`) is no longer shown. The server does this at every start for keys it still finds in `server.json`, keeps the original as `etc/server.v1.json` and removes the keys; see the [migration notes](docs/backup-management.md#migration-to-configuration-version-2).
 
 ## Backup list processing
 
 > [!NOTE]
-> The *typical* command run directly after performing a backup is
+> Backups made by the server refresh their restore index themselves. For archives
+> written by another program, configure an *external source*: its destination's
+> schedule (or **Run now**) refreshes the index. The equivalent manual command is
 > ```Shell
-> node ./tree.js -a server-data-tree.bin /server-
+> BORG_WEBGUI_INDEX_REPO=/path/to/repository node ./tree.js -a server-data-tree.bin /server-
 > ```
 > if the backups are named like `server-2023-12-31-011505`.\
-> The data tree has to exist already for this to work.
+> The data tree has to exist already for this to work (add `-c` to create it).
 
 The [data structure](INTERNALS.txt) required for out-of-core direct access to all backup data is initially created with
 ```
@@ -127,117 +151,133 @@ For larger backup sets, it requires much less RAM when doing this out-of-core, i
 > [!NOTE]
 > The server is started with
 > ```Shell
-> `node ./server.js
+> npm start
 > ```
 
 Server log is printed to stdout. See [the script section below](#Server-startup) for a typical startup script.
-Only regular files named after a job handle are downloadable through `/log/`.
-Server logs belong in a separate private directory. Configuration is not dumped
-on reload, and downloadable job logs omit configured repository/command options.
-API responses and logs are not cached; status remains publicly visible by design.
-The response policy permits scripts and styles from this origin only and blocks
-framing. Configuration hooks that add assets must account for this policy.
 
-Each restore extracts into a new private directory named `ARCHIVE-JOB_HANDLE`
-inside the configured `restore` root. Existing directories and links are never
-reused for a job. Keep the restore root and its parents owned by the service
-administrator and unwritable by recipients; publish or move completed output
-separately when other users need access. The job log contains the resulting path.
-
-Restore API clients must send JSON with `Content-Type: application/json` and
-`X-Borg-WebGUI: 1`. Browser restore requests are restricted to the application's
-own origin; cross-origin access and HTML form submissions are not supported.
-Restore paths must be relative, cannot contain `.` or `..` components, and cannot
-contain CR, LF, or NUL. Files with these control characters require a separate Borg
-workflow because the web interface uses line-based pattern files.
-
-Authentication uses HTTP Basic headers. The application does not create session
-cookies, so there is no application cookie `Secure` flag to configure. TLS must
-protect the browser-to-proxy connection even if the proxy-to-application hop is
-HTTP. Cookies added by an authentication proxy must be configured there with
-`Secure`, `HttpOnly`, and an appropriate `SameSite` policy. For intranet TLS, install
-the private CA or self-signed certificate as trusted on operator devices.
-
-The server only requires a restart, if configuration options `http_port`, `https_port`, `borg_backup_log`, the `data` configurations, the hooks, or the server code change. All other changes in the configuration and the data trees are detected and acted upon by watchers.
+The server only requires a restart if `httpPort`, `httpsPort` or the server code change. Other changes of `server.json`, the management configuration and the data trees are detected and acted upon by watchers.
 
 
 # Client Usage
 
-borg-webgui displays backups not separated by backup date, but the whole tree at once. Users typically want to restore a specific file or directory, and decide the exact backup date after they know which ones actually exist. This is a design decision. Archive specific views might be added in the future.
+Open the server's address in a browser and sign in. The top bar leads to **Overview**,
+**Restore** and **Jobs**; administrators also see **Sources**, **Repositories** and
+**Access**. The number of running jobs is shown on the right; the user menu has
+**Sign out**. Users who may not run backups start on Restore, and every user sees only
+the sources and jobs their access level allows. Addresses of the former pages, such as
+`/listing.html?backup=NAME` or `/admin-backups.html`, lead to the corresponding view.
 
+## Overview
 
-## Restore workspace
+The start page first lists what needs attention: a destination whose last run failed
+(**Open log**, **Run again**), missed scheduled runs, and destinations without a
+successful backup for `stale_hours`. Below, every destination is listed under its
+source with its last result, a strip of the last 30 days (one cell per day: succeeded,
+warnings, failed, missed, running, no run), the next run, the number of archives and
+the size of the last backup. **Run now** (**Refresh index** for external sources)
+needs the operate level; while a job runs, its progress shows with **Watch** and
+**Cancel**; **Browse** opens the restore browser. Recent restores and, for
+administrators, the repositories and whether a job uses them follow.
 
-The entry page opens the compact Navigator workspace and loads the first available
-backup source. Choose another source from the left rail. Existing
-`listing.html?backup=NAME` bookmarks open the same workspace. Browsing directories
-and reading job logs require configured credentials; the browser or authentication
-proxy handles sign-in.
+## Restore
 
-Directories load on demand. Click a directory arrow or name to open or close it.
-Closing a parent preserves nested expansion state and restore selections. Large
-lists use virtual scrolling: only rows around the viewport enter the DOM. The
-scroll track also supports directories exceeding browser element-height limits.
-A directory response still contains all of that directory's immediate entries;
-this change does not add server pagination or recursively fetch unopened trees.
+Choose the source at the top left, and its destination when it has several. The table
+shows one folder; click a folder name to show it (the path above the title leads back), or the triangle to
+expand it in place. **All versions** shows every file and folder that ever existed in
+any backup; **One backup** shows only what a single backup contains, page by page for
+large folders (**Load more entries**).
 
-The path filter searches only paths loaded during the current page session,
-including their ancestry. Clear it and open more directories to include additional
-paths. Sort by name, size or modification time; the density control switches
-between 24 and 28 pixel rows. Source selection and expansion are kept in memory
-when switching sources in the workspace, and reset when the page is reloaded.
+The right column is the archive timeline. The ruler at the top has one tick per backup,
+oldest on the left; shading marks where backups are daily, weekly or monthly. Each
+row shows when its entry existed: a file's versions alternate between two shades,
+folders are grey. A line marks the **pinned backup**: click the ruler or a bar, use the
+arrow keys on the focused ruler, or **◀ ▶**. Entries that are not in the pinned backup
+are dimmed and tagged "Not in this backup"; entries removed later are tagged "Deleted
+after DATE". **Hide missing entries** hides the dimmed ones. In one-backup mode the
+pinned backup is the one shown.
 
-## Selection and restore review
+Tick the files and folders to restore. A ticked folder restores all of it, including
+entries that are not loaded. A partly ticked folder (a dash) has some ticked entries
+below it. In one-backup mode, ticking every loaded entry of a large folder ticks the
+folder only once its last page is loaded. Switching between the two modes, or to
+another backup, keeps the ticked entries that exist there and says how many do not.
 
-Use checkboxes to select files, links or complete directories. A mixed checkbox
-indicates a partial selection. Selecting every child coalesces the selection into
-its parent directory: the directory is reconstructed as it existed in the chosen
-archive, even if some historical children did not exist at that date. Deselecting
-a child splits that selection without fetching unopened descendants.
-
-The restore inspector lists the selected paths, estimated entry count and maximum
-size. Choose a compatible archive; dates missing any selected path are disabled.
-Selecting a whole directory uses that directory's archive availability. Selecting
-historical paths individually can leave no compatible archive; select fewer paths
-or the directory as a whole in that case.
+The tray at the bottom summarises the selection with upper bounds for the number of
+files and their size. In all-versions mode, **from** lists the backups that hold all
+selected entries; consecutive backups in which nothing selected changed form one
+choice, and you have to choose one. In one-backup mode the pinned backup is used.
+Large restores (see `client_config`) ask for confirmation. After **Restore**, the tray
+follows the restore job: why it waits, where it wrote the files, and a link to it in
+Jobs.
 
 > [!IMPORTANT]
-> The working-day convention is preserved: captures before 06:00 count toward
-> the preceding day. The actual capture timestamp is shown in the inspector and
-> restore review. History marks show recent archives; darker marks indicate changed
-> versions. Click a file name for its complete archive history and link metadata.
+> Humans consider dates, when they worked on a file, not when a backup is done. As backups are typically done during the night, often past midnight, all backups performed between 12am and 6am are considered to contain the state of the previous date and displayed accordingly. Tooltips and the pinned backup show the true backup times and dates.
 
-Every restore has a review dialog showing the exact archive and relative paths.
-Restores exceeding `client_config.max_restore_entries_trivial` or
-`client_config.max_restore_size_trivial` require an additional confirmation.
-Check destination capacity before queuing a large extraction. The archive list is
-checked again before review; if it changed, reload the source to discard stale
-index data and selections.
+The restored entries appear within the source's restore directory in `DESTINATION/DATE-TIME/USER-REQUEST`, for example `fileserver-local/2024-05-02-031500/alice-3fa94c1e/` (external sources, such as migrated legacy trees, leave out the `DESTINATION` level). Every restore request gets its own folder, so two restores from the same backup never overwrite each other. The restore job shows the full path. It is up to the administrator to [remove leftover restoration directories](#Cleanup-restore-directories).
 
-Queued restores appear in the activity area without leaving the workspace. Each
-job extracts into a new `ARCHIVE-JOB_HANDLE` directory inside the configured
-restore root. Its authenticated log gives the full destination path. Access the
-restored files through the regular filesystem or network share; the web interface
-does not serve their contents.
+Sizes use the latest indexed file metadata and maximum directory totals; they are estimates, not historical sizes. One-backup mode needs the indexed `bOt1` tree format; older `bOt0` files remain readable but are scanned. Upgrade once, without accessing Borg, using:
 
-## Activity, logs and help
+```Shell
+node ./tree.js -i server-data-tree.bin
+```
 
-`activity.html` provides searchable, filtered job history and backup events.
-Open a job to see status, source, archive, timestamps and its log. The styled log
-preview is limited to the first 1 MiB to keep long extractions usable; the full
-plain-text log remains downloadable through the existing authenticated route.
-Active jobs refresh every five seconds. Recent history remains bounded by the
-server configuration; older logs may still be opened directly by job handle.
+Back up the data tree before upgrading if you need to run an older server: older releases cannot read `bOt1`. Normal archive additions/removals also upgrade the format automatically. See [INTERNALS.txt](INTERNALS.txt) for index storage and query costs.
 
-`help.html` contains the operator guide and keyboard shortcuts. In the tree,
-arrow keys navigate and expand/collapse, Space toggles selection, Enter opens or
-inspects, and Home/End and Page Up/Down move through large lists. `/` focuses the
-filter; Control/Command + Enter opens restore review; Escape closes dialogs.
+## Jobs
 
-The interface bundles IBM Plex Sans and IBM Plex Mono for offline/intranet use.
-Their SIL Open Font License files are in `public/fonts/`. Runtime assets are
-served locally; no remote fonts, scripts or styles are required.
+Jobs lists backups, index refreshes, repository initializations and restores, the
+active ones first, then by day. Filter by kind or show only problems (failures,
+warnings, missed or skipped runs, timeouts). A job's page shows its state and why it waits, the stages
+with their durations, a running backup's progress (files, sizes, rate, current path,
+and a percentage estimated from the previous backup), and the log, followed live
+while the backup runs, with a **Warnings** tab and **Download log**. **Cancel** stops a
+queued, waiting or running job. Below a backup, the durations of the destination's
+last 30 runs are drawn as bars coloured by result.
 
+## Sources
+
+Administrators manage what is backed up under **Sources**. A source's editor has two
+parts:
+
+- **What to back up**: name, where files are read (**This server**, **Another host
+  (SSH pull)** with host, user, port and SSH key, or **External writer** for archives
+  another program writes, of which the server only keeps the restore index), paths,
+  exclusion templates with their number of patterns, other patterns, **Show effective
+  patterns** (what `borg create` will exclude), the restore folder, extract options and
+  the Borg options.
+- **Where and when**: one row per destination with an **On** switch for its schedule.
+  **Edit** opens the destination: repository, archive prefix (it names the archives and
+  cannot change once saved; add a new destination instead), runs (every day, on
+  weekdays or on days of the month, at one or more times, in a timezone, with an
+  optional catch-up window), retention with a preview of the archives Borg's prune will
+  keep on a logarithmic age axis, compression, timeout, restore index and exclusions of
+  this destination only.
+
+**Save source** saves the source and all its destinations; the header counts unsaved
+fields and **Discard** drops them. If someone else saves the same source meanwhile,
+your changes stay and **Reload** shows the saved version. Deleting a source keeps its
+archives, restore indexes and logs.
+
+## Repositories
+
+**Repositories** lists each Borg repository with its location, credential, the
+destinations using it, the Borg ID recorded from its first backup and whether a job
+uses it now. **Edit** changes name, location, credential and compaction after pruning,
+can forget the recorded Borg ID, and offers **Initialize** (`borg init --encryption
+repokey-blake2`; needs a credential with a passphrase). **Credentials** on the same page
+hold a passphrase and/or an SSH key file. The passphrase is write-only: an empty field
+keeps the stored one, **Remove passphrase** deletes it, and it is never shown again.
+
+## Access
+
+**Access** shows users against sources, one level per cell: **None**, **Browse** (file
+names), **Restore** (and restoring files) or **Operate** (and starting and cancelling
+backups). **All sources** applies to every source, including future ones; where it gives
+more than a source's own entry, the inherited level shows in italics. Choosing a level
+saves it at once. **Add user** and **Edit** set the password (at least 12 characters),
+whether the user can sign in and the administrator flag. The audit log below lists
+configuration changes, sign-ins, runs and restore requests, newest first.
 
 # Bugs, Testing, Limitations, Contributions
 
@@ -251,14 +291,14 @@ served locally; no remote fonts, scripts or styles are required.
 
 - Files are considered to be different, if their sizes or modification times differ. borg-webgui does not check any checksums, because extracting those slows down `borg list` significantly.
 
-- `borg extract` is still a relatively slow operation. Requests are queued and processed one at a time. Future changes in borg might help, as the used `pp` and `pf` patterns could be optimized easier than others, but that requires changes to the borg archive structure.
+- `borg extract` is still a relatively slow operation. Requests are queued and processed one at a time per repository. Future changes in borg might help, as the used `pp` and `pf` patterns could be optimized easier than others, but that requires changes to the borg archive structure.
 
 
 ## Bugs
 
 Bug tracking is not set up yet.
 
-[ ] The testing scripts `test.sh` and `test_data.js` are written for an older version of the data structures and thus inoperable at the moment.
+`npm test` runs tree, index, server and UI regression tests: every view in jsdom against a fake API and event stream, and one end-to-end test of the compiled UI against the real server. When Borg 1 is installed, it also creates temporary repositories to verify backup archives and run statistics. The legacy scripts `test.sh` and `test_data.js` require old external fixtures and are not part of this test suite.
 
 [ ] write buffer full\
   (node:414855) MaxListenersExceededWarning: Possible EventEmitter memory leak detected. 11 drain listeners added to [WriteStream]. Use emitter.setMaxListeners() to increase limit
@@ -271,14 +311,7 @@ Bug tracking is not set up yet.
 
 ## Limitations and TODOs
 
-- Startup validation of the local configuration (`config.js`, the executable
-  configuration file) still needs to reject default, absent, or empty passwords
-  and halt startup. This safeguard is not implemented yet; administrators must
-  configure non-default passwords before deployment.
-- At the moment, there is no handling of the backup side of borg. That may change in the future.
 - At the moment, borg backups have to be strictly named `BACKUPNAME-YYYY-MM-DD-hhmmss` (e.g. `server-2023-12-31-011505`). That may change in the future.
-- At the moment there is only trivial all-or-nothing access restriction in place. A role based authentication model and finer granular access controls are planed.
-- There are no archive specific views ATM.
 
 
 ## Contributions
@@ -299,7 +332,7 @@ openssl req -x509 -nodes -newkey rsa:2048 -keyout ssl/server.key -out ssl/server
 
 ## Password hashing
 
-Print the hash your password for use with `config.js`:
+Passwords are set with `npm run setup -- USER` or through the administration API, which store only Argon2 hashes. To print a hash by hand:
 ```Shell
 node -e 'async function m() { rl=require("readline").promises.createInterface({ input: process.stdin, output: process.stdout, terminal: true}); p=await rl.question("Password: "); rl.close(); console.log (await require ("argon2").hash(p));} m()'
 ```
@@ -318,17 +351,17 @@ be aware, that this does kill all servers started with `node ./server.js`!
 ```Shell
 #!/bin/sh
 cd /local/srv/borg-webgui || exit 1
-umask 077
-mkdir -p private/log log
-log=private/log/server-`date +'%Y%m%d-%H%M%S'`.log
+mkdir -p log
+log=log/server-`date +'%Y%m%d-%H%M%S'`.log
 exec >$log 2>&1 </dev/null
-pkill -f 'node ./server.js'
-NODE_ENV=production nohup node ./server.js &
+pkill -f 'node .*server.js'
+npm run build || exit 1
+nohup node --enable-source-maps ./server.js &
 ```
 
 ## Cleanup restore directories
 
-Example script for cleaning up restore directory `/local/_RESTORE` after 14 days
+Example script for cleaning up restore directory `/local/_RESTORE` of an external source after 14 days; for backed-up sources the archive folders are one level deeper (`/local/_RESTORE/*/[1-9]*`)
 ```Shell
 #!/bin/sh
 tmp=`mktemp /tmp/borg_XXXXXXXXXXXX`
