@@ -1,0 +1,453 @@
+import { DatabaseSync } from 'node:sqlite';
+import type { SQLInputValue, StatementSync } from 'node:sqlite';
+import { promises as fs } from 'node:fs';
+import path from 'node:path';
+import { z } from 'zod';
+
+
+export const jobKinds = ['backup', 'initialize', 'restore'] as const;
+export const jobStates = ['queued', 'waiting', 'running', 'done', 'warning', 'error', 'cancelled', 'interrupted', 'skipped'] as const;
+export const jobOrigins = ['manual', 'scheduled', 'catch-up'] as const;
+export type JobKind = typeof jobKinds[number];
+export type JobState = typeof jobStates[number];
+export type JobOrigin = typeof jobOrigins[number];
+/** What happened to a scheduled slot: run, rejected while the previous run was active, missed while stopped, or run late. */
+export type SlotOutcome = 'queued' | 'skipped-busy' | 'missed' | 'caught-up';
+const activeStates: readonly JobState[] = ['queued', 'waiting', 'running'];
+
+const metric = z.number ().int ().min (0).optional ();
+export const backupStatisticsSchema = z.strictObject ({
+    originalBytes: metric, compressedBytes: metric, deduplicatedBytes: metric, files: metric
+});
+export type BackupStatistics = z.infer<typeof backupStatisticsSchema>;
+const count = z.number ().int ().min (0);
+/** Live state of a running `borg create`. */
+export const backupProgressSchema = z.strictObject ({
+    files: count, originalBytes: count, compressedBytes: count, deduplicatedBytes: count, path: z.string (), updatedAt: z.string (),
+    /** Files of the last successful backup of the same destination, and the share of them seen so far (at most 99). */
+    expectedFiles: count.optional (), percent: z.number ().int ().min (0).max (99).optional ()
+});
+export type BackupProgress = z.infer<typeof backupProgressSchema>;
+/** A step of a backup run: connect (pull mode), create, prune, compact, index, or initialize. */
+export const jobStageSchema = z.strictObject ({
+    name: z.string (), startedAt: z.string (), finishedAt: z.string ().optional (), exitCode: z.number ().int ().optional ()
+});
+export type JobStage = z.infer<typeof jobStageSchema>;
+/** A restore request; `directory` is the folder the request extracts into. */
+export const restoreParamsSchema = z.strictObject ({
+    archive: z.string (), list: z.array (z.string ()).min (1), short: z.string (), directory: z.string ()
+});
+export type RestoreParams = z.infer<typeof restoreParamsSchema>;
+
+/** One unit of work: a backup run, a repository initialization or a restore. */
+export interface Job {
+    id: string;
+    kind: JobKind;
+    /** Managed destination ID or restore tree name. */
+    target: string;
+    sourceId?: string;
+    sourceName?: string;
+    destinationName?: string;
+    origin: JobOrigin;
+    requestedBy?: string;
+    state: JobState;
+    queuedAt: string;
+    startedAt?: string;
+    finishedAt?: string;
+    waitingSince?: string;
+    retryAt?: string;
+    message: string;
+    exitCode?: number;
+    archive?: string;
+    slot?: string;
+    /** Short restore ID used in log file and restore folder names. */
+    handle?: string;
+    statistics?: BackupStatistics;
+    params?: RestoreParams;
+    /** Last saved progress of a backup's create step. */
+    progress?: BackupProgress;
+    stages?: JobStage[];
+}
+export interface AuditEntry {
+    id: number;
+    at: string;
+    user: string;
+    action: string;
+    target: string;
+    detail: Record<string, unknown>;
+}
+/** A signed-in browser. Only a SHA-256 hash of the cookie value is stored. */
+export interface Session {
+    idHash: string;
+    user: string;
+    created: string;
+    lastSeen: string;
+    /** Absolute end of the session. */
+    expires: string;
+    address: string;
+    userAgent: string;
+}
+const sessionRowSchema = z.object ({
+    id_hash: z.string (), user: z.string (), created: z.string (), last_seen: z.string (), expires: z.string (), address: z.string (), user_agent: z.string ()
+}).transform (row => ({ idHash: row.id_hash, user: row.user, created: row.created, lastSeen: row.last_seen, expires: row.expires,
+    address: row.address, userAgent: row.user_agent }));
+export interface JobQuery {
+    kinds: readonly JobKind[];
+    /** Restrict to these targets (null: all) ... */
+    targets?: readonly string[] | null;
+    /** ... or to jobs this user requested. */
+    requestedBy?: string;
+    /** Only jobs queued before this ISO time. */
+    before?: string;
+    limit: number;
+}
+export function activeJob (job: Pick<Job, 'state'>): boolean {
+    return activeStates.includes (job.state);
+}
+
+/** Version 1 of `var/backup-state.json`, imported once. */
+const legacyRunSchema = z.strictObject ({
+    id: z.string ().uuid (), backupId: z.string (), archive: z.string (),
+    sourceId: z.string ().optional (), sourceName: z.string ().optional (), destinationName: z.string ().optional (),
+    action: z.enum (['backup', 'initialize']), origin: z.enum (['manual', 'scheduled']),
+    state: z.enum (jobStates),
+    queuedAt: z.string (), startedAt: z.string ().optional (), finishedAt: z.string ().optional (), waitingSince: z.string ().optional (), retryAt: z.string ().optional (),
+    exitCode: z.number ().int ().optional (), message: z.string (), slot: z.string ().optional (),
+    statistics: backupStatisticsSchema.optional ()
+});
+const legacyStateSchema = z.strictObject ({ version: z.literal (1), slots: z.record (z.string (), z.string ()), runs: z.array (legacyRunSchema).max (500) });
+
+const text = z.string ().nullable ().transform (value => value ?? undefined);
+function json<T extends z.ZodType> (schema: T) {
+    return z.string ().nullable ().transform ((value): unknown => value === null ? undefined : JSON.parse (value)).pipe (schema.optional ());
+}
+const jobRowSchema = z.object ({
+    seq: z.number (), id: z.string (), kind: z.enum (jobKinds), target: z.string (),
+    source_id: text, source_name: text, destination_name: text, origin: z.enum (jobOrigins), requested_by: text,
+    state: z.enum (jobStates), queued_at: z.string (), started_at: text, finished_at: text, waiting_since: text, retry_at: text,
+    message: z.string (), exit_code: z.number ().int ().nullable ().transform (value => value ?? undefined),
+    archive: text, slot: text, handle: text, statistics: json (backupStatisticsSchema), params: json (restoreParamsSchema),
+    progress: json (backupProgressSchema), stages: json (z.array (jobStageSchema))
+});
+type JobRow = z.infer<typeof jobRowSchema>;
+const auditRowSchema = z.object ({
+    id: z.number ().int (), at: z.string (), user: z.string (), action: z.string (), target: z.string (),
+    detail: json (z.record (z.string (), z.unknown ()))
+});
+
+/** Drops undefined fields, so jobs serialize the same before and after a round trip. */
+function defined<T extends object> (value: T): T {
+    return Object.fromEntries (Object.entries (value).filter (([, item]) => item !== undefined)) as T;
+}
+function toJob (row: JobRow): Job {
+    return defined ({ id: row.id, kind: row.kind, target: row.target, sourceId: row.source_id, sourceName: row.source_name,
+        destinationName: row.destination_name, origin: row.origin, requestedBy: row.requested_by, state: row.state,
+        queuedAt: row.queued_at, startedAt: row.started_at, finishedAt: row.finished_at, waitingSince: row.waiting_since,
+        retryAt: row.retry_at, message: row.message, exitCode: row.exit_code, archive: row.archive, slot: row.slot,
+        handle: row.handle, statistics: row.statistics, params: row.params, progress: row.progress, stages: row.stages });
+}
+function toRow (job: Job): Record<string, SQLInputValue> {
+    return { id: job.id, kind: job.kind, target: job.target, source_id: job.sourceId ?? null, source_name: job.sourceName ?? null,
+        destination_name: job.destinationName ?? null, origin: job.origin, requested_by: job.requestedBy ?? null, state: job.state,
+        queued_at: job.queuedAt, started_at: job.startedAt ?? null, finished_at: job.finishedAt ?? null,
+        waiting_since: job.waitingSince ?? null, retry_at: job.retryAt ?? null, message: job.message, exit_code: job.exitCode ?? null,
+        archive: job.archive ?? null, slot: job.slot ?? null, handle: job.handle ?? null,
+        statistics: job.statistics ? JSON.stringify (job.statistics) : null, params: job.params ? JSON.stringify (job.params) : null,
+        progress: job.progress ? JSON.stringify (job.progress) : null, stages: job.stages ? JSON.stringify (job.stages) : null };
+}
+
+const SCHEMA = `
+CREATE TABLE jobs (
+    id TEXT PRIMARY KEY, kind TEXT NOT NULL, target TEXT NOT NULL,
+    source_id TEXT, source_name TEXT, destination_name TEXT,
+    origin TEXT NOT NULL, requested_by TEXT, state TEXT NOT NULL,
+    queued_at TEXT NOT NULL, started_at TEXT, finished_at TEXT, waiting_since TEXT, retry_at TEXT,
+    message TEXT NOT NULL, exit_code INTEGER, archive TEXT, slot TEXT, handle TEXT,
+    statistics TEXT, params TEXT
+) STRICT;
+CREATE INDEX jobs_target_time ON jobs (target, queued_at);
+CREATE INDEX jobs_kind_time ON jobs (kind, queued_at);
+CREATE INDEX jobs_active ON jobs (state) WHERE state IN ('queued', 'waiting', 'running');
+CREATE UNIQUE INDEX jobs_handle ON jobs (handle) WHERE handle IS NOT NULL;
+CREATE TABLE schedule_slots (
+    destination_id TEXT NOT NULL, slot TEXT NOT NULL, outcome TEXT NOT NULL, job_id TEXT,
+    PRIMARY KEY (destination_id, slot)
+) STRICT, WITHOUT ROWID;
+CREATE TABLE schedule_destinations (destination_id TEXT PRIMARY KEY, first_seen TEXT NOT NULL) STRICT;
+CREATE TABLE audit (
+    id INTEGER PRIMARY KEY, at TEXT NOT NULL, user TEXT NOT NULL, action TEXT NOT NULL, target TEXT NOT NULL, detail TEXT NOT NULL
+) STRICT;
+CREATE INDEX audit_time ON audit (at);
+`;
+/** Applied in order to reach the next schema version; a new database runs all of them after SCHEMA. */
+const MIGRATIONS = [
+    `CREATE TABLE sessions (
+        id_hash TEXT PRIMARY KEY, user TEXT NOT NULL, created TEXT NOT NULL, last_seen TEXT NOT NULL, expires TEXT NOT NULL,
+        address TEXT NOT NULL, user_agent TEXT NOT NULL
+    ) STRICT, WITHOUT ROWID;
+    CREATE INDEX sessions_user ON sessions (user);`,
+    'ALTER TABLE jobs ADD COLUMN progress TEXT; ALTER TABLE jobs ADD COLUMN stages TEXT'
+];
+const SCHEMA_VERSION = 1 + MIGRATIONS.length;
+const JOB_COLUMNS = 'rowid AS seq, id, kind, target, source_id, source_name, destination_name, origin, requested_by, state, queued_at, started_at, ' +
+    'finished_at, waiting_since, retry_at, message, exit_code, archive, slot, handle, statistics, params, progress, stages';
+const JOB_FILTER = `kind IN (SELECT value FROM json_each ($kinds))
+    AND ($targets IS NULL OR target IN (SELECT value FROM json_each ($targets)) OR requested_by = $user)`;
+
+/**
+ * Jobs, schedule records and the audit log in `var/state.db`. This module owns every SQL statement.
+ * Calls are synchronous, so a read-check-write sequence in one function cannot interleave with another.
+ */
+export class StateStore {
+    private statements;
+    private observers = new Set<(job: Job) => void> ();
+    /** Jobs saved in the open transaction; observers hear of them after it commits. */
+    private uncommitted?: Job[];
+    private constructor (private db: DatabaseSync) {
+        db.exec ('PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL; PRAGMA busy_timeout = 5000;');
+        db.exec ('CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL) STRICT');
+        const getMeta = db.prepare ('SELECT value FROM meta WHERE key = ?');
+        const stored = getMeta.get ('schema_version')?.value;
+        if (stored === undefined) db.exec ('BEGIN IMMEDIATE; ' + SCHEMA + ` INSERT INTO meta VALUES ('schema_version', '1'); COMMIT;`);
+        const version = stored === undefined ? 1 : Number (stored);
+        if (!Number.isSafeInteger (version) || version < 1 || version > SCHEMA_VERSION) {
+            throw Error ('var/state.db has schema version ' + String (stored) + '; this server supports up to version ' + SCHEMA_VERSION);
+        }
+        for (let next = version + 1; next <= SCHEMA_VERSION; next++) {
+            db.exec ('BEGIN IMMEDIATE');
+            try {
+                db.exec (String (MIGRATIONS[next - 2]) + `; UPDATE meta SET value = '${next}' WHERE key = 'schema_version'`);
+                db.exec ('COMMIT');
+            } catch (error) { db.exec ('ROLLBACK'); throw error; }
+        }
+        this.statements = {
+            begin: db.prepare ('BEGIN IMMEDIATE'), commit: db.prepare ('COMMIT'), rollback: db.prepare ('ROLLBACK'),
+            getMeta, setMeta: db.prepare ('INSERT INTO meta VALUES (?, ?) ON CONFLICT (key) DO UPDATE SET value = excluded.value'),
+            putJob: db.prepare (`INSERT INTO jobs (id, kind, target, source_id, source_name, destination_name, origin, requested_by, state,
+                queued_at, started_at, finished_at, waiting_since, retry_at, message, exit_code, archive, slot, handle, statistics, params, progress, stages)
+                VALUES ($id, $kind, $target, $source_id, $source_name, $destination_name, $origin, $requested_by, $state,
+                $queued_at, $started_at, $finished_at, $waiting_since, $retry_at, $message, $exit_code, $archive, $slot, $handle, $statistics, $params, $progress, $stages)
+                ON CONFLICT (id) DO UPDATE SET state = excluded.state, started_at = excluded.started_at, finished_at = excluded.finished_at,
+                waiting_since = excluded.waiting_since, retry_at = excluded.retry_at, message = excluded.message, exit_code = excluded.exit_code,
+                archive = excluded.archive, statistics = excluded.statistics, progress = excluded.progress, stages = excluded.stages`),
+            importJob: db.prepare (`INSERT INTO jobs (id, kind, target, source_id, source_name, destination_name, origin, requested_by, state,
+                queued_at, started_at, finished_at, waiting_since, retry_at, message, exit_code, archive, slot, handle, statistics, params, progress, stages)
+                VALUES ($id, $kind, $target, $source_id, $source_name, $destination_name, $origin, $requested_by, $state,
+                $queued_at, $started_at, $finished_at, $waiting_since, $retry_at, $message, $exit_code, $archive, $slot, $handle, $statistics, $params, $progress, $stages)
+                ON CONFLICT (id) DO NOTHING`),
+            getJob: db.prepare (`SELECT ${JOB_COLUMNS} FROM jobs WHERE id = ?`),
+            getByHandle: db.prepare (`SELECT ${JOB_COLUMNS} FROM jobs WHERE handle = ?`),
+            listJobs: db.prepare (`SELECT ${JOB_COLUMNS} FROM jobs WHERE ${JOB_FILTER} AND ($before IS NULL OR queued_at < $before)
+                ORDER BY queued_at DESC, rowid DESC LIMIT $limit`),
+            sameTime: db.prepare (`SELECT ${JOB_COLUMNS} FROM jobs WHERE ${JOB_FILTER} AND queued_at = $at AND rowid < $seq ORDER BY rowid DESC`),
+            active: db.prepare (`SELECT ${JOB_COLUMNS} FROM jobs WHERE state IN ('queued', 'waiting', 'running')
+                AND kind IN (SELECT value FROM json_each ($kinds)) ORDER BY queued_at, rowid`),
+            activeFor: db.prepare (`SELECT 1 AS found FROM jobs WHERE target = ? AND state IN ('queued', 'waiting', 'running')
+                AND kind IN (SELECT value FROM json_each (?)) LIMIT 1`),
+            lastArchive: db.prepare (`SELECT max (archive) AS archive FROM jobs WHERE target = ? AND kind = 'backup'`),
+            lastFiles: db.prepare (`SELECT json_extract (statistics, '$.files') AS files FROM jobs WHERE target = ? AND kind = 'backup'
+                AND state IN ('done', 'warning') AND json_extract (statistics, '$.files') IS NOT NULL ORDER BY queued_at DESC, rowid DESC LIMIT 1`),
+            interrupt: db.prepare (`UPDATE jobs SET state = 'interrupted', finished_at = $now, waiting_since = NULL, retry_at = NULL,
+                message = CASE kind WHEN 'restore' THEN 'Server stopped before this restore finished'
+                    ELSE 'Server stopped before this run finished; inspect the repository before retrying' END
+                WHERE state IN ('queued', 'waiting', 'running')`),
+            getSlot: db.prepare ('SELECT outcome FROM schedule_slots WHERE destination_id = ? AND slot = ?'),
+            claimSlot: db.prepare ('INSERT INTO schedule_slots VALUES (?, ?, ?, ?) ON CONFLICT DO NOTHING'),
+            seeDestination: db.prepare ('INSERT INTO schedule_destinations VALUES (?, ?) ON CONFLICT DO NOTHING'),
+            firstSeen: db.prepare ('SELECT first_seen FROM schedule_destinations WHERE destination_id = ?'),
+            audit: db.prepare ('INSERT INTO audit (at, user, action, target, detail) VALUES (?, ?, ?, ?, ?)'),
+            listAudit: db.prepare ('SELECT id, at, user, action, target, detail FROM audit WHERE ($before IS NULL OR at < $before) ORDER BY at DESC, id DESC LIMIT $limit'),
+            sameAuditTime: db.prepare ('SELECT id, at, user, action, target, detail FROM audit WHERE at = ? AND id < ? ORDER BY id DESC'),
+            pruneJobs: db.prepare (`DELETE FROM jobs WHERE queued_at < ? AND state NOT IN ('queued', 'waiting', 'running')`),
+            pruneSlots: db.prepare ('DELETE FROM schedule_slots WHERE slot < ?'),
+            pruneAudit: db.prepare ('DELETE FROM audit WHERE at < ?'),
+            putSession: db.prepare ('INSERT INTO sessions VALUES (?, ?, ?, ?, ?, ?, ?)'),
+            getSession: db.prepare ('SELECT * FROM sessions WHERE id_hash = ?'),
+            touchSession: db.prepare ('UPDATE sessions SET last_seen = ? WHERE id_hash = ?'),
+            deleteSession: db.prepare ('DELETE FROM sessions WHERE id_hash = ?'),
+            deleteUserSessions: db.prepare ('DELETE FROM sessions WHERE user = ? AND id_hash IS NOT ?'),
+            pruneSessions: db.prepare ('DELETE FROM sessions WHERE expires <= ? OR last_seen <= ?')
+        };
+    }
+
+    /**
+     * Opens `DIRECTORY/state.db` (mode 0600; SQLite gives its WAL files the same mode), imports a
+     * `backup-state.json` journal once, and marks jobs that were active when the server stopped as interrupted.
+     */
+    static async open (directory: string, now = new Date ()): Promise<StateStore> {
+        await fs.mkdir (directory, { recursive: true, mode: 0o700 });
+        const filename = path.join (directory, 'state.db');
+        await (await fs.open (filename, 'a', 0o600)).close ();
+        await fs.chmod (filename, 0o600);
+        const store = new StateStore (new DatabaseSync (filename));
+        try {
+            await store.importJournal (path.join (directory, 'backup-state.json'));
+            store.statements.interrupt.run ({ now: now.toISOString () });
+        } catch (error) { store.close (); throw error; }
+        return store;
+    }
+    close (): void { if (this.db.isOpen) this.db.close (); }
+
+    transaction<T> (action: () => T): T {
+        if (this.db.isTransaction) return action ();
+        this.statements.begin.run ();
+        const saved: Job[] = this.uncommitted = [];
+        let result: T;
+        try {
+            result = action ();
+            this.statements.commit.run ();
+        } catch (error) {
+            this.statements.rollback.run ();
+            throw error;
+        } finally { this.uncommitted = undefined; }
+        for (const job of saved) this.notify (job);
+        return result;
+    }
+    /** Called with every saved job (after its transaction commits); returns the unsubscribe function. */
+    onJob (observer: (job: Job) => void): () => void {
+        this.observers.add (observer);
+        return () => { this.observers.delete (observer); };
+    }
+    private notify (job: Job): void {
+        for (const observer of this.observers) {
+            try { observer (job); } catch (error) { console.error ('Job observer failed', error); }
+        }
+    }
+
+    meta (key: string): string | undefined {
+        const value = this.statements.getMeta.get (key)?.value;
+        return typeof value === 'string' ? value : undefined;
+    }
+    setMeta (key: string, value: string): void { this.statements.setMeta.run (key, value); }
+
+    /** Inserts or updates a job; kind, target and request details never change after insertion. */
+    putJob (job: Job): void {
+        this.statements.putJob.run (toRow (job));
+        // A copy: the caller may keep changing its object before the transaction commits.
+        if (this.uncommitted) this.uncommitted.push (structuredClone (job));
+        else this.notify (structuredClone (job));
+    }
+    job (id: string): Job | undefined { return this.one (this.statements.getJob, id); }
+    jobByHandle (handle: string): Job | undefined { return this.one (this.statements.getByHandle, handle); }
+    /** Applies `change` to an existing job and saves it; returns the saved job. */
+    updateJob (id: string, change: (job: Job) => void): Job | undefined {
+        return this.transaction (() => {
+            const job = this.job (id);
+            if (!job) return undefined;
+            change (job);
+            this.putJob (job);
+            return job;
+        });
+    }
+    /**
+     * The newest `limit` matching jobs queued before `before`, oldest first. Jobs sharing the oldest
+     * timestamp are all included, so `before = result[0].queuedAt` continues without gaps.
+     */
+    jobs (query: JobQuery): Job[] {
+        const filter = { kinds: JSON.stringify (query.kinds), targets: query.targets ? JSON.stringify (query.targets) : null, user: query.requestedBy ?? null };
+        const rows = this.rows (this.statements.listJobs, { ...filter, before: query.before ?? null, limit: query.limit });
+        const last = rows.at (-1);
+        if (last && rows.length === query.limit) rows.push (...this.rows (this.statements.sameTime, { ...filter, at: last.queued_at, seq: last.seq }));
+        return rows.reverse ().map (toJob);
+    }
+    activeJobs (kinds: readonly JobKind[]): Job[] {
+        return this.rows (this.statements.active, { kinds: JSON.stringify (kinds) }).map (toJob);
+    }
+    hasActive (target: string, kinds: readonly JobKind[]): boolean {
+        return this.statements.activeFor.get (target, JSON.stringify (kinds)) !== undefined;
+    }
+    lastArchive (target: string): string | undefined {
+        const value = this.statements.lastArchive.get (target)?.archive;
+        return typeof value === 'string' ? value : undefined;
+    }
+
+    /** Files in the newest successful (or warning) backup of `target`. */
+    lastFileCount (target: string): number | undefined {
+        const value = this.statements.lastFiles.get (target)?.files;
+        return typeof value === 'number' ? value : undefined;
+    }
+
+    slotOutcome (destination: string, slot: string): SlotOutcome | undefined {
+        const value = this.statements.getSlot.get (destination, slot)?.outcome;
+        return value === 'queued' || value === 'skipped-busy' || value === 'missed' || value === 'caught-up' ? value : undefined;
+    }
+    /** Records the outcome of a slot; false if the slot already has one. */
+    claimSlot (destination: string, slot: string, outcome: SlotOutcome, jobId: string): boolean {
+        return this.statements.claimSlot.run (destination, slot, outcome, jobId).changes > 0;
+    }
+    /** When the scheduler first saw this destination (recorded now if never). */
+    firstSeen (destination: string, now: Date): string {
+        this.statements.seeDestination.run (destination, now.toISOString ());
+        const value = this.statements.firstSeen.get (destination)?.first_seen;
+        return typeof value === 'string' ? value : now.toISOString ();
+    }
+
+    /** Never pass secrets or password hashes in `detail`. */
+    audit (user: string, action: string, target: string, detail: Record<string, unknown> = {}, at = new Date ()): void {
+        this.statements.audit.run (at.toISOString (), user, action, target, JSON.stringify (detail));
+    }
+    /** Newest `limit` entries before `before`, oldest first; ties at the oldest time are kept together. */
+    auditEntries (before: string | undefined, limit: number): AuditEntry[] {
+        const parse = (row: unknown): AuditEntry => {
+            const value = auditRowSchema.parse (row);
+            return { ...value, detail: value.detail ?? {} };
+        };
+        const rows = this.statements.listAudit.all ({ before: before ?? null, limit }).map (parse);
+        const last = rows.at (-1);
+        if (last && rows.length === limit) rows.push (...this.statements.sameAuditTime.all (last.at, last.id).map (parse));
+        return rows.reverse ();
+    }
+
+    /** Removes finished jobs, slot records and audit entries older than `cutoff`. */
+    prune (cutoff: Date): void {
+        const time = cutoff.toISOString ();
+        this.transaction (() => {
+            this.statements.pruneJobs.run (time);
+            this.statements.pruneSlots.run (time);
+            this.statements.pruneAudit.run (time);
+        });
+    }
+
+    createSession (session: Session): void {
+        this.statements.putSession.run (session.idHash, session.user, session.created, session.lastSeen, session.expires, session.address, session.userAgent);
+    }
+    session (idHash: string): Session | undefined {
+        const row = this.statements.getSession.get (idHash);
+        return row === undefined ? undefined : sessionRowSchema.parse (row);
+    }
+    touchSession (idHash: string, at: Date): void { this.statements.touchSession.run (at.toISOString (), idHash); }
+    deleteSession (idHash: string): void { this.statements.deleteSession.run (idHash); }
+    /** Ends every session of `user`, except the one with hash `except`; returns how many ended. */
+    deleteUserSessions (user: string, except?: string): number {
+        return Number (this.statements.deleteUserSessions.run (user, except ?? null).changes);
+    }
+    /** Removes sessions past their absolute end or idle since `idleBefore`. */
+    pruneSessions (now: Date, idleBefore: Date): void { this.statements.pruneSessions.run (now.toISOString (), idleBefore.toISOString ()); }
+
+    private one (statement: StatementSync, key: string): Job | undefined {
+        const row = statement.get (key);
+        return row === undefined ? undefined : toJob (jobRowSchema.parse (row));
+    }
+    private rows (statement: StatementSync, parameters: Record<string, SQLInputValue>): JobRow[] {
+        return statement.all (parameters).map (row => jobRowSchema.parse (row));
+    }
+    private async importJournal (filename: string): Promise<void> {
+        let input: unknown;
+        try { input = JSON.parse (await fs.readFile (filename, 'utf8')); }
+        catch (error) {
+            if (error instanceof Error && 'code' in error && error.code === 'ENOENT') return;
+            throw error;
+        }
+        const journal = legacyStateSchema.parse (input);
+        this.transaction (() => {
+            for (const { backupId, action, ...run } of journal.runs) {
+                this.statements.importJob.run (toRow ({ ...run, kind: action, target: backupId }));
+            }
+            for (const [destination, slot] of Object.entries (journal.slots)) {
+                const run = journal.runs.find (item => item.backupId === destination && item.slot === slot);
+                this.statements.claimSlot.run (destination, slot, 'queued', run?.id ?? null);
+            }
+        });
+        await fs.rename (filename, filename + '.migrated');
+    }
+}

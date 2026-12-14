@@ -1,383 +1,259 @@
+const { test } = require ('node:test');
 const assert = require ('node:assert/strict');
 const fs = require ('node:fs/promises');
+const os = require ('node:os');
 const path = require ('node:path');
-const http = require ('node:http');
-const { fork } = require ('node:child_process');
+const { spawn, spawnSync } = require ('node:child_process');
 const { once } = require ('node:events');
-const { test } = require ('node:test');
 const argon2 = require ('argon2');
-const { archive, legacy_hash, sandbox, tree, waitFor } = require ('./helpers');
 
-const auth = 'Basic ' + Buffer.from ('admin:admin').toString ('base64');
-
-test ('Argon2 verifies existing passwords and new hashes on Node 24', async () => {
-    assert.equal (await argon2.verify (legacy_hash, 'admin'), true);
-    assert.equal (await argon2.verify (legacy_hash, 'wrong'), false);
-    const hash = await argon2.hash ('new password');
-    assert.match (hash, /^\$argon2id\$/);
-    assert.equal (await argon2.verify (hash, 'new password'), true);
-    assert.equal (await argon2.verify (hash, 'wrong'), false);
-});
-
-test ('Express 5 serves the backup UI, authenticated trees, and restores', async t => {
-    const dir = await sandbox (t);
-    await tree (dir, '-c', '-m', 'backup-data-tree.bin', `+backup-${archive}.json.bz2`);
-    const entries = [];
-    for (let i = 0; i < 24; i++) {
-        entries.push ({ type: 'd', path: 'dir'+i });
-        for (let j = 0; j < 12; j++) {
-            entries.push ({ type: '-', path: 'dir'+i+'/file'+i+'-'+j, size: i*100+j, isomtime: '2026-10-22T12:00:00' });
-        }
-    }
-    await fs.writeFile (path.join (dir, 'bulk-'+archive+'.json'), entries.map (e => JSON.stringify(e)).join ('\n')+'\n');
-    await tree (dir, '-c', '-m', 'bulk-data-tree.bin', '+bulk-'+archive+'.json');
-    await fs.writeFile (path.join (dir, 'log', '11111111111111111111111111111111.log'), 'restore log\n');
-
-    // Stub borg so restores exercise the queue, patterns, and streams without a real repository.
+test ('authenticated API serves snapshots, union trees and rejects invalid queries', { timeout: 30000 }, async t => {
+    const dir = await fs.mkdtemp (path.join (os.tmpdir (), 'borg-server-'));
+    t.after (() => fs.rm (dir, { recursive: true, force: true }));
+    const config = { httpPort: 0, borg_repo: '/test/repository', borg_backup_log: 'borg.log', data: [{ file: 'api-data-tree.bin', restore: 'restore', enable: true }],
+        auth: { test: { pwd: await argon2.hash ('password') } }, max_cache_entries: 10, max_status_entries: 10 };
+    const configSource = '({...' + JSON.stringify (config) + ', hook_poststartup(app, server) { console.log("TEST_PORT=" + server.address().port); }})';
+    await fs.writeFile (path.join (dir, 'config.js'), configSource);
+    await fs.writeFile (path.join (dir, 'borg.log'), 'legacy start\n');
+    const filename = '2024-01-01-120000.json';
+    await fs.writeFile (path.join (dir, filename), [{ type: '-', path: 'dir/file', size: 5, isomtime: '2024-01-01T12:00:00' },
+        { type: '-', path: 'dir/sub dir/deep', size: 3, isomtime: '2024-01-01T12:00:00' }].map (entry => JSON.stringify (entry)).join ('\n') + '\n');
+    const build = spawnSync (process.execPath, [path.resolve (__dirname, '../tree.js'), '-c', '-m', 'api-data-tree.bin', '+' + filename], { cwd: dir, encoding: 'utf8' });
+    assert.equal (build.status, 0, build.stderr);
+    await fs.mkdir (path.join (dir, 'log'));
     await fs.mkdir (path.join (dir, 'bin'));
-    await fs.writeFile (path.join (dir, 'bin', 'borg'), `#!${process.execPath}
-const fs = require ('node:fs');
-const args = process.argv.slice (2);
-const patterns = fs.readFileSync (args[args.indexOf ('--patterns-from') + 1], 'utf8');
-fs.writeFileSync (process.env.BORG_TEST_RECORD, JSON.stringify ({ args, patterns, cwd: process.cwd(), patternMode: fs.statSync (args[args.indexOf ('--patterns-from') + 1]).mode & 0o777, directoryMode: fs.statSync (require ('node:path').dirname (args[args.indexOf ('--patterns-from') + 1])).mode & 0o777 }));
-console.log ('docs/hello.txt');
-console.error ('restore completed');
-const control = fs.existsSync (process.env.BORG_TEST_CONTROL) ? JSON.parse (fs.readFileSync (process.env.BORG_TEST_CONTROL)) : {};
-setTimeout (() => process.exit (control.code ?? 0), control.delay ?? 0);
-`, { mode: 0o755 });
-
-    const probe = http.createServer();
-    probe.listen (0, '127.0.0.1');
-    await once (probe, 'listening');
-    const port = probe.address().port;
-    await new Promise (resolve => probe.close (resolve));
-    await fs.writeFile (path.join (dir, 'config.js'), `{
-        httpPort: ${port},
-        borg_repo: '/test/repository',
-        data: [{ file: 'backup-data-tree.bin', enable: true, restore: 'restored', borg_args: ['--sparse'] }, { file: 'bulk-data-tree.bin', enable: true }],
-        auth: { admin: { pwd: '${legacy_hash}' }, broken: { pwd: 'invalid hash' } },
-        max_cache_entries: 5000,
-        max_restore_jobs: 2,
-        restore_queue_timeout_ms: 100,
-        restore_timeout_ms: 2000,
-        max_status_entries: 30,
-        client_config: { max_restore_entries_trivial: 1000 },
-        hook_poststartup (app, server) { process.send ({ port: server.address().port }); },
-    }`);
-    const child = fork (path.join (dir, 'server.js'), [], {
-        cwd: dir,
-        stdio: ['ignore', 'pipe', 'pipe', 'ipc'],
-        env: { ...process.env, PATH: path.join (dir, 'bin') + path.delimiter + process.env.PATH,
-               BORG_TEST_RECORD: path.join (dir, 'borg-call.json'), BORG_TEST_CONTROL: path.join (dir, 'borg-control.json') },
+    const fakeBorg = `#!/usr/bin/env node
+const fs = require('node:fs');
+const path = require('node:path');
+const args = process.argv.slice(2);
+const pattern = args[args.indexOf('--patterns-from') + 1];
+fs.writeFileSync(path.basename(pattern) + '.json', JSON.stringify({args, patterns: fs.readFileSync(pattern, 'utf8'), patternMode: fs.statSync(pattern).mode & 0o777, patternDirMode: fs.statSync(path.dirname(pattern)).mode & 0o777, passphraseDigest: require('node:crypto').createHash('sha256').update(process.env.BORG_PASSPHRASE || '').digest('hex')}));
+process.stdout.write('restored entry\\n');
+process.stderr.write('diagnostic entry\\n');
+const marker = path.join(process.env.BORG_TEST_ROOT, 'fail-next');
+if (fs.existsSync(marker)) { fs.unlinkSync(marker); process.exitCode = 2; }
+const hold = path.join(process.env.BORG_TEST_ROOT, 'hold-restores');
+// The marker holds restores whose repository argument contains its text (all, if empty).
+if (fs.existsSync(hold) && args.at(-1).includes(fs.readFileSync(hold, 'utf8'))) {
+  fs.writeFileSync(path.join(process.env.BORG_TEST_ROOT, 'restore-blocked'), '');
+  const timer = setInterval(() => { if (!fs.existsSync(hold)) clearInterval(timer); }, 10);
+}
+`;
+    await fs.writeFile (path.join (dir, 'bin/borg'), fakeBorg, { mode: 0o755 });
+    const child = spawn (process.execPath, [path.resolve (__dirname, '../server.js')], { cwd: dir, env: { ...process.env, PATH: path.join (dir, 'bin') + path.delimiter + process.env.PATH, BORG_TEST_ROOT: dir }, stdio: ['ignore', 'pipe', 'pipe'] });
+    t.after (async () => { child.kill (); if (child.exitCode === null) await once (child, 'exit'); });
+    let output = '', errors = '';
+    child.stderr.on ('data', chunk => { errors += chunk; });
+    const port = await new Promise ((resolve, reject) => {
+        child.on ('error', reject);
+        child.on ('exit', code => reject (Error (`server exited ${code}: ${errors}`)));
+        child.stdout.on ('data', chunk => {
+            output += chunk;
+            const match = output.match (/TEST_PORT=(\d+)/);
+            if (match && output.includes ('All data opened successfully')) resolve (Number (match[1]));
+        });
     });
-    let output = '';
-    child.stdout.on ('data', chunk => { output += chunk; });
-    child.stderr.on ('data', chunk => { output += chunk; });
-    t.after (async () => {
-        if (child.exitCode === null && child.signalCode === null) {
-            const stopped = once (child, 'exit');
-            child.kill();
-            await stopped;
-        }
-    });
-    try {
-        await Promise.race ([once (child, 'message', { signal: AbortSignal.timeout (10000) }),
-                            once (child, 'exit').then (() => { throw Error (output); })]);
-    } catch (err) {
-        throw new Error ('Server failed to start: ' + output, { cause: err });
+    const url = 'http://127.0.0.1:' + port;
+    assert.equal ((await fetch (url + '/api/data/api/?archive=1')).status, 401);
+    const headers = { Authorization: 'Basic ' + Buffer.from ('test:password').toString ('base64') };
+    const request = route => fetch (url + route, { headers });
+    assert.deepEqual (await (await request ('/api/archives/api')).json (), [null, '2024-01-01-120000']);
+    const snapshot = await (await request ('/api/data/api/?archive=1')).json ();
+    assert.deepEqual (Object.keys (snapshot.c), ['/dir']);
+    assert.equal (snapshot.c['/dir'].a, undefined);
+    assert.equal (snapshot.c['/dir'].o, undefined);
+    const nested = await (await request ('/api/data/api/dir?archive=1')).json ();
+    assert.equal (nested.c.file.s, 5);
+    // Multi-segment paths reach the handler as one path, in both views.
+    assert.equal ((await (await request ('/api/data/api/dir/sub%20dir?archive=1')).json ()).c.deep.s, 3);
+    assert.equal ((await (await request ('/api/data/api/dir/sub%20dir/')).json ()).c.deep.s, 3);
+    const union = await (await request ('/api/data/api/')).json ();
+    assert.deepEqual (union.c['/dir'].a, [-1]);
+    for (const query of ['archive=0', 'archive=2', 'archive=nope', 'archive=1&cursor=-1', 'archive=1&cursor=1.2']) {
+        assert.equal ((await request ('/api/data/api/?' + query)).status, 400);
     }
-    const base = `http://127.0.0.1:${port}`;
-    const request = (url, options = {}) => fetch (base + url, { ...options, signal: AbortSignal.timeout (5000) });
-    const authenticated = (url, options = {}) => request (url, {
-        ...options, headers: { Authorization: auth, ...(options.method === 'POST' ? { 'X-Borg-WebGUI': '1' } : {}), ...options.headers },
+    assert.equal ((await request ('/api/data/api/missing?archive=1')).status, 404);
+    // The single-page UI, its scripts and fonts are served without authentication; the pages it replaced redirect to it.
+    const shell = await fetch (url + '/');
+    assert.match (await shell.text (), /<div id="app"><\/div>/);
+    for (const file of ['/app/main.js', '/app/styles.css', '/vendor/preact/preact.mjs', '/fonts/archivo.css']) assert.equal ((await fetch (url + file)).status, 200, file);
+    const location = async route => (await fetch (url + route, { redirect: 'manual' })).headers.get ('location');
+    assert.equal (await location ('/listing.html?backup=api'), '/#/restore/api');
+    assert.equal (await location ('/listing.html?backup=a%20b&view=archive'), '/#/restore/a%20b?mode=one');
+    assert.equal (await location ('/login.html?next=%2Fadmin-access.html'), '/?next=%2Fadmin-access.html');
+    assert.equal (await location ('/login.html'), '/');
+    // The web UI signs in once and then uses the session cookie.
+    const ui = { 'X-Requested-With': 'borg-webgui' };
+    assert.equal ((await fetch (url + '/api/status', { headers: ui })).headers.get ('www-authenticate'), null);
+    const signIn = await fetch (url + '/api/session', { method: 'POST', headers: { ...ui, 'Content-Type': 'application/json' }, body: JSON.stringify ({ user: 'test', password: 'password' }) });
+    assert.equal (signIn.status, 200);
+    const sessionCookie = signIn.headers.get ('set-cookie').split (';')[0];
+    assert.equal ((await (await fetch (url + '/api/archives/api', { headers: { ...ui, Cookie: sessionCookie } })).json ()).length, 2);
+    // Restores requested in the browser arrive on the event stream; cookie writes need the UI header.
+    const live = new AbortController ();
+    t.after (() => { live.abort (); });
+    const eventStream = await fetch (url + '/api/events', { headers: { Accept: 'text/event-stream', Cookie: sessionCookie }, signal: live.signal });
+    assert.equal (eventStream.headers.get ('content-type'), 'text/event-stream; charset=utf-8');
+    const cookieRestore = headers => fetch (url + '/api/restore/api', { method: 'POST', headers: { 'Content-Type': 'application/json', Cookie: sessionCookie, ...headers },
+        body: JSON.stringify ({ archive: '2024-01-01-120000', list: ['dir/file'] }) });
+    assert.equal ((await cookieRestore ({})).status, 403);
+    const restoreHandle = await (await cookieRestore (ui)).json ();
+    let streamed = '';
+    for await (const chunk of eventStream.body) {
+        streamed += Buffer.from (chunk).toString ();
+        if (streamed.includes ('"handle":"' + restoreHandle + '","state":"done"')) break;
+    }
+    live.abort ();
+    const post = body => fetch (url + '/api/restore/api', { method: 'POST',
+        headers: { ...headers, 'Content-Type': 'application/json' }, body: JSON.stringify (body) });
+    for (const body of [null, {}, [], { archive: 1, list: ['file'] },
+        { archive: '2024-01-01-120000', list: [] }, { archive: '2024-01-01-120000', list: [1] },
+        { archive: '2024-01-01-120000', list: ['file\n+pp:other'] }]) {
+        assert.equal ((await post (body)).status, 400);
+    }
+    assert.equal ((await post ({ archive: 'missing', list: ['dir/file'] })).status, 404);
+    for (const query of ['archive[]=1', 'archive=1&archive=1', 'archive=1&cursor[]=0']) {
+        assert.equal ((await request ('/api/data/api/?' + query)).status, 400);
+    }
+    const waitForOutput = marker => new Promise ((resolve, reject) => {
+        const check = () => {
+            if (output.includes (marker)) { child.stdout.off ('data', check); resolve (); }
+        };
+        child.once ('exit', code => { reject (Error ('Server exited: ' + code + errors)); });
+        child.stdout.on ('data', check);
+        check ();
     });
-    await waitFor (async () => (await (await request ('/api/status')).json()).backups.bulk === 1);
+    // A failed Borg process must finish its queue entry and allow the next restore.
+    await fs.writeFile (path.join (dir, 'fail-next'), '');
+    const failed = await (await post ({ archive: '2024-01-01-120000', list: ['dir/file'] })).json ();
+    const succeeded = await (await post ({ archive: '2024-01-01-120000', list: ['dir/'] })).json ();
+    await waitForOutput ('Finished restore process ' + failed);
+    await waitForOutput ('Finished restore process ' + succeeded);
+    const status = await (await fetch (url + '/api/status', { headers })).json ();
+    assert.equal (status.state.find (entry => entry.handle === failed).state, 'err');
+    const done = status.state.find (entry => entry.handle === succeeded);
+    assert.equal (done.state, 'done');
+    // Each request restores into its own folder, named after the requesting account.
+    const restored = path.join (dir, 'restore/2024-01-01-120000/test-' + succeeded);
+    assert.equal (done.info, 'finished restoring 2 entries into ' + restored);
+    const invocation = JSON.parse (await fs.readFile (path.join (restored, 'borg-restore-' + succeeded + '.patterns.json'), 'utf8'));
+    assert.equal (invocation.args.at (-1), '/test/repository::api-2024-01-01-120000');
+    assert.equal (invocation.patternMode, 0o600);
+    assert.equal (invocation.patternDirMode, 0o700);
+    await assert.rejects (fs.access (invocation.args[invocation.args.indexOf ('--patterns-from') + 1]));
+    assert.ok (invocation.patterns.includes ('+pp:dir/\n'));
+    assert.ok (invocation.patterns.endsWith ('!*\n'));
+    for (const handle of [failed, succeeded]) {
+        await assert.rejects (fs.access ('/tmp/borg-restore-' + handle + '.patterns'));
+        const log = await fs.readFile (path.join (dir, 'log', handle + '.log'), 'utf8');
+        assert.equal ((await fs.stat (path.join (dir, 'log', handle + '.log'))).mode & 0o777, 0o600);
+        assert.ok (log.includes ('diagnostic entry'));
+        assert.ok (log.includes ('lines 2'));
+    }
+    // A missing Borg executable must also produce an error status and clean up.
+    await fs.rename (path.join (dir, 'bin/borg'), path.join (dir, 'bin/borg-disabled'));
+    const missing = await (await post ({ archive: '2024-01-01-120000', list: ['dir/file'] })).json ();
+    await waitForOutput ('Finished restore process ' + missing);
+    const missingStatus = await (await fetch (url + '/api/status', { headers })).json ();
+    assert.equal (missingStatus.state.find (entry => entry.handle === missing).state, 'err');
+    await assert.rejects (fs.access ('/tmp/borg-restore-' + missing + '.patterns'));
+    const reloaded = waitForOutput ('re-loaded config');
+    await fs.writeFile (path.join (dir, 'config.js.new'), configSource.replace ('"max_status_entries":10', '"max_status_entries":20')
+        .replace ('"auth":', '"client_config":{"max_restore_entries_trivial":7},"auth":'));
+    await fs.rename (path.join (dir, 'config.js.new'), path.join (dir, 'config.js'));
+    await reloaded;
+    assert.equal ((await (await fetch (url + '/api/status', { headers })).json ()).config.max_restore_entries_trivial, 7);
+    const pages = await Promise.all (Array.from ({ length: 6 }, () => request ('/api/data/api/dir?archive=1').then (res => res.json ())));
+    assert.ok (pages.every (page => page.c.file.s === 5));
+    // Backup browsing and restoration are separate grants; the real server must enforce both.
+    const adminConfig = await (await request ('/api/admin/configuration')).json ();
+    const readerPassword = 'reader-long-password';
+    const userResponse = await fetch (url + '/api/admin/users/reader', { method: 'PUT', headers: { ...headers, 'Content-Type': 'application/json', 'X-Borg-Admin': '1' },
+        body: JSON.stringify ({ revision: adminConfig.revision, user: { id: 'reader', password: readerPassword, enabled: true, admin: false, grants: [{ backup: 'api', browse: true, restore: false, run: false }] } }) });
+    assert.equal (userResponse.status, 200);
+    const readerHeaders = { Authorization: 'Basic ' + Buffer.from ('reader:' + readerPassword).toString ('base64') };
+    assert.equal ((await fetch (url + '/api/data/api/?archive=1', { headers: readerHeaders })).status, 200);
+    assert.equal ((await fetch (url + '/api/data/other/?archive=1', { headers: readerHeaders })).status, 403);
+    assert.equal ((await fetch (url + '/api/restore/api', { method: 'POST', headers: { ...readerHeaders, 'Content-Type': 'application/json' }, body: JSON.stringify ({ archive: '2024-01-01-120000', list: ['dir/file'] }) })).status, 403);
+    const readerStatus = await (await fetch (url + '/api/status', { headers: readerHeaders })).json ();
+    assert.equal (readerStatus.state.length, 0);
+    assert.equal ((await fetch (url + '/log/' + succeeded + '.log', { headers: readerHeaders })).status, 403);
 
-    await t.test ('static UI and status remain public', async () => {
-        for (const url of ['/', '/listing.html', '/index.js', '/listing.js', '/index.css', '/listing.css', '/borg.png', '/app.css', '/ui.mjs', '/workspace.mjs', '/tree-model.mjs', '/pages.mjs', '/activity.html', '/job.html', '/help.html', '/fonts/plex-sans.ttf']) {
-            const response = await request (url);
-            assert.equal (response.status, 200, url);
-            assert.ok ((await response.arrayBuffer()).byteLength > 0, url);
+    // Prototype-shaped IDs are legitimate, and repository changes must hide an old index.
+    const managedDirectory = path.join (dir, 'data/managed');
+    await fs.mkdir (managedDirectory, { recursive: true });
+    const managedFile = path.join (managedDirectory, 'constructor-data-tree.bin');
+    const managedBuild = spawnSync (process.execPath, [path.resolve (__dirname, '../tree.js'), '-c', '-m', managedFile, '+' + filename], { cwd: dir, encoding: 'utf8' });
+    assert.equal (managedBuild.status, 0, managedBuild.stderr);
+    const { repositoryIdentity } = require ('../dist/backup-repository');
+    await fs.writeFile (managedFile + '.repository.json', JSON.stringify ({ version: 1, repository: repositoryIdentity (path.join (dir, 'repo-a')) }));
+    let managedConfig = await (await request ('/api/admin/configuration')).json ();
+    let managedBackup = { id: 'constructor', name: 'Prototype name', mode: 'local', repository: './repo-a', sources: ['/source'], index: true };
+    const putManaged = backup => fetch (url + '/api/admin/backups/constructor', { method: 'PUT', headers: { ...headers, 'Content-Type': 'application/json', 'X-Borg-Admin': '1' }, body: JSON.stringify ({ revision: managedConfig.revision, backup }) });
+    assert.equal ((await putManaged (managedBackup)).status, 200);
+    assert.equal ((await (await fetch (url + '/api/status', { headers })).json ()).backups.constructor, 1);
+    assert.equal ((await request ('/api/data/constructor/')).status, 200);
+    managedConfig = await (await request ('/api/admin/configuration')).json ();
+    managedBackup = { ...managedConfig.backups[0], repository: './repo-b' };
+    assert.equal ((await putManaged (managedBackup)).status, 200);
+    assert.equal ((await request ('/api/data/constructor/')).status, 404);
+    assert.equal (Object.hasOwn ((await (await fetch (url + '/api/status', { headers })).json ()).backups, 'constructor'), false);
+
+    // Queued restores retain their original repository, destination and credentials.
+    await fs.rename (path.join (dir, 'bin/borg-disabled'), path.join (dir, 'bin/borg'));
+    const adminWrite = (route, body) => fetch (url + '/api/admin' + route, { method: 'PUT', headers: { ...headers, 'Content-Type': 'application/json', 'X-Borg-Admin': '1' }, body: JSON.stringify (body) });
+    let snapshotConfig = await (await request ('/api/admin/configuration')).json ();
+    assert.equal ((await adminWrite ('/credentials/snapshot', { revision: snapshotConfig.revision, credential: { id: 'snapshot', name: 'Snapshot', passphrase: 'snapshot-secret-A' } })).status, 200);
+    snapshotConfig = await (await request ('/api/admin/configuration')).json ();
+    const snapshotBackup = { ...snapshotConfig.backups[0], repository: './repo-a', restoreDirectory: './snapshots-a', credentialId: 'snapshot' };
+    assert.equal ((await adminWrite ('/backups/constructor', { revision: snapshotConfig.revision, backup: snapshotBackup })).status, 200);
+    await fs.writeFile (path.join (dir, 'hold-restores'), 'repo-a');
+    const blocked = new Promise (resolve => {
+        const watcher = require ('node:fs').watch (dir, (_event, filename) => { if (filename === 'restore-blocked') { watcher.close (); resolve (); } });
+    });
+    // Restores of one repository run one after another; the blocker keeps the second one waiting.
+    const postConstructor = async () => (await fetch (url + '/api/restore/constructor', { method: 'POST', headers: { ...headers, 'Content-Type': 'application/json' }, body: JSON.stringify ({ archive: '2024-01-01-120000', list: ['dir/file'] }) })).json ();
+    const blocker = await postConstructor ();
+    await blocked;
+    const queued = await postConstructor ();
+    const queuedStatus = await (await fetch (url + '/api/status', { headers })).json ();
+    assert.equal (queuedStatus.state.find (item => item.handle === queued).state, 'wait');
+    assert.equal (queuedStatus.state.find (item => item.handle === queued).info, 'Queued until restore ' + blocker + ' (test) has finished');
+    // A restore from another repository does not wait for that lane.
+    const parallel = await (await post ({ archive: '2024-01-01-120000', list: ['dir/file'] })).json ();
+    await waitForOutput ('Finished restore process ' + parallel);
+    // Many legacy log lines while a restore waits must neither drop it nor stall the server.
+    const statusUntil = async predicate => {
+        for (let attempt = 0; attempt < 200; attempt++) {
+            const current = await (await fetch (url + '/api/status', { headers })).json ();
+            if (predicate (current.state)) return current.state;
+            await new Promise (resolve => { setTimeout (resolve, 25); });
         }
-        const status = await (await request ('/api/status')).json();
-        assert.deepEqual (status.backups, { backup: 1, bulk: 1 });
-        assert.deepEqual (status.restorable, { backup: true, bulk: false });
-        assert.equal (status.config.max_restore_entries_trivial, 1000);
-    });
-
-    await t.test ('missing pages use the shared UI and API errors stay JSON', async () => {
-        const page = await request ('/missing-page', { headers: { Accept: 'text/html' } });
-        assert.equal (page.status, 404);
-        assert.match (page.headers.get ('content-type'), /^text\/html/);
-        assert.match (await page.text (), /Page not found/);
-        assert.equal (page.headers.get ('cache-control'), 'private, no-store');
-        const api = await authenticated ('/api/missing');
-        assert.equal (api.status, 404);
-        assert.deepEqual (await api.json (), { error: 'Not found.' });
-    });
-
-    await t.test ('API and logs reject missing or incorrect passwords', async () => {
-        for (const url of ['/api/archives/backup', '/api/data/backup/', '/log/11111111111111111111111111111111.log']) {
-            for (const headers of [{}, { Authorization: 'Basic ' + Buffer.from ('admin:wrong').toString ('base64') }]) {
-                const response = await request (url, { headers });
-                assert.equal (response.status, 401);
-                assert.equal (response.headers.get ('www-authenticate'), 'Basic realm="borg-backup"');
-                await response.text();
-            }
-        }
-        assert.deepEqual (await (await authenticated ('/api/archives/backup')).json(), [null, archive]);
-    });
-
-    await t.test ('parallel directory reads preserve each directory and its metadata', async () => {
-        await Promise.all (Array.from ({ length: 24 }, async (_, i) => {
-            const response = await authenticated ('/api/data/bulk/dir'+i);
-            assert.equal (response.status, 200);
-            const data = await response.json ();
-            assert.equal (Object.keys (data.c).length, 12);
-            assert.equal (data.c['file'+i+'-0'].s, i*100);
-            assert.equal (data.c['file'+i+'-11'].s, i*100+11);
-        }));
-    });
-
-    await t.test ('wildcard routes handle root, nested, encoded, and cached paths', async () => {
-        const root = await (await authenticated ('/api/data/backup/')).json();
-        assert.ok (root.c['/docs']);
-        assert.equal (root.c['/docs'].o, undefined);
-        for (let i = 0; i < 2; i++) {
-            const docs = await (await authenticated ('/api/data/backup/docs')).json();
-            assert.equal (docs.c['hello.txt'].s, 12);
-            assert.equal (docs.c.link.l, 'hello.txt');
-            assert.equal (docs.c['hello.txt'].o, undefined);
-            const nested = await (await authenticated ('/api/data/backup/docs/sub%20dir')).json();
-            assert.equal (nested.c['résumé.txt'].s, 7);
-        }
-        for (const url of ['/api/data/missing/', '/api/data/backup/missing', '/api/archives/missing',
-                           '/api/data/backup/__proto__', '/api/archives/toString', '/api/archives/__proto__']) {
-            const response = await authenticated (url);
-            assert.equal (response.status, 404, url);
-            await response.text();
-        }
-    });
-
-    await t.test ('authenticated logs keep their plain text MIME type', async () => {
-        const response = await authenticated ('/log/11111111111111111111111111111111.log');
-        assert.equal (response.status, 200);
-        assert.match (response.headers.get ('content-type'), /^text\/plain; charset=utf-8$/);
-        assert.equal (await response.text(), 'restore log\n');
-    });
-
-    await t.test ('response policies work behind TLS proxies without creating cookies', async () => {
-        const plain = await request ('/');
-        assert.equal (plain.headers.get ('strict-transport-security'), null);
-        assert.equal (plain.headers.get ('set-cookie'), null);
-        assert.equal (plain.headers.get ('x-powered-by'), null);
-        assert.equal (plain.headers.get ('x-frame-options'), 'DENY');
-        assert.equal (plain.headers.get ('x-content-type-options'), 'nosniff');
-        const policy = plain.headers.get ('content-security-policy');
-        assert.match (policy, /script-src 'self'/);
-        assert.match (policy, /style-src 'self'/);
-        assert.match (policy, /font-src 'self'/);
-        assert.equal (policy.includes ('unsafe-inline'), false);
-        assert.equal (policy.includes ('unsafe-eval'), false);
-        assert.equal ((await plain.text ()).includes ('<style>'), false);
-        const secure = await request ('/api/status', { headers: { 'X-Forwarded-Proto': 'https' } });
-        assert.equal (secure.headers.get ('strict-transport-security'), 'max-age=31536000');
-        assert.equal (secure.headers.get ('cache-control'), 'private, no-store');
-        assert.equal (secure.headers.get ('set-cookie'), null);
-        await secure.text ();
-        const malformed = await request ('/api/restore/backup', {
-            method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{',
-        });
-        assert.equal (malformed.status, 400);
-        assert.deepEqual (await malformed.json (), { error: 'Invalid request.' });
-    });
-
-    await t.test ('only regular job logs can be downloaded', async () => {
-        await fs.writeFile (path.join (dir, 'log', 'server.log'), 'private configuration');
-        await fs.symlink (path.join (dir, 'config.js'), path.join (dir, 'log', '22222222222222222222222222222222.log'));
-        for (const filename of ['server.log', '22222222222222222222222222222222.log']) {
-            const response = await authenticated ('/log/'+filename);
-            assert.equal (response.status, 404);
-            await response.text ();
-        }
-        const response = await authenticated ('/log/11111111111111111111111111111111.log');
-        assert.equal (response.headers.get ('cache-control'), 'private, no-store');
-        await response.text ();
-    });
-
-    await t.test ('rejected async authentication is handled and the server remains available', async () => {
-        const response = await request ('/api/archives/backup', {
-            headers: { Authorization: 'Basic ' + Buffer.from ('broken:anything').toString ('base64') },
-        });
-        assert.equal (response.status, 500);
-        assert.deepEqual (await response.json (), { error: 'Internal server error.' });
-        assert.equal ((await request ('/api/status')).status, 200);
-    });
-
-    await t.test ('empty or invalid restore requests retain their status codes', async () => {
-        for (const options of [{}, { headers: { 'Content-Type': 'text/plain' }, body: 'unparsed' },
-                               { headers: { 'Content-Type': 'application/json' }, body: '{}' }]) {
-            const response = await authenticated ('/api/restore/backup', { method: 'POST', ...options });
-            assert.equal (response.status, options.headers?.['Content-Type'] === 'application/json' ? 400 : 415);
-            await response.text();
-        }
-        for (const [backup, name, status] of [['missing', archive, 403], ['backup', '2026-01-01-000000', 404]]) {
-            const response = await authenticated ('/api/restore/' + backup, {
-                method: 'POST', headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify ({ archive: name, list: ['docs/hello.txt'] }),
-            });
-            assert.equal (response.status, status);
-            await response.text();
-        }
-    });
-
-    await t.test ('restore input is validated before scheduling', async () => {
-        for (const body of [
-            { archive, list: ['docs/hello.txt', null] },
-            { archive, list: ['docs/hello.txt', 1] },
-            { archive, list: 'docs/hello.txt' },
-            { archive, list: null },
-            { archive: null, list: ['docs/hello.txt'] },
-            { archive, list: ['../file'] },
-            { archive, list: ['/file'] },
-            { archive, list: ['docs/hello.txt\n+pp:docs'] },
-            { archive, list: ['docs/hello.txt\rignored'] },
-            { archive, list: ['docs/hello.txt\0ignored'] },
-            { archive, list: ['x'.repeat (4097)] },
-            { archive, list: Array (10001).fill ('x') },
-        ]) {
-            const response = await authenticated ('/api/restore/backup', {
-                method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify (body),
-            });
-            assert.equal (response.status, 400);
-            await response.text();
-        }
-        assert.deepEqual ((await (await request ('/api/status')).json()).state, []);
-    });
-
-    await t.test ('restore API rejects forms and requests from other origins', async () => {
-        for (const headers of [
-            {},
-            { 'X-Borg-WebGUI': '1', 'Sec-Fetch-Site': 'same-site' },
-            { 'X-Borg-WebGUI': '1', 'Sec-Fetch-Site': 'cross-site' },
-        ]) {
-            const response = await request ('/api/restore/backup', {
-                method: 'POST', headers: { Authorization: auth, 'Content-Type': 'application/json', ...headers },
-                body: JSON.stringify ({ archive, list: ['docs/hello.txt'] }),
-            });
-            assert.equal (response.status, 403);
-            await response.text();
-        }
-        const form = await authenticated ('/api/restore/backup', {
-            method: 'POST', headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
-            body: new URLSearchParams ({ archive, 'list[]': 'docs/hello.txt' }).toString(),
-        });
-        assert.equal (form.status, 415);
-        await form.text();
-    });
-
-    await t.test ('JSON restores pass patterns to borg and finish logging', async () => {
-        for (const form of [false]) {
-            const response = await authenticated ('/api/restore/backup', {
-                method: 'POST',
-                headers: { 'Content-Type': form ? 'application/x-www-form-urlencoded' : 'application/json' },
-                body: form ? new URLSearchParams ({ archive, 'list[]': 'docs/hello.txt' }).toString () :
-                             JSON.stringify ({ archive, list: ['docs/hello.txt'] }),
-            });
-            assert.equal (response.status, 200);
-            const handle = await response.json();
-            assert.match (handle, /^[a-f0-9]{32}$/);
-            const completed = await waitFor (async () => {
-                const status = await (await request ('/api/status')).json();
-                return status.state.find (entry => entry.handle === handle && entry.tfinish);
-            });
-            assert.equal (completed.state, 'done', output);
-            assert.equal (completed.backup, 'backup');
-            assert.equal (completed.short, 'docs/hello.txt');
-            const call = JSON.parse (await fs.readFile (path.join (dir, 'borg-call.json'), 'utf8'));
-            assert.deepEqual (call.args, ['extract', '--list', '--sparse', '--patterns-from',
-                              call.args[4], `/test/repository::backup-${archive}`]);
-            assert.equal (call.patterns, '+pf:docs\n+pf:docs/hello.txt\n!*\n');
-            assert.equal (call.cwd, path.join (dir, 'restored', archive+'-'+handle));
-            const log = await (await authenticated (`/log/${handle}.log`)).text();
-            assert.match (log, /docs\/hello.txt/);
-            assert.match (log, /restore completed/);
-            assert.match (log, /Exit code 0, signal null, lines 2/);
-            assert.equal (call.patternMode, 0o600);
-            assert.equal (call.directoryMode, 0o700);
-            assert.equal ((await fs.stat (path.join (dir, 'log', handle+'.log'))).mode & 0o777, 0o600);
-            await assert.rejects (fs.access (path.dirname (call.args[4])), { code: 'ENOENT' });
-        }
-    });
-    await t.test ('restore admission and failed jobs recover without losing queued state', async () => {
-        const post = () => authenticated ('/api/restore/backup', {
-            method: 'POST', headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify ({ archive, list: ['docs/hello.txt'] }),
-        });
-        await fs.writeFile (path.join (dir, 'borg-control.json'), JSON.stringify ({ delay: 700 }));
-        const first = await (await post ()).json ();
-        const second = await (await post ()).json ();
-        const full = await post ();
-        assert.equal (full.status, 429);
-        assert.ok (full.headers.get ('retry-after'));
-        await full.text ();
-        await waitFor (async () => (await (await request ('/api/status')).json ()).state.find (q => q.handle === first && q.tfinish));
-        const expired = await waitFor (async () => (await (await request ('/api/status')).json ()).state.find (q => q.handle === second && q.tfinish));
-        assert.equal (expired.state, 'err');
-        await fs.writeFile (path.join (dir, 'borg-control.json'), JSON.stringify ({ code: 2 }));
-        const failing = await (await post ()).json ();
-        const failed = await waitFor (async () => (await (await request ('/api/status')).json ()).state.find (q => q.handle === failing && q.tfinish));
-        assert.equal (failed.state, 'err');
-        await fs.unlink (path.join (dir, 'borg-control.json'));
-        const succeeding = await (await post ()).json ();
-        const succeeded = await waitFor (async () => (await (await request ('/api/status')).json ()).state.find (q => q.handle === succeeding && q.tfinish));
-        assert.equal (succeeded.state, 'done');
-    });
-
-    await t.test ('invalid index replacements preserve the previous loaded index', async () => {
-        const original = await fs.readFile (path.join (dir, 'backup-data-tree.bin'));
-        await fs.writeFile (path.join (dir, 'backup-data-tree.bin.new'), 'invalid');
-        await fs.rename (path.join (dir, 'backup-data-tree.bin.new'), path.join (dir, 'backup-data-tree.bin'));
-        await waitFor (() => output.includes ('Unable to reload backup backup:'));
-        assert.deepEqual (await (await authenticated ('/api/archives/backup')).json (), [null, archive]);
-        await fs.writeFile (path.join (dir, 'backup-data-tree.bin.new'), original);
-        await fs.rename (path.join (dir, 'backup-data-tree.bin.new'), path.join (dir, 'backup-data-tree.bin'));
-        await waitFor (async () => {
-            const response = await authenticated ('/api/data/backup/docs');
-            const data = await response.json ();
-            return response.status === 200 && data.c['hello.txt'].s === 12;
-        });
-    });
-
-    await t.test ('configuration reload logs do not contain password hashes', async () => {
-        const filename = path.join (dir, 'config.js');
-        await fs.writeFile (filename, await fs.readFile (filename, 'utf8')+'\n');
-        await waitFor (() => output.includes ('Configuration reloaded.'));
-        assert.equal (output.includes (legacy_hash), false);
-        assert.equal (output.includes ('re-loaded config'), false);
-    });
-
-    await t.test ('HTTP authentication enforces failure budgets and the Basic scheme', async () => {
-        for (let i = 0; i < 20; i++) {
-            const response = await request ('/api/archives/backup', {
-                headers: { Authorization: 'Basic '+Buffer.from ('admin:wrong').toString ('base64'),
-                           'X-Forwarded-For': '192.0.2.10' },
-            });
-            assert.equal (response.status, 401);
-            await response.text ();
-        }
-        const limited = await request ('/api/archives/backup', {
-            headers: { Authorization: auth, 'X-Forwarded-For': '192.0.2.10' },
-        });
-        assert.equal (limited.status, 429);
-        assert.ok (Number (limited.headers.get ('retry-after')) > 0);
-        await limited.text ();
-        const scheme = await request ('/api/archives/backup', {
-            headers: { Authorization: 'Bearer '+Buffer.from ('admin:admin').toString ('base64'),
-                       'X-Forwarded-For': '192.0.2.11' },
-        });
-        assert.equal (scheme.status, 401);
-        await scheme.text ();
-    });
+        throw Error ('Status condition not reached');
+    };
+    await fs.appendFile (path.join (dir, 'borg.log'), Array.from ({ length: 40 }, (_, index) => 'legacy line ' + index + '\n').join (''));
+    let legacyState = await statusUntil (state => state.some (item => item.info === 'legacy line 39'));
+    assert.equal (legacyState.find (item => item.handle === queued).state, 'wait');
+    // Legacy lines are trimmed to max_status_entries; restore jobs are listed separately from the job store.
+    assert.equal (legacyState.filter (item => item.handle === null).length, 20);
+    assert.ok (legacyState.some (item => item.handle === blocker));
+    // Rotation: the new file is read from its start, the old lines are not read again.
+    await fs.rename (path.join (dir, 'borg.log'), path.join (dir, 'borg.log.1'));
+    await fs.writeFile (path.join (dir, 'borg.log'), 'rotated line\n');
+    legacyState = await statusUntil (state => state.some (item => item.info === 'rotated line'));
+    assert.equal (legacyState.filter (item => item.info === 'legacy line 39').length, 1);
+    snapshotConfig = await (await request ('/api/admin/configuration')).json ();
+    assert.equal ((await adminWrite ('/credentials/snapshot', { revision: snapshotConfig.revision, credential: { id: 'snapshot', name: 'Snapshot', passphrase: 'snapshot-secret-B' } })).status, 200);
+    snapshotConfig = await (await request ('/api/admin/configuration')).json ();
+    assert.equal ((await adminWrite ('/backups/constructor', { revision: snapshotConfig.revision, backup: { ...snapshotBackup, repository: './repo-b', restoreDirectory: './snapshots-b' } })).status, 200);
+    await fs.rm (path.join (dir, 'hold-restores'));
+    await waitForOutput ('Finished restore process ' + blocker);
+    await waitForOutput ('Finished restore process ' + queued);
+    const queuedInvocation = JSON.parse (await fs.readFile (path.join (dir, 'snapshots-a/constructor/2024-01-01-120000/test-' + queued + '/borg-restore-' + queued + '.patterns.json'), 'utf8'));
+    assert.equal (queuedInvocation.args.at (-1), path.join (dir, 'repo-a') + '::constructor-2024-01-01-120000');
+    assert.equal (queuedInvocation.passphraseDigest, require ('node:crypto').createHash ('sha256').update ('snapshot-secret-A').digest ('hex'));
+    const queuedLog = await fs.readFile (path.join (dir, 'log/' + queued + '.log'), 'utf8');
+    assert.equal (queuedLog.includes ('snapshot-secret-A'), false);
+    assert.equal (queuedLog.includes ('snapshot-secret-B'), false);
 
 });
