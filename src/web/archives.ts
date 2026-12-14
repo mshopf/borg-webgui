@@ -17,15 +17,15 @@ export interface Archive {
     title: string;
 }
 
-/** Archive table of a tree (index 0 is always empty) to archives by index. Names end with a UTC timestamp `YYYY-MM-DD-hhmmss`. */
+/** Archive table of a tree (index 0 is always empty) to archives by index. A UTC timestamp may carry a Borg 2 archive ID. */
 export function parseArchives (names: readonly (string | null)[], now: Date = new Date ()): Archive[] {
     const archives: Archive[] = [];
     names.forEach ((name, index) => {
         if (index === 0 || name === null) return;
-        const match = /(\d{4})-(\d\d)-(\d\d)-(\d\d)(\d\d)(\d\d)$/.exec (name);
+        const match = /(\d{4})-(\d\d)-(\d\d)-(\d\d)(\d\d)(\d\d)(?:@([a-f0-9]{64}))?$/.exec (name);
         const time = match ? Date.UTC (Number (match[1]), Number (match[2]) - 1, Number (match[3]), Number (match[4]), Number (match[5]), Number (match[6])) : undefined;
         archives.push (time === undefined || Number.isNaN (time) ? { index, name, day: name, title: name }
-            : { index, name, time, day: workingDay (time, now), title: dateTime (new Date (time)) });
+            : { index, name, time, day: workingDay (time, now), title: dateTime (new Date (time)) + (match?.[7] ? ' · ' + match[7].slice (0, 8) : '') });
     });
     return archives;
 }

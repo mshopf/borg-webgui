@@ -1,3 +1,5 @@
+import { borg1 } from '../bot/borg';
+import type { Borg } from '../bot/borg';
 import { promises as fs } from 'node:fs';
 import path from 'node:path';
 import { Writable } from 'node:stream';
@@ -206,14 +208,14 @@ export class Maintenance {
 }
 
 /** `borg key export` of a repository: the key on success, Borg's message otherwise (with the passphrase redacted). */
-export async function exportKey (repository: RepositoryPlan, timeoutMs = KEY_EXPORT_TIMEOUT_MS): Promise<{ key: string } | { error: string }> {
+export async function exportKey (repository: RepositoryPlan, timeoutMs = KEY_EXPORT_TIMEOUT_MS, borg: Borg = borg1): Promise<{ key: string } | { error: string }> {
     const stdout: Buffer[] = [];
     let size = 0;
     const stderr = new OutputTail (4096);
     const discard = new Writable ({ write (_chunk, _encoding, callback) { callback (); } });
     let code: number;
     try {
-        code = await command ('borg', ['key', 'export', '--', repository.location], discard, { env: credentialEnvironment (repository.credential), signal: AbortSignal.timeout (timeoutMs),
+        code = await command ('borg', borg.command (repository.location, ['key', 'export']), discard, { env: credentialEnvironment (repository.credential), signal: AbortSignal.timeout (timeoutMs),
             onStdout: chunk => { size += chunk.length; if (size <= 1024 * 1024) stdout.push (chunk); }, onStderr: stderr.push, pipeStderr: false });
     } catch (error) { return { error: error instanceof Error ? error.message : 'Borg could not be started' }; }
     const secret = repository.credential?.passphrase;

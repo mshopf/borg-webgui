@@ -1,3 +1,5 @@
+import { borg1 } from '../bot/borg';
+import type { Borg } from '../bot/borg';
 import { spawn } from 'node:child_process';
 import { randomBytes, randomUUID } from 'node:crypto';
 import { promises as fs } from 'node:fs';
@@ -16,6 +18,7 @@ import type { Job, JobState, StateStore } from '../state/state-store';
 /** A selection to send as a tar file; the plan carries the passphrase of now. `maxBytes`: `download_max_bytes`. */
 export interface DownloadRequest { plan: DestinationPlan; archive: string; list: string[]; user: string; maxBytes?: number }
 export interface DownloadOptions {
+    borg?: Borg;
     /** How long a download waits for a busy repository (and Borg for a lock held elsewhere) before it is refused (default 30 s). */
     busyMs?: number;
     /** Time between SIGTERM and SIGKILL after cancellation. */
@@ -181,8 +184,9 @@ export class Downloads {
             const patternFile = path.join (directory, 'patterns');
             const selection = restorePatterns (list);
             await fs.writeFile (patternFile, selection.patterns, { mode: 0o600, flag: 'wx' });
-            const args = ['export-tar', '--lock-wait', String (Math.ceil ((this.options.busyMs ?? BUSY_MS) / 1000)), ...exportArguments (plan.extractArgs),
-                '--patterns-from', patternFile, '--', plan.repository.location + '::' + plan.id + '-' + archive, '-'];
+            const args = [...(this.options.borg ?? borg1).selectionArgs (plan.repository.location, plan.id, archive,
+                ['export-tar', '--lock-wait', String (Math.ceil ((this.options.busyMs ?? BUSY_MS) / 1000)), ...exportArguments (plan.extractArgs),
+                '--patterns-from', patternFile]), '-'];
             log.write (JSON.stringify ({ destination: plan.id, archive, user: request.user, action: 'download', paths: list.length }) + '\n' + selection.log + 'borg ' + args.join (' ') + '\n');
             signal.throwIfAborted ();
             const child = spawn ('borg', args, { env: credentialEnvironment (plan.repository.credential), stdio: ['ignore', 'pipe', 'pipe'], detached: process.platform !== 'win32' });

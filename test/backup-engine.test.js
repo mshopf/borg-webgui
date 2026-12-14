@@ -23,6 +23,7 @@ async function sandbox (t) {
 const fs = require('node:fs');
 const root = process.env.TEST_ENGINE_ROOT;
 const args = process.argv.slice(2), op = args[0];
+if (op === '--version') { console.log('borg 1.4.5'); process.exit(0); }
 fs.appendFileSync(root + '/commands.jsonl', JSON.stringify({args}) + '\\n');
 if (op === 'serve') { process.stdin.pipe(process.stdout); }
 else if (op === 'list' && args.includes('--json-lines')) console.log(JSON.stringify({type:'-',path:process.env.TEST_LIST_PATH || 'dir/file',size:7,isomtime:'2026-10-30T00:00:00'}));

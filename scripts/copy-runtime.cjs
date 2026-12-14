@@ -10,7 +10,7 @@ const copy = (from, to) => {
 };
 
 // The bOt index tool and its binary reader stay JavaScript: copy both beside the emitted code that uses them.
-for (const file of ['tree.js', 'dbuffer.js']) copy (join (root, 'src/bot', file), join (root, 'dist/bot', file));
+for (const file of ['tree.js', 'dbuffer.js', 'borg.js']) copy (join (root, 'src/bot', file), join (root, 'dist/bot', file));
 
 // The web UI: compiled modules are ES modules (also when tests import them), plus the stylesheet.
 writeFileSync (join (root, 'public/app/package.json'), '{ "type": "module" }\n');

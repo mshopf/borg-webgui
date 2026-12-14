@@ -2,7 +2,7 @@
 
 **A web UI for Borg backups: scheduled backups, restore browsing and restores**
 
-borg-webgui is a server that runs and watches Borg 1.x backups and lets users restore from them in the browser. Administrators define what is backed up (local paths, paths pulled from other hosts over SSH, or archives another program writes), where it goes and when; the server runs the backups, prunes and checks the repositories, keeps a restore index of every destination and reports problems. Users browse every version of every file on a timeline and restore a selection into a restore folder or download it as a `.tar` file.
+borg-webgui is a server that runs and watches Borg 1.x and Borg 2 backups and lets users restore from them in the browser. Administrators define what is backed up (local paths, paths pulled from other hosts over SSH, or archives another program writes), where it goes and when; the server runs the backups, prunes and checks the repositories, keeps a restore index of every destination and reports problems. Users browse every version of every file on a timeline and restore a selection into a restore folder or download it as a `.tar` file.
 
 Restored data is reached through the file system (NFS, CIFS, ...). The UI enforces per-source access levels; access to restored files remains the responsibility of the operating system, NFS or CIFS permissions. As restoring huge directories can easily fill up even large file systems, some access limitation is reasonable anyway.
 
@@ -24,8 +24,8 @@ borg-webgui consists of a TypeScript Node/Express server, a single-page web UI (
 
 ## Requirements
 
-- Node.js 24 or newer and Borg 1.x on the server.
-- For sources pulled over SSH: Borg 1.x, `socat` and (for hooks) `timeout` on the source host, and SSH key access from the server; see [pull mode](docs/backup-management.md#remotepull-mode).
+- Node.js 24 or newer and Borg 1.x or Borg 2 (tested with 2.0.0b25) on the server.
+- For sources pulled over SSH: the same major version of Borg, `socat` and (for hooks) `timeout` on the source host, and SSH key access from the server; see [pull mode](docs/backup-management.md#remotepull-mode).
 - For email notifications: a local MTA with `sendmail`.
 
 ## Install and build
@@ -281,6 +281,14 @@ server and replaces them (the same holds for repositories, credentials, users an
 settings). Deleting a source keeps its
 archives, restore indexes and logs.
 
+## Borg versions and archive names
+
+The server runs `borg --version` at startup. The standalone tree tool detects Borg when it first reads a live repository. Offline JSON imports and tree inspection work without Borg. Restart the server after changing Borg. Use repositories compatible with the installed version and rebuild their indexes after migrating repositories.
+
+Keep SSH locations in Borg 1 notation. For example, `ssh://user@host/path` is absolute and `ssh://user@host/./path` is relative to the remote home. The server translates them for Borg 2. Use absolute paths instead of another user's home.
+
+Managed backups use timestamped names on both versions. For an external Borg 2 destination, the index also accepts repeated archives named exactly like the destination ID. The archive table and API preserve the full `YYYY-MM-DD-hhmmss@ID` key, even for two archives made in the same second. Restores and downloads use the exact archive ID. Older timestamp-only indexes remain readable. Borg 2 can omit compressed and repository size statistics.
+
 ## Repositories
 
 **Repositories** lists each Borg repository with its location, credential, the
@@ -289,7 +297,7 @@ backup), the free space of its disk (local repositories), when it was last check
 whether a job uses it now. **Edit** changes name, location and credential, compaction
 (never, after pruning, or weekly) and scheduled checks (every so many days, optionally
 verifying all data; `0` checks only when started), can forget the recorded Borg ID,
-and offers **Initialize** (`borg init --encryption repokey-blake2`; needs a credential
+and offers **Initialize** (creates an encrypted repository using a credential
 with a passphrase), **Run check** and **Export key**, which downloads the output of
 `borg key export`: keep it apart from the backups. **Credentials** on the same page
 hold a passphrase and/or an SSH key file. The passphrase is write-only: an empty field
@@ -492,7 +500,7 @@ the reader for the server, and the build copies both to `dist/bot/`. Tests are i
 in jsdom against a fake API and event stream, and one end-to-end test of the compiled
 UI against the real server. Tests use temporary directories and fake `borg`/`ssh`
 executables; when Borg 1 is installed, they also create temporary repositories to
-verify backup archives, downloads and run statistics.
+verify backup archives, downloads and run statistics. Set `BORG2_BINARY` to an absolute executable path to include the encrypted Borg 2 integration test.
 
 CI runs the same checks on Node.js 24 with Borg installed. When updating dependencies,
 retain the lockfile and both TypeScript aliases so building and linting stay
@@ -529,7 +537,7 @@ Bug tracking is not set up yet.
 
 ## Limitations
 
-- Borg 1.x only.
+- One installed Borg major version per server. Changing the executable does not convert repositories.
 - Backups have to be strictly named `BACKUPNAME-YYYY-MM-DD-hhmmss` (e.g. `server-2023-12-31-011505`). That may change in the future.
 
 

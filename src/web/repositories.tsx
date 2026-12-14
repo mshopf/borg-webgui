@@ -218,7 +218,7 @@ function RepositoryEditor ({ config, saved, onClose }: { config: AdminConfig; sa
                 <button type="button" class="btn s" onClick={onClose}>{base && editing.changed === 0 ? 'Close' : 'Cancel'}</button>
                 {base && <>
                     <button type="button" class="btn s" disabled={!credential?.hasPassphrase || editing.changed > 0} onClick={() => { void initialize (); }}
-                        title={credential?.hasPassphrase ? 'borg init --encryption repokey-blake2' : 'Needs a credential with a passphrase'}>Initialize</button>
+                        title={credential?.hasPassphrase ? 'Initialize an encrypted Borg repository' : 'Needs a credential with a passphrase'}>Initialize</button>
                     {job && <a href={formatRoute ({ view: 'jobs', id: job.id })}>Initialization queued</a>}
                     {deleting
                         ? <><span class="hint">Delete {base.name}? The repository itself stays.</span><button type="button" class="btn s danger" disabled={editing.busy || editing.stale} onClick={() => { void editing.remove ().then (done => { if (done) onClose (); }); }}>Delete repository</button></>

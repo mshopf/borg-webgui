@@ -22,6 +22,11 @@ test ('archive names become dates; backups before 6 a.m. belong to the previous 
     const { parseArchives, densityBands, rulerLabels, positionAt } = await load ('archives');
     const now = new Date (2026, 11, 4, 12);
     // 01:30 UTC is 02:30 in Berlin: the working day before.
+    const key = '2026-11-25-013000@' + 'a'.repeat (64);
+    const [snapshot] = parseArchives ([null, key], now);
+    assert.equal (snapshot.name, key);
+    assert.equal (snapshot.time, Date.parse ('2026-11-25T01:30:00Z'));
+    assert.match (snapshot.title, /aaaaaaaa$/);
     const archives = parseArchives ([null, '2026-11-25-013000', 'web-2026-11-25-090000', 'odd-name'], now);
     assert.deepEqual (archives.map (archive => [archive.index, archive.day, archive.title]), [
         [1, '24 Nov', 'Wed 25 Nov 2026, 02:30'], [2, '25 Nov', 'Wed 25 Nov 2026, 10:00'], [3, 'odd-name', 'odd-name']]);

@@ -27,6 +27,7 @@ test ('the server migrates legacy settings at startup, serves snapshots and unio
 const fs = require('node:fs');
 const path = require('node:path');
 const args = process.argv.slice(2);
+if (args[0] === '--version') { console.log('borg 1.4.5'); process.exit(0); }
 const pattern = args[args.indexOf('--patterns-from') + 1];
 fs.writeFileSync(path.basename(pattern) + '.json', JSON.stringify({args, patterns: fs.readFileSync(pattern, 'utf8'), patternMode: fs.statSync(pattern).mode & 0o777, patternDirMode: fs.statSync(path.dirname(pattern)).mode & 0o777, passphraseDigest: require('node:crypto').createHash('sha256').update(process.env.BORG_PASSPHRASE || '').digest('hex')}));
 process.stdout.write('restored entry\\n');

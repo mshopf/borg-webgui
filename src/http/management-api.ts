@@ -10,6 +10,7 @@ import { credentialSchema, idSchema, publicCredential, publicUser, repositorySch
 import type { ManagedUser, ManagementDocument, Settings } from '../config/management-schema';
 import { exclusionTemplates, effectiveExclusions } from '../config/exclusion-templates';
 import { repositoryPlan, withSecrets } from '../config/destinations';
+import type { Borg } from '../bot/borg';
 import { exportKey } from '../backup/maintenance';
 
 /** The revision the client read; null creates the object. */
@@ -50,6 +51,7 @@ function same (path: string, body: string, what: string): void {
 }
 
 export interface ManagementDependencies {
+    borg?: Borg;
     store: ManagementStore;
     service: BackupService;
     access: AccessControl;
@@ -58,7 +60,7 @@ export interface ManagementDependencies {
     onChanged: () => Promise<void>;
 }
 /** `/api/admin`: the configuration document, object by object, with per-object revisions. Administrators only. */
-export function managementRouter ({ store, service, access, state, onChanged }: ManagementDependencies): express.Router {
+export function managementRouter ({ borg, store, service, access, state, onChanged }: ManagementDependencies): express.Router {
     const router = express.Router ();
     const audit = (req: express.Request, action: string, target: string, detail?: Record<string, unknown>) => {
         state.audit (access.principal (req).id, action, target, detail);
@@ -187,7 +189,7 @@ export function managementRouter ({ store, service, access, state, onChanged }: 
         const found = repositoryPlan (store.snapshot (), id);
         if (!found) failure ('Unknown repository', 404);
         const repository = withSecrets ({ repository: found }, credential => store.passphrase (credential)).repository ?? found;
-        const result = await exportKey (repository);
+        const result = await exportKey (repository, undefined, borg);
         if ('error' in result) {
             audit (req, 'repository.key-export', id, { location: repository.location, exported: false, error: result.error });
             failure ('Borg cannot export the key: ' + result.error, 409);

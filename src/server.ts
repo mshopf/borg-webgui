@@ -1,4 +1,5 @@
 import { responsePolicy } from './http/policy';
+import { Borg } from './bot/borg';
 import express from 'express';
 import http from 'node:http';
 import https from 'node:https';
@@ -67,6 +68,8 @@ function listen (app: express.Express, config: Config, started: (server: http.Se
 
 async function main (): Promise<void> {
     requireJsonSettings ();
+    const borg = Borg.detect ();
+    console.log ('Detected ' + borg.version);
     const unlock = lockInstance (path.resolve ('var/server.pid'));
     process.once ('exit', unlock);
     // Jobs that were active when the server stopped become interrupted here.
@@ -85,12 +88,12 @@ async function main (): Promise<void> {
     const locks = new RepositoryLocks ();
     const lockWaitSeconds = () => config ().lock_wait_seconds;
     const trees = new RestoreTrees (() => destinationPlans (store.snapshot ()));
-    const service = new BackupService (store, state, createBackupExecutor (() => trees.sync (), { locks, lockWaitSeconds }),
+    const service = new BackupService (store, state, createBackupExecutor (() => trees.sync (), { locks, lockWaitSeconds, borg }),
         { historyDays: () => config ().job_history_days, events });
     store.onChange (changes => { events.emit ({ type: 'config', changes }); service.publishSchedule (); });
     const maintenance = new Maintenance (store, state, service, { config });
     const notifier = new Notifier (store, state, maintenance, { config });
-    const restores = new RestoreQueue (state, locks, { lockWaitSeconds, limits: config });
+    const restores = new RestoreQueue (state, locks, { lockWaitSeconds, limits: config, borg });
     settings.watch ();
     // Trees become browsable once loaded; the server answers meanwhile.
     background (trees.open ());
@@ -108,7 +111,7 @@ async function main (): Promise<void> {
     app.use ('/api/', access.authenticate);
     app.use ('/api/', protectMutation);
     app.use ('/api/admin', notificationRoutes ({ access, notifier, state }));
-    app.use ('/api/admin', managementRouter ({ store, service, access, state, onChanged: () => trees.sync () }));
+    app.use ('/api/admin', managementRouter ({ borg, store, service, access, state, onChanged: () => trees.sync () }));
     app.use ('/api', statusRoutes ({ access, config, service, state, store, trees }));
     app.use ('/api', overviewRoutes ({ access, config, locks, maintenance, service, state, store, trees }));
     app.use ('/api', browseRoutes ({ access, config, trees }));

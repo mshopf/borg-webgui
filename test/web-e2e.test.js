@@ -69,7 +69,8 @@ test ('the real server: shell, sign-in, overview, sources, jobs, access and sett
             destinations: [{ id: 'web-local', name: 'Local array', repository: 'local', schedule: { timezone: 'UTC', times: ['03:00'] } }] }],
         repositories: [{ id: 'local', name: 'Local array', location: path.join (dir, 'repository') }], credentials: [],
         users: [{ id: 'admin', passwordHash: await argon2.hash ('admin-password'), enabled: true, admin: true, access: {} }] }));
-    const child = spawn (process.execPath, [path.resolve (__dirname, '../dist/server.js')], { cwd: dir, stdio: ['ignore', 'pipe', 'pipe'] });
+    await fs.writeFile (path.join (dir, 'borg'), '#!/bin/sh\n[ "$1" = --version ] && echo "borg 1.4.5"\n', { mode: 0o755 });
+    const child = spawn (process.execPath, [path.resolve (__dirname, '../dist/server.js')], { cwd: dir, env: { ...process.env, PATH: dir + path.delimiter + process.env.PATH }, stdio: ['ignore', 'pipe', 'pipe'] });
     t.after (async () => { child.kill (); if (child.exitCode === null) await once (child, 'exit'); });
     let output = '', errors = '';
     child.stderr.on ('data', chunk => { errors += chunk; });

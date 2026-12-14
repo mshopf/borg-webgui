@@ -148,7 +148,7 @@ New destinations start with scheduling disabled. **Run now**
 (`POST /api/destinations/ID/run`) queues the destination with its saved
 configuration. Repository initialization is a separate action on the repository
 (`POST /api/admin/repositories/ID/initialize`) and requires a stored passphrase; new
-repositories use `repokey-blake2` encryption. Existing repositories, including ones
+repositories use `repokey-blake2` on Borg 1 or `aes256-ocb` with a repository key on Borg 2. Existing repositories, including ones
 with another encryption mode, are used without reinitialization. Export the key of an
 encrypted repository (**Export key**, see [repository maintenance](#repository-maintenance))
 and keep it separately according to your Borg recovery procedures.
@@ -458,13 +458,14 @@ source's restore directory, or when a folder on the way is a symbolic link.
 In pull mode the server runs `borg create` on the source host over SSH, writing into
 a repository on the server. The source host needs:
 
-- Borg 1.x and `socat` in the remote account's PATH (and `timeout` for hooks);
+- The same major version of Borg as on the server and `socat` in the remote account's PATH (and `timeout` for hooks);
 - SSH key authentication from the server and permission to read the source paths;
 - an SSH daemon that permits remote Unix-domain socket forwarding;
 - sufficient remote Borg cache/config space and any required repository key.
 
 The service creates a unique private local Unix socket. Each accepted connection
-runs `borg serve --append-only --restrict-to-repository ABSOLUTE_REPOSITORY`.
+runs `borg serve --append-only --restrict-to-repository ABSOLUTE_REPOSITORY` on Borg 1.
+Borg 2 uses `borg serve --rest` with a fixed local file backend, the same repository restriction and `--permissions no-delete`.
 OpenSSH forwards a unique remote socket to it using `-R`. On the source host,
 Borg runs with a `BORG_RSH` command that connects to that socket through `socat`.
 The repository path must be absolute on the server.

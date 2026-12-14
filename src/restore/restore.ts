@@ -1,6 +1,8 @@
 import { closeSync, mkdirSync, openSync, promises as fs_p } from 'node:fs';
 import type { Config } from '../types';
 import type { Readable } from 'node:stream';
+import { borg1 } from '../bot/borg';
+import type { Borg } from '../bot/borg';
 import cp from 'node:child_process';
 import { randomBytes, randomUUID } from 'node:crypto';
 import os from 'node:os';
@@ -37,6 +39,7 @@ export interface RestoreResult { error?: string; lines: number; target: string; 
 export type RestoreRunner = (job: RestoreJob, context: RestoreContext, lockWait: number, signal: AbortSignal) => Promise<RestoreResult>;
 
 export interface RestoreQueueOptions {
+    borg?: Borg;
     limits?: () => Pick<Config, 'max_restore_jobs' | 'restore_queue_timeout_ms' | 'restore_timeout_ms' | 'restore_kill_grace_ms' | 'max_job_log_bytes'>;
     lockWaitSeconds?: () => number;
     /** Delays before retrying after Borg reported a lock held outside this server. */
@@ -96,7 +99,7 @@ export class RestoreQueue {
     /** Selections sent as tar files; they are cancelled and stopped with the restores. */
     readonly downloads: Downloads;
     constructor (private state: StateStore, private locks: RepositoryLocks, private options: RestoreQueueOptions = {}) {
-        this.downloads = new Downloads (state, locks, options.downloads);
+        this.downloads = new Downloads (state, locks, { borg: options.borg, ...options.downloads });
     }
 
     enqueue (request: RestoreRequest, context: RestoreContext): RestoreJob {
@@ -209,7 +212,7 @@ export class RestoreQueue {
     private async runOne (job: RestoreJob, context: RestoreContext, signal: AbortSignal): Promise<RestoreResult> {
         const limits = this.options.limits?.();
         const runner: RestoreRunner = this.options.runner ?? ((job, context, wait, signal) =>
-            extract (job, context, wait, signal, { killGraceMs: limits?.restore_kill_grace_ms, logBytes: limits?.max_job_log_bytes }));
+            extract (job, context, wait, signal, { borg: this.options.borg, killGraceMs: limits?.restore_kill_grace_ms, logBytes: limits?.max_job_log_bytes }));
         const delays = this.options.retryDelaysMs ?? DEFAULT_RETRY_DELAYS_MS;
         const deadline = Date.now () + (this.options.maxExternalWaitMs ?? 12 * 3600000);
         for (let retry = 0; ; retry++) {
@@ -243,6 +246,7 @@ export class RestoreQueue {
 }
 
 export interface ExtractOptions {
+    borg?: Borg;
     /** Time between SIGTERM and SIGKILL after cancellation; Borg needs it to release its lock. */
     killGraceMs?: number;
     logBytes?: number;
@@ -296,10 +300,8 @@ export async function extract (q: RestoreJob, context: RestoreContext, lockWait 
 
         const repo = context.repository;
         if (!repo) throw Error ('No Borg repository configured');
-        const args = [ 'extract', '--list', '--lock-wait', String (lockWait),
-                       ... context.args,
-                       '--patterns-from', patternPath,
-                        repo+'::'+q.target+'-'+q.params.archive];
+        const args = (options.borg ?? borg1).selectionArgs (repo, q.target, q.params.archive,
+            ['extract', '--list', '--lock-wait', String (lockWait), ...context.args, '--patterns-from', patternPath]);
         log.write ('borg '+args.join(' ')+'\n');
         log.write ('\n***********\n\n');
 

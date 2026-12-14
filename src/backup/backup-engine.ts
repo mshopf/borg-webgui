@@ -1,3 +1,5 @@
+import { borg1 } from '../bot/borg';
+import type { Borg } from '../bot/borg';
 import path from 'node:path';
 import { promises as fs } from 'node:fs';
 import net from 'node:net';
@@ -28,27 +30,32 @@ const archiveSuffix = digit.repeat (4) + '-' + digit.repeat (2) + '-' + digit.re
 
 /** Seconds Borg itself waits for a lock held outside this server (our own jobs wait in RepositoryLocks). */
 export const DEFAULT_LOCK_WAIT_SECONDS = 600;
-export function createArguments (plan: DestinationPlan, archive: string, repository = plan.repository.location, repositories: readonly string[] = [], lockWait = DEFAULT_LOCK_WAIT_SECONDS): string[] {
+export function createArguments (plan: DestinationPlan, archive: string, repository = plan.repository.location, repositories: readonly string[] = [], lockWait = DEFAULT_LOCK_WAIT_SECONDS, borg: Borg = borg1): string[] {
     // --log-json: stderr becomes JSON lines (progress, warnings, msgid of errors); --json: statistics on stdout.
-    return ['create', '--json', '--log-json', '--progress', '--show-rc', '--lock-wait', String (lockWait), '--compression', plan.compression ?? 'lz4',
-        '--noatime', '--nobsdflags', '--numeric-ids', ...(plan.oneFileSystem ? ['--one-file-system'] : []),
+    return [...borg.archiveArgs (repository, archive, ['create', '--json', '--log-json', '--progress', '--show-rc', '--lock-wait', String (lockWait), '--compression', plan.compression ?? 'lz4',
+        ...(borg.major === 1 ? ['--noatime', '--nobsdflags'] : ['--noflags']), '--numeric-ids', ...(plan.oneFileSystem ? ['--one-file-system'] : []),
         ...(plan.excludeCaches ? ['--exclude-caches'] : []),
-        ...effectiveExclusions (plan, repositories).flatMap (pattern => ['--exclude', pattern]), '--', repository + '::' + archive, ...plan.paths];
+        ...effectiveExclusions (plan, repositories).flatMap (pattern => ['--exclude', pattern])]), ...plan.paths];
 }
-export function pruneArguments (plan: DestinationPlan, lockWait = DEFAULT_LOCK_WAIT_SECONDS): string[] {
+export function pruneArguments (plan: DestinationPlan, lockWait = DEFAULT_LOCK_WAIT_SECONDS, borg: Borg = borg1): string[] {
     const retention = plan.retention ?? DEFAULT_RETENTION;
-    return ['prune', '--list', '--show-rc', '--lock-wait', String (lockWait), '--glob-archives', plan.id + '-' + archiveSuffix,
+    const names = plan.id + '-' + archiveSuffix;
+    // Borg 2 groups by archive name by default. Each managed name contains a different timestamp.
+    const scope = borg.major === 1 ? ['--glob-archives', names] : ['--match-archives', 'sh:' + names, '--group-by', ''];
+    return borg.command (plan.repository.location, ['prune', '--list', '--show-rc', '--lock-wait', String (lockWait), ...scope,
         '--keep-daily', String (retention.daily), '--keep-weekly', String (retention.weekly),
-        '--keep-monthly', String (retention.monthly), '--keep-yearly', String (retention.yearly), '--', plan.repository.location];
+        '--keep-monthly', String (retention.monthly), '--keep-yearly', String (retention.yearly)]);
 }
 /** Each forwarded connection gets a constrained Borg server; the peer never gets shell access locally. */
-export async function serveRepository (socketPath: string, repository: string, output: Writable, onConnection: () => void = () => {}): Promise<{ close: () => Promise<void> }> {
+export async function serveRepository (socketPath: string, repository: string, output: Writable, onConnection: () => void = () => {}, borg: Borg = borg1): Promise<{ close: () => Promise<void> }> {
     const children = new Set<ChildProcess> ();
     const sockets = new Set<net.Socket> ();
     const server = net.createServer (socket => {
         onConnection ();
         sockets.add (socket); socket.once ('close', () => { sockets.delete (socket); });
-        const child = spawn ('borg', ['serve', '--append-only', '--restrict-to-repository', repository], {
+        const serve = borg.major === 1 ? ['serve', '--append-only', '--restrict-to-repository', repository] :
+            ['serve', '--rest', '--backend', 'FILE:' + repository, '--permissions', 'no-delete', '--restrict-to-repository', repository];
+        const child = spawn ('borg', serve, {
             stdio: ['pipe', 'pipe', 'pipe'], detached: process.platform !== 'win32', env: { ...process.env, SSH_ORIGINAL_COMMAND: '' }
         });
         children.add (child);
@@ -91,7 +98,7 @@ const TIMEOUT_EXITS = [124, 137];
  * stdin is /dev/null (it carries this script) and their output goes to stderr. Stage markers on stderr
  * tell the server when each starts and ends.
  */
-export function pullInvocation (plan: DestinationPlan, run: { id: string; archive: string }, localSocket: string, lockWait = DEFAULT_LOCK_WAIT_SECONDS, minuteMs = 60000): { args: string[]; input: string } {
+export function pullInvocation (plan: DestinationPlan, run: { id: string; archive: string }, localSocket: string, lockWait = DEFAULT_LOCK_WAIT_SECONDS, minuteMs = 60000, borg: Borg = borg1): { args: string[]; input: string } {
     if (plan.origin.type !== 'ssh-pull') throw Error ('Not a pull source: ' + plan.sourceId);
     const remote = plan.origin;
     const identity = plan.originCredential?.sshIdentityFile;
@@ -105,7 +112,7 @@ export function pullInvocation (plan: DestinationPlan, run: { id: string; archiv
     const { before, after } = plan.hooks;
     const hook = (which: 'before' | 'after', value: Hook, variables: string) => 'rc=0; BORG_WEBGUI_HOOK=' + which + variables + ' timeout -k 10 ' +
         String (value.timeoutMinutes * minuteMs / 1000) + ' sh -c ' + shellQuote (value.command) + ' </dev/null 1>&2 || rc=$?';
-    const create = 'borg ' + createArguments (plan, run.archive, 'ssh://borg@localhost' + plan.repository.location, [], lockWait).map (shellQuote).join (' ');
+    const create = 'borg ' + createArguments (plan, run.archive, 'ssh://borg@localhost' + plan.repository.location, [], lockWait, borg).map (shellQuote).join (' ');
     // Deliver credentials and the quoted command via stdin, never process arguments.
     const input = ['set +x', 'set -eu', 'umask 077',
         'trap ' + shellQuote ('rm -f -- ' + shellQuote (remoteSocket)) + ' EXIT HUP INT TERM',
@@ -123,11 +130,11 @@ export function pullInvocation (plan: DestinationPlan, run: { id: string; archiv
     return { args, input };
 }
 
-export function checkArguments (location: string, verifyData: boolean, lockWait = DEFAULT_LOCK_WAIT_SECONDS): string[] {
-    return ['check', '--info', '--show-rc', '--lock-wait', String (lockWait), ...(verifyData ? ['--verify-data'] : []), '--', location];
+export function checkArguments (location: string, verifyData: boolean, lockWait = DEFAULT_LOCK_WAIT_SECONDS, borg: Borg = borg1): string[] {
+    return borg.command (location, ['check', '--info', '--show-rc', '--lock-wait', String (lockWait), ...(verifyData ? ['--verify-data'] : [])]);
 }
-export function compactArguments (location: string, lockWait = DEFAULT_LOCK_WAIT_SECONDS): string[] {
-    return ['compact', '--lock-wait', String (lockWait), '--', location];
+export function compactArguments (location: string, lockWait = DEFAULT_LOCK_WAIT_SECONDS, borg: Borg = borg1): string[] {
+    return borg.command (location, ['compact', '--lock-wait', String (lockWait)]);
 }
 
 interface CreateReport { statistics?: BackupStatistics; repositoryId?: string; repositoryBytes?: number }
@@ -156,6 +163,7 @@ export class WaitExpired extends Error {
     constructor (message: string) { super (message); this.name = 'WaitExpired'; }
 }
 export interface ExecutorOptions {
+    borg?: Borg;
     /** Shared with restores and index refreshes; a private instance only coordinates this executor. */
     locks?: RepositoryLocks;
     lockWaitSeconds?: () => number;
@@ -209,6 +217,7 @@ function time (milliseconds: number): string {
 }
 
 export function createBackupExecutor (onIndexed: (plan: DestinationPlan) => Promise<void> = async () => {}, options: ExecutorOptions = {}) {
+    const borg = options.borg ?? borg1;
     const locks = options.locks ?? new RepositoryLocks ();
     const retryDelays = options.retryDelaysMs ?? DEFAULT_RETRY_DELAYS_MS;
     const minuteMs = options.minuteMs ?? 60000;
@@ -345,13 +354,15 @@ export function createBackupExecutor (onIndexed: (plan: DestinationPlan) => Prom
             const file = treeFile (destination);
             await fs.mkdir (path.dirname (file), { recursive: true, mode: 0o700 });
             const filter = destination.id.replace (/[.*+?^${}()|[\]\\]/g, '\\$&');
+            // Borg 2 external producers may use the exact destination ID as a repeated series name.
+            const match = borg.major === 2 && destination.origin.type === 'external' ? '/^' + filter + '(?:-' + archiveSuffix + ')?$' : '/^' + filter + '-' + archiveSuffix + '$';
             const reusable = await indexMatchesRepository (destination);
             const directory = reusable ? path.dirname (file) : await fs.mkdtemp (path.join (path.dirname (file), '.rebuild-'));
             const target = path.join (directory, path.basename (file));
             try {
                 // `borg list` only needs a shared lock: restores of this repository may run meanwhile.
                 const code = await withRepository ('shared', 'refresh restore index', () => stage ('Tree index', process.execPath,
-                    [path.resolve (__dirname, '../bot/tree.js'), '-c', '-a', target, '/^' + filter + '-' + archiveSuffix + '$'],
+                    [path.resolve (__dirname, '../bot/tree.js'), '-c', '-a', target, match],
                     { name: 'index', extraEnv: { BORG_WEBGUI_INDEX_REPO: repository.location, BORG_WEBGUI_LOCK_WAIT: String (borgLockWait ()) } }));
                 if (code === 0) {
                     if (!reusable) await fs.rename (target, file);
@@ -366,15 +377,16 @@ export function createBackupExecutor (onIndexed: (plan: DestinationPlan) => Prom
                 if (repository.location.startsWith ('/')) await fs.mkdir (path.dirname (repository.location), { recursive: true, mode: 0o700 });
                 // Encryption is always required for newly initialized repositories.
                 if (!repository.credential?.passphrase) throw Error ('Set a repository passphrase before initialization');
-                return await withRepository ('exclusive', 'initialize repository', () => stage ('Initialize repository', 'borg', ['init', '--encryption', 'repokey-blake2', '--', repository.location], { name: 'initialize' }));
+                return await withRepository ('exclusive', 'initialize repository', () => stage ('Initialize repository', 'borg', borg.command (repository.location,
+                    borg.major === 1 ? ['init', '--encryption', 'repokey-blake2'] : ['repo-create', '--encryption', 'aes256-ocb', '--key-location', 'repokey']), { name: 'initialize' }));
             }
             if (plan.kind === 'check') {
                 log.write (JSON.stringify ({ repository: plan.repository.id, action: 'check', verifyData: plan.verifyData }) + '\n');
-                return await withRepository ('exclusive', 'check', () => stage ('Borg check', 'borg', checkArguments (repository.location, plan.verifyData, borgLockWait ()), { name: 'check' }));
+                return await withRepository ('exclusive', 'check', () => stage ('Borg check', 'borg', checkArguments (repository.location, plan.verifyData, borgLockWait (), borg), { name: 'check' }));
             }
             if (plan.kind === 'compact') {
                 log.write (JSON.stringify ({ repository: plan.repository.id, action: 'compact' }) + '\n');
-                return await withRepository ('exclusive', 'compact', () => stage ('Borg compact', 'borg', compactArguments (repository.location, borgLockWait ()), { name: 'compact' }));
+                return await withRepository ('exclusive', 'compact', () => stage ('Borg compact', 'borg', compactArguments (repository.location, borgLockWait (), borg), { name: 'compact' }));
             }
             const destination = plan.destination;
             log.write (JSON.stringify ({ destination: destination.id, archive: run.archive, action: plan.kind, origin: destination.origin.type }) + '\n');
@@ -412,7 +424,7 @@ export function createBackupExecutor (onIndexed: (plan: DestinationPlan) => Prom
                             connected = true;
                             if (current === 'connect') enter ('create', 0);
                             else if (current === undefined) { current = 'create'; mark ('create'); }
-                        });
+                        }, borg);
                         const onMarker = (marker: StageMarker) => {
                             // The after hook starts when Borg ended: its marker carries Borg's exit code.
                             if (marker.event === 'start') { enter (marker.name, marker.name === 'after-hook' ? marker.exitCode : 0); return; }
@@ -423,7 +435,7 @@ export function createBackupExecutor (onIndexed: (plan: DestinationPlan) => Prom
                         let code: number | null = null;
                         mark ('connect');
                         try {
-                            const invocation = pullInvocation (destination, { id: run.id, archive }, socketPath, borgLockWait (), minuteMs);
+                            const invocation = pullInvocation (destination, { id: run.id, archive }, socketPath, borgLockWait (), minuteMs, borg);
                             const result = await stage ('Remote Borg create', 'ssh', invocation.args, { input: invocation.input, onStdout, borgLog: true, onMarker });
                             code = result.code;
                             const hook = destination.hooks.before;
@@ -443,7 +455,7 @@ export function createBackupExecutor (onIndexed: (plan: DestinationPlan) => Prom
             } else {
                 createCode = await withRepository ('exclusive', 'create archive', () => withLocalHooks (destination, archive, () => {
                     stdout.length = 0; stdoutBytes = 0;
-                    return stage ('Borg create', 'borg', createArguments (destination, archive, repository.location, context.repositories ?? [], borgLockWait ()), { name: 'create', onStdout, borgLog: true });
+                    return stage ('Borg create', 'borg', createArguments (destination, archive, repository.location, context.repositories ?? [], borgLockWait (), borg), { name: 'create', onStdout, borgLog: true });
                 }));
             }
             // A failed after hook may have left a snapshot or mount behind: the run ends with a warning.
@@ -472,8 +484,8 @@ export function createBackupExecutor (onIndexed: (plan: DestinationPlan) => Prom
             if (statistics) context.record?.(statistics);
             if (repositoryBytes !== undefined) context.recordSize?.(repositoryBytes);
             let result = createCode;
-            if (destination.retention?.enabled !== false) result = Math.max (result, await withRepository ('exclusive', 'prune', () => stage ('Borg prune', 'borg', pruneArguments (destination, borgLockWait ()), { name: 'prune' })));
-            if (repository.compact && result < 2) result = Math.max (result, await withRepository ('exclusive', 'compact', () => stage ('Borg compact', 'borg', compactArguments (repository.location, borgLockWait ()), { name: 'compact' })));
+            if (destination.retention?.enabled !== false) result = Math.max (result, await withRepository ('exclusive', 'prune', () => stage ('Borg prune', 'borg', pruneArguments (destination, borgLockWait (), borg), { name: 'prune' })));
+            if (repository.compact && result < 2) result = Math.max (result, await withRepository ('exclusive', 'compact', () => stage ('Borg compact', 'borg', compactArguments (repository.location, borgLockWait (), borg), { name: 'compact' })));
             if (destination.index) result = Math.max (result, await refreshIndex (destination));
             return result;
         } catch (error) {
