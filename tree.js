@@ -1,21 +1,19 @@
 const fs       = require ('fs');
-const bz2      = require ('unbzip2-stream');
 const readline = require ('node:readline');
 const cp       = require ('child_process');
 const fs_p     = require ('node:fs').promises;
 const stream_p = require ('node:stream').promises;
 const DBuffer  = require ('./dbuffer');
-const config   = eval ('('+fs.readFileSync ('./config.js', 'utf8')+')');
+// Seconds Borg waits for a lock held by another program; the server passes its setting.
+const lock_wait = process.env.BORG_WEBGUI_LOCK_WAIT ?? '600';
 
-// parse config data
-config._data = Object.create (null);
-for (var e of config.data) {
-    const name = e.file.match (/^(.*\/)?([^/]*)-data-tree.bin$/) ?.[2];
-    if (name == null || name == '') {
-        console.error (`* configuration of ${e.file} does not match file pattern`);
-    } else {
-        config._data [name] = e;
+// The repository whose archives are read; the server passes it.
+function repository () {
+    const repo = process.env.BORG_WEBGUI_INDEX_REPO;
+    if (!repo) {
+        throw Error ('Set BORG_WEBGUI_INDEX_REPO to the Borg repository');
     }
+    return repo;
 }
 
 // walk tree structure
@@ -42,7 +40,7 @@ function consolidate_dirs (tree) {
         return tree.a;
     }
     // TODO? creates directory data afresh - reuse known data?
-    var ar = [];
+    var ar = [...tree.a];
     // Logic:
     // Unite all entries below this directory.
     // Negative entries mean changes, they win over positive entries
@@ -165,17 +163,15 @@ async function remove_archive_incr (tree, nr, input_db, output_db) {
 }
 
 
-async function read_tree (archivename, file, archive, tree, _find_tree, _add_tree, _add_node) {
+async function read_tree (file, archive, tree, _find_tree, _add_tree, _add_node) {
 
     var stream, child_promise;
-    if (file.match (/(\.json|\.bz2)$/)) {
+    // A saved listing (borg list --json-lines) instead of the archive.
+    if (file.endsWith ('.json')) {
         stream = fs.createReadStream (file);
-        if (file.slice (-4) === ".bz2") {
-            stream = stream.pipe (bz2());
-        }
     } else {
-        const repo = config._data[archivename].borg_repo ?? config.borg_repo;
-        const cmdargs = ['list', '--format', '"{type} {path} {size} {isomtime}"', '--json-lines', repo+'::'+file];
+        const repo = repository ();
+        const cmdargs = ['list', '--lock-wait', lock_wait, '--format', '"{type} {path} {size} {isomtime}"', '--json-lines', repo+'::'+file];
         console.error ('borg ' + cmdargs.join (' '));
         const child = cp.spawn ('borg', cmdargs, { stdio: ['ignore', 'pipe', 'inherit'] });
         child_promise = new Promise ( (resolve, reject) => {
@@ -247,8 +243,8 @@ async function read_tree (archivename, file, archive, tree, _find_tree, _add_tre
 }
 
 // add a full archive to in-memory tree
-async function add_full_archive (archivename, file, name, tree) {
-    await read_tree (archivename, file, archives.length, tree, find_tree, add_tree, add_node);
+async function add_full_archive (file, name, tree) {
+    await read_tree (file, archives.length, tree, find_tree, add_tree, add_node);
     archives.push (name);
 
     // find and create subdirectory entries
@@ -269,6 +265,7 @@ async function add_full_archive (archivename, file, name, tree) {
         if (t.c[entry] === undefined) {
             t.c[entry] = { a: [], c: Object.create (null) };
         }
+        if (!t.c[entry].a.some (a => Math.abs (a) === archive)) t.c[entry].a.push (-archive);
         return t.c[entry];
     }
 
@@ -284,7 +281,6 @@ async function add_full_archive (archivename, file, name, tree) {
             const last_a = oldnode.a[oldnode.a.length-1];
             if (last_a === archive || last_a === -archive) {
                 throw Error ('duplicate archive in entry');
-                return;
             }
             if (oldnode.s !== n.s || oldnode.t !== n.t || oldnode.l !== n.l) {
                 n.a.push (-archive);
@@ -296,9 +292,9 @@ async function add_full_archive (archivename, file, name, tree) {
 }
 
 // incrementally add an archive
-async function add_archive_incr (archivename, file, name, archive, input_db, output_db) {
+async function add_archive_incr (file, name, archive, input_db, output_db) {
     var current_trees = [];
-    await read_tree (archivename, file, archive, tree, find_tree, add_tree, add_node);
+    await read_tree (file, archive, tree, find_tree, add_tree, add_node);
     // write rest of tree, keep loading while it occurs
     await write_full_bin_tree_incr (input_db, output_db, tree);
     return;
@@ -344,7 +340,8 @@ async function add_archive_incr (archivename, file, name, archive, input_db, out
             }
             t.c[e] = await input_db.read_tree (t.c[e].o);
         }
-        // else already there
+        // Include explicitly backed-up empty directories as well.
+        if (!t.c[e].a.some (a => Math.abs (a) === archive)) t.c[e].a.push (-archive);
         return t.c[e];
     }
 
@@ -444,7 +441,8 @@ function streamToString (stream) {
     });
 }
 async function call_command (bin, args) {
-    const child = cp.spawn (bin, args);
+    // Forward Borg's messages (e.g. a lock timeout) instead of leaving them in an unread pipe.
+    const child = cp.spawn (bin, args, { stdio: ['ignore', 'pipe', 'inherit'] });
     return streamToString (child.stdout);
 }
 
@@ -453,12 +451,7 @@ async function open_tree_incr (file) {
     try {
         const fh = await fs_p.open (file, 'r');
         const db = new DBuffer (fh);
-        await db.read_at (0);
-        if (DBuffer.INIT_TAG_BUF.compare (db.cache_buf, db.cache_buf_pos_read, db.cache_buf_pos_read+4) != 0) {
-            throw Error ('not a bOt0 file');
-        }
-        db.advance (4);
-        const offset   = db.read_uvs ();
+        const offset = await db.read_header ();
         const archives = await db.read_archives (0x20);
         const tree     = await db.read_tree     (offset);
         return [archives, tree, db];
@@ -505,14 +498,13 @@ async function main () {
     var argv = process.argv.slice (2);
 
     if (! argv[0]) {
-        // TODO: loop over all data in config.js
-        console.error ('Usage: cmd [-s] [-c] -(mia) BACKUP-data-tree.bin /regex | (-|+)archive[.bz2] [...]');
+        console.error ('Usage: cmd [-s] [-c] -(mia) BACKUP-data-tree.bin /regex | (-|+)archive[.json] [...]');
         console.error ('       cmd [-s] [-c] -p     BACKUP-data-tree.bin');
         console.error ('-s: strict mode - stop if duplicate entries etc happen');
         console.error ('-c: create - create new archive if not already present');
         console.error ('-m: in-memory tree building  -i: incremental build (single)  -a: incremental build (all, looping)  -p: in-memory print');
         console.error ('/regex: reads in borg list and determines added/removed archives automatically');
-        console.error ('-archive_name: removes archive  +archive_file[.bz2]: adds archive   (multiple possible)');
+        console.error ('-archive_name: removes archive  +archive_name: adds archive  +archive_file.json: adds a saved borg list --json-lines listing   (multiple possible)');
         console.error ('-a: only implemented for /regex so far');
         process.exit (1);
     }
@@ -548,13 +540,13 @@ async function main () {
     // parse borg list of archives if wanted
     var obj_archives = null;
     if (files[0] && files[0][0] === '/' && files.length === 1) {
-        const repo = config._data[archivename].borg_repo ?? config.borg_repo;
+        const repo = repository ();
         const filter = new RegExp (files[0].slice(1));
         obj_archives = Object.create (null);
         console.error ('reading borg archive list:  borg list --json '+repo);
-        const json = JSON.parse (await call_command ('borg', ['list', '--json', repo]));
+        const json = JSON.parse (await call_command ('borg', ['list', '--lock-wait', lock_wait, '--json', repo]));
         for (const e of json.archives) {
-            const name = e.name.match (/^((.*\/)?([^\/]*-)?(\d{4}-\d{2}-\d{2}-\d{6})(\.json)?(\.bz2)?)$/);
+            const name = e.name.match (/^((.*\/)?([^\/]*-)?(\d{4}-\d{2}-\d{2}-\d{6})(\.json)?)$/);
             if (name == null) {
                 console.error ('unknown archive naming scheme '+e.name);
                 continue
@@ -580,13 +572,13 @@ async function main () {
             }
             for (const e of Object.keys (obj_archives) .sort()) {
                 console.error ('adding archive '+obj_archives[e]+' as '+e);
-                await add_full_archive (archivename, obj_archives[e], e, tree);
+                await add_full_archive (obj_archives[e], e, tree);
             }
         } else {
 
             for (const i in files) {
                 console.error (files[i]);
-                const name = files[i].match (/^([-+])((.*\/)?([^\/]*-)?(\d{4}-\d{2}-\d{2}-\d{6})(\.json)?(\.bz2)?)$/);
+                const name = files[i].match (/^([-+])((.*\/)?([^\/]*-)?(\d{4}-\d{2}-\d{2}-\d{6})(\.json)?)$/);
                 if (name == null || name[1] == null) {
                     console.error ("* does not match parameter pattern");
                     return;
@@ -610,7 +602,7 @@ async function main () {
                 }
                 else if (name[1] == '+') {
                     // add archive
-                    await add_full_archive (archivename, name[2], name[5], tree);
+                    await add_full_archive (name[2], name[5], tree);
                 }
             }
         }
@@ -661,7 +653,7 @@ async function main () {
                 archives.push (e);
                 console.error (`adding archive ${obj_archives[e]} as ${e} (#${archives.length-1})`);
                 output_db = await create_tree_incr (datafile+".new", archives);
-                await add_archive_incr (archivename, obj_archives[e], e, archives.length-1, input_db, output_db);
+                await add_archive_incr (obj_archives[e], e, archives.length-1, input_db, output_db);
                 await end_tree_incr (datafile+".new", output_db, tree.o);
                 await fs_p.rename (datafile+".new", datafile);
                 await input_db?.close ();
@@ -674,7 +666,7 @@ async function main () {
         else
         {
             // TODO loop over paramters
-            name = files[0]?.match (/^([-+])((.*\/)?([^\/]*-)?(\d{4}-\d{2}-\d{2}-\d{6})(\.json)?(\.bz2)?)$/);
+            name = files[0]?.match (/^([-+])((.*\/)?([^\/]*-)?(\d{4}-\d{2}-\d{2}-\d{6})(\.json)?)$/);
             if (name == null) {
                 console.error ("copying archive ");
                 output_db = await create_tree_incr (datafile+".new", archives);
@@ -711,7 +703,7 @@ async function main () {
                 archives.push (name[5]);
                 console.error (`adding archive ${name[5]} as ${name[2]} (#${archives.length-1})`);
                 output_db = await create_tree_incr (datafile+".new", archives);
-                await add_archive_incr (archivename, name[2], name[5], archives.length-1, input_db, output_db);
+                await add_archive_incr (name[2], name[5], archives.length-1, input_db, output_db);
                 await end_tree_incr (datafile+".new", output_db, tree.o);
                 await fs_p.rename (datafile+".new", datafile);
                 await input_db?.close ();
