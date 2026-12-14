@@ -1,6 +1,6 @@
 const fs       = require ('fs');
 const bz2      = require ('unbzip2-stream');
-const readline = require ('readline');
+const readline = require ('node:readline');
 const cp       = require ('child_process');
 const fs_p     = require ('node:fs').promises;
 const stream_p = require ('node:stream').promises;
@@ -8,7 +8,7 @@ const DBuffer  = require ('./dbuffer');
 const config   = eval ('('+fs.readFileSync ('./config.js', 'utf8')+')');
 
 // parse config data
-config._data = {};
+config._data = Object.create (null);
 for (var e of config.data) {
     const name = e.file.match (/^(.*\/)?([^/]*)-data-tree.bin$/) ?.[2];
     if (name == null || name == '') {
@@ -267,7 +267,7 @@ async function add_full_archive (archivename, file, name, tree) {
     // create / set directory entry
     function add_tree (t, entry, archive) {
         if (t.c[entry] === undefined) {
-            t.c[entry] = { a: [], c: {} };
+            t.c[entry] = { a: [], c: Object.create (null) };
         }
         if (!t.c[entry].a.some (a => Math.abs (a) === archive)) t.c[entry].a.push (-archive);
         return t.c[entry];
@@ -334,7 +334,7 @@ async function add_archive_incr (archivename, file, name, archive, input_db, out
     async function add_tree (t, e, archive) {
         if (t.c[e] === undefined) {
             // data not yet in current active tree
-            t.c[e] = { a: [], c: {} };
+            t.c[e] = { a: [], c: Object.create (null) };
         } else if (t.c[e].c === null) {
             // data has been written out - should not occur in depth-first ordered log data
             throw Error (`re-occurance of already processed dir '${e}'`);
@@ -463,8 +463,8 @@ async function open_tree_incr (file) {
         if (e.code === 'ENOENT' && flags_create) {
             console.error ('archive does not yet exist, creating fresh one');
             archives = [ null ];
-            tree = { a:[], c:{} };
-            return [ [ null ], { a:[], c:{} }, null ];
+            tree = { a:[], c: Object.create (null) };
+            return [ [ null ], { a:[], c: Object.create (null) }, null ];
         } else {
             throw e;
         }
@@ -547,7 +547,7 @@ async function main () {
     if (files[0] && files[0][0] === '/' && files.length === 1) {
         const repo = config._data[archivename].borg_repo ?? config.borg_repo;
         const filter = new RegExp (files[0].slice(1));
-        obj_archives = {};
+        obj_archives = Object.create (null);
         console.error ('reading borg archive list:  borg list --json '+repo);
         const json = JSON.parse (await call_command ('borg', ['list', '--json', repo]));
         for (const e of json.archives) {
@@ -645,7 +645,7 @@ async function main () {
                     await input_db?.close ();
                     tree = null;
                     if (mode === '-i') {
-                        obj_archives = {};
+                        obj_archives = Object.create (null);
                         break;
                     }
                 }
