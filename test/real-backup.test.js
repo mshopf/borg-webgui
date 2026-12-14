@@ -9,7 +9,9 @@ const { ManagementStore } = require ('../dist/management-store');
 const { BackupService } = require ('../dist/backup-runtime');
 const { createBackupExecutor } = require ('../dist/backup-engine');
 
-const borg = promisify (execFile);
+const runFile = promisify (execFile);
+// Node may inherit the original environment when env is omitted, bypassing our temporary Borg directories.
+const borg = (bin, args, options) => runFile (bin, args, { env: process.env, ...options });
 const version = spawnSync ('borg', ['--version'], { encoding: 'utf8' });
 const hasBorg1 = version.status === 0 && /^borg 1\./.test (version.stdout);
 
@@ -96,15 +98,24 @@ test ('Borg 1 lock timeouts from an outside program are recognized, attributed a
         await fs.writeFile ('source/file.txt', 'content\n');
         const repository = path.join (root, 'repo');
         await borg ('borg', ['init', '--encryption=none', repository]);
-        // Another program holds Borg's exclusive lock for two seconds.
-        const holder = spawn ('borg', ['with-lock', repository, 'sleep', '2'], { stdio: 'ignore', env: process.env });
+        // Hold the real lock until the executor reports its first timeout, even on a slow runner.
+        const holder = spawn ('borg', ['with-lock', repository, 'sh', '-c',
+            'echo ready; i=0; while [ ! -e release ] && [ "$i" -lt 600 ]; do sleep 0.05; i=$((i+1)); done'],
+            { stdio: ['ignore', 'pipe', 'inherit'], env: process.env });
         const holderExited = new Promise (resolve => { holder.once ('exit', resolve); });
-        for (let i = 0; i < 100 && !(await fs.stat (path.join (repository, 'lock.roster')).catch (() => null)); i++) await new Promise (resolve => { setTimeout (resolve, 20); });
+        await new Promise ((resolve, reject) => {
+            holder.stdout.once ('data', resolve);
+            holder.once ('error', reject);
+            holder.once ('exit', () => { reject (Error ('Borg did not acquire the test lock')); });
+        });
         const reports = [];
         const execute = createBackupExecutor (undefined, { lockWaitSeconds: () => 1, retryDelaysMs: [1500] });
         const backup = backupSchema.parse ({ id: 'lock', name: 'Lock', mode: 'local', repository, sources: [path.join (root, 'source')], templates: [], index: false });
         const run = { id: randomUUID (), backupId: 'lock', archive: 'lock-2026-12-03-030000', action: 'backup', origin: 'manual', state: 'running', queuedAt: new Date ().toISOString (), message: 'Running' };
-        assert.equal (await execute (backup, undefined, run, new AbortController ().signal, { report: update => { reports.push (update); } }), 0);
+        assert.equal (await execute (backup, undefined, run, new AbortController ().signal, { report: update => {
+            reports.push (update);
+            if (update.state === 'waiting') require ('node:fs').writeFileSync ('release', '');
+        } }), 0);
         await holderExited;
         const waiting = reports.find (update => update.state === 'waiting');
         assert.ok (waiting, 'the run reported waiting for the outside lock');
