@@ -106,7 +106,7 @@ setInterval(() => {}, 1000);
     await fs.access ('terminated-' + running.handle);
     assert.match (await fs.readFile ('log/' + running.handle + '.log', 'utf8'), /Cancelled\n/);
     assert.equal ((await cancel ('alice', running)).status, 409);
-    assert.equal ((await call ('alice', '/api/restores/' + running.id.replace (/^./, '0') + '/cancel', 'POST', {})).status, 404);
+    assert.equal ((await call ('alice', '/api/restores/' + running.id.replace (/^./, running.id.startsWith ('0') ? '1' : '0') + '/cancel', 'POST', {})).status, 404);
     assert.equal ((await (await call ('alice', '/api/status')).json ()).state[0].state, 'cancelled');
 
     // A restore waiting for its repository leaves the lock queue when cancelled.
