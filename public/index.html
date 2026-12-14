@@ -1,86 +1,21 @@
-<html><head>
+<!doctype html>
+<html lang="en">
+<head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
     <title>Borg Backup</title>
-    <link rel="icon" type="image/png" sizes="32x32" href="/favicon-32x32.png">
-    <link rel="icon" type="image/png" sizes="16x16" href="/favicon-16x16.png">
-    <style>
-    .logo {
-        position: relative;
-        z-index: 1;
-        float: right;
-        margin: 10px;
-        text-align: center;
-    }
-    #root {
-        font-size: 150%;
-    }
-    ul {
-        margin: 0;
-        padding: 0;
-    }
-    li {
-        list-style-type: none;
-        margin: 0 5px 0 2px;
-        padding-left: 20px;
-    }
-    .path {
-        width: 50%;
-        box-sizing: border-box;
-        padding: 0 20px;
-        white-space: nowrap;
-        background-repeat:no-repeat;
-        background-position:left top;
-    }
-    .path div {
-        overflow: hidden;
-    }
-    li:hover {
-        background-color: #e0e0e0;
-    }
-    .entry {
-        position: absolute;
-        right: 0;
-        width: 50%;
-        height: 1.2em;
-        overflow: hidden;
-        box-sizing: border-box;
-        padding-left: 2px;
-        margin-left: 2px;
-        color: gray;
-        font-size: 90%;
-    }
-    .err {
-        color: #ff4040;
-    }
-    .done {
-        color: #00c000;
-    }
-    .run {
-        color: #0000ff;
-    }
-    .wait {
-        color: #404040;
-    }
-    .waiting {
-        color: #9a6200;
-    }
-    .cancelled {
-        color: #808080;
-    }
-    </style>
-</head><body>
-    <div class=logo>
-        <img src=borg.png><br>
-        <a href=https://github.com/mshopf/borg-webgui#client-usage>borg-webgui Help</a>
-    </div>
-    <p><a href=/login.html data-sign-out>Sign out</a></p>
-    <h1>Backups</h1>
-    <div id=root></div>
-    <h1>Scheduled backups</h1>
-    <div id=scheduled></div>
-    <h1>Backup runs</h1>
-    <div id=backup-runs></div>
-    <h1>Restore / Legacy log</h1>
-    <div id=state></div>
-    <script src=session.js></script>
-    <script src=index.js></script>
-    </body></html>
+    <link rel="icon" type="image/png" sizes="32x32" href="favicon-32x32.png">
+    <link rel="icon" type="image/png" sizes="16x16" href="favicon-16x16.png">
+    <link rel="stylesheet" href="fonts/archivo.css">
+    <link rel="stylesheet" href="fonts/ibm-plex-mono.css">
+    <link rel="stylesheet" href="app/styles.css">
+    <script type="importmap">
+    { "imports": { "preact": "./vendor/preact/preact.mjs", "preact/hooks": "./vendor/preact/hooks.mjs", "preact/jsx-runtime": "./vendor/preact/jsx-runtime.mjs" } }
+    </script>
+    <script type="module" src="app/main.js"></script>
+</head>
+<body>
+    <div id="app"></div>
+    <noscript>This page needs JavaScript.</noscript>
+</body>
+</html>

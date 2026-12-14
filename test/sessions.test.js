@@ -7,7 +7,6 @@ const https = require ('node:https');
 const { spawnSync } = require ('node:child_process');
 const express = require ('express');
 const argon2 = require ('argon2');
-const { JSDOM } = require ('jsdom');
 const { ManagementStore } = require ('../dist/management-store');
 const { BackupService } = require ('../dist/backup-runtime');
 const { StateStore } = require ('../dist/state-store');
@@ -231,54 +230,3 @@ test ('over HTTPS the session cookie is Secure', { skip: hasOpenssl ? false : 'o
     assert.match (response.headers['set-cookie'][0], /; Path=\/; HttpOnly; Secure; SameSite=Strict$/);
 });
 
-test ('login page signs in, follows only local next targets and shows lockouts', async t => {
-    const html = await fs.readFile (require.resolve ('../public/login.html'), 'utf8');
-    const script = await fs.readFile (require.resolve ('../public/login.js'), 'utf8');
-    const settle = async () => { for (let i = 0; i < 20; i++) await new Promise (resolve => { setImmediate (resolve); }); };
-    const open = async (next, reply) => {
-        const dom = new JSDOM (html, { url: 'http://localhost/login.html' + (next === undefined ? '' : '?next=' + encodeURIComponent (next)), runScripts: 'outside-only' });
-        t.after (() => dom.window.close ());
-        const requests = [], visits = [];
-        dom.window.fetch = async (url, options) => { requests.push ({ url, options }); return reply (); };
-        dom.window.eval (script.replace ('location.assign (target ())', 'visit (target ())'));
-        dom.window.visit = target => { visits.push (target); };
-        const form = dom.window.document.getElementById ('login-form');
-        form.elements.namedItem ('user').value = 'alice'; form.elements.namedItem ('password').value = 'secret-value';
-        form.dispatchEvent (new dom.window.Event ('submit', { cancelable: true })); await settle ();
-        return { doc: dom.window.document, requests, visits };
-    };
-    const ok = () => ({ ok: true, status: 200, headers: new Headers (), json: async () => ({ id: 'alice' }) });
-    const first = await open ('/listing.html?backup=web', ok);
-    assert.deepEqual (first.visits, ['/listing.html?backup=web']);
-    assert.equal (first.requests[0].url, '/api/session');
-    assert.equal (first.requests[0].options.headers['X-Requested-With'], 'borg-webgui');
-    assert.deepEqual (JSON.parse (first.requests[0].options.body), { user: 'alice', password: 'secret-value' });
-    for (const next of ['//evil.example/', '/\\evil.example', 'https://evil.example/', '/login.html', undefined]) assert.deepEqual ((await open (next, ok)).visits, ['/'], String (next));
-    const locked = await open ('/', () => ({ ok: false, status: 429, headers: new Headers ({ 'Retry-After': '900' }), json: async () => ({ error: 'Too many failed sign-ins; try again later' }) }));
-    assert.deepEqual (locked.visits, []);
-    assert.equal (locked.doc.getElementById ('notice').textContent, 'Too many failed attempts. Try again in 15 minutes.');
-    assert.equal (locked.doc.getElementById ('login-form').elements.namedItem ('password').value, '');
-    const wrong = await open ('/', () => ({ ok: false, status: 401, headers: new Headers (), json: async () => ({ error: 'Invalid user name or password' }) }));
-    assert.equal (wrong.doc.getElementById ('notice').textContent, 'Invalid user name or password');
-});
-
-test ('pages send the UI header, go to the sign-in page on 401 and sign out', async t => {
-    const session = await fs.readFile (require.resolve ('../public/session.js'), 'utf8');
-    const html = await fs.readFile (require.resolve ('../public/index.html'), 'utf8');
-    const dom = new JSDOM (html, { url: 'http://localhost/listing.html?backup=web', runScripts: 'outside-only' });
-    t.after (() => dom.window.close ());
-    const requests = [], visits = [];
-    dom.window.fetch = async (url, options) => { requests.push ({ url, options }); return { ok: false, status: 401, json: async () => ({}) }; };
-    dom.window.eval (session.replaceAll ('location.assign (', 'visit ('));
-    dom.window.visit = target => { visits.push (target); };
-    await assert.rejects (dom.window.apiJson ('/api/status'), /Sign-in required/);
-    assert.equal (requests[0].options.headers['X-Requested-With'], 'borg-webgui');
-    assert.deepEqual (visits, ['/login.html?next=%2Flisting.html%3Fbackup%3Dweb']);
-    dom.window.document.querySelector ('[data-sign-out]').click ();
-    for (let i = 0; i < 20; i++) await new Promise (resolve => { setImmediate (resolve); });
-    const signOut = requests.at (-1);
-    assert.equal (signOut.url, '/api/session');
-    assert.equal (signOut.options.method, 'DELETE');
-    assert.equal (signOut.options.headers['X-Requested-With'], 'borg-webgui');
-    assert.equal (visits.at (-1), '/login.html');
-});

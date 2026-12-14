@@ -2,8 +2,18 @@ import js from '@eslint/js';
 import globals from 'globals';
 import tseslint from 'typescript-eslint';
 
+const typedRules = {
+    '@typescript-eslint/no-unused-vars': ['error', { argsIgnorePattern: '^_', caughtErrorsIgnorePattern: '^_' }],
+    '@typescript-eslint/no-floating-promises': 'error',
+    '@typescript-eslint/no-misused-promises': 'error',
+    '@typescript-eslint/consistent-type-imports': 'error',
+    '@typescript-eslint/no-explicit-any': 'error',
+    '@typescript-eslint/no-non-null-assertion': 'error',
+    '@typescript-eslint/no-require-imports': 'error'
+};
+
 export default tseslint.config (
-    { ignores: ['dist/**', 'node_modules/**', 'config.js', 'private/**', 'data/**', 'log/**', 'test_data.js'] },
+    { ignores: ['dist/**', 'node_modules/**', 'config.js', 'private/**', 'data/**', 'log/**', 'test_data.js', 'public/app/**', 'public/vendor/**', 'public/fonts/**'] },
     {
         files: ['**/*.{js,cjs,mjs,ts}'],
         languageOptions: { globals: globals.node },
@@ -25,16 +35,15 @@ export default tseslint.config (
     },
     {
         files: ['**/*.ts'],
+        ignores: ['web/**'],
         extends: [js.configs.recommended, ...tseslint.configs.recommendedTypeChecked],
         languageOptions: { parserOptions: { project: './tsconfig.json', tsconfigRootDir: import.meta.dirname } },
-        rules: {
-            '@typescript-eslint/no-unused-vars': ['error', { argsIgnorePattern: '^_', caughtErrorsIgnorePattern: '^_' }],
-            '@typescript-eslint/no-floating-promises': 'error',
-            '@typescript-eslint/no-misused-promises': 'error',
-            '@typescript-eslint/consistent-type-imports': 'error',
-            '@typescript-eslint/no-explicit-any': 'error',
-            '@typescript-eslint/no-non-null-assertion': 'error',
-            '@typescript-eslint/no-require-imports': 'error'
-        }
+        rules: typedRules
+    },
+    {
+        files: ['web/**/*.{ts,tsx}'],
+        extends: [js.configs.recommended, ...tseslint.configs.recommendedTypeChecked],
+        languageOptions: { globals: globals.browser, parserOptions: { project: './tsconfig.web.json', tsconfigRootDir: import.meta.dirname } },
+        rules: typedRules
     }
 );
