@@ -1,5 +1,0 @@
-{"type":"d","path":"docs"}
-{"type":"-","path":"docs/hello.txt","size":12,"isomtime":"2026-10-22T12:00:00"}
-{"type":"l","path":"docs/link","linktarget":"hello.txt"}
-{"type":"d","path":"docs/sub dir"}
-{"type":"-","path":"docs/sub dir/résumé.txt","size":7,"isomtime":"2026-10-22T12:00:00"}
