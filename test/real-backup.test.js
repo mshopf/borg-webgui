@@ -9,7 +9,9 @@ const { ManagementStore } = require ('../dist/management-store');
 const { BackupService } = require ('../dist/backup-runtime');
 const { createBackupExecutor } = require ('../dist/backup-engine');
 
-const borg = promisify (execFile);
+const runFile = promisify (execFile);
+// Node may inherit the original environment when env is omitted, bypassing our temporary Borg directories.
+const borg = (bin, args, options) => runFile (bin, args, { env: process.env, ...options });
 const version = spawnSync ('borg', ['--version'], { encoding: 'utf8' });
 const hasBorg1 = version.status === 0 && /^borg 1\./.test (version.stdout);
 
