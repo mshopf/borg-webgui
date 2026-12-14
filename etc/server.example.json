@@ -1,0 +1,27 @@
+{
+  "httpPort": 8080,
+  "httpHost": "127.0.0.1",
+  "trustProxy": "loopback",
+  "hsts_max_age": 31536000,
+  "max_restore_jobs": 100,
+  "restore_queue_timeout_ms": 604800000,
+  "restore_timeout_ms": 259200000,
+  "restore_kill_grace_ms": 60000,
+  "max_job_log_bytes": 268435456,
+  "max_cache_entries": 5000,
+  "max_status_entries": 30,
+  "lock_wait_seconds": 600,
+  "job_history_days": 400,
+  "session_idle_minutes": 480,
+  "session_max_days": 7,
+  "login_lockout_failures": 10,
+  "login_lockout_minutes": 15,
+  "stale_hours": 36,
+  "maintenance_time": "05:00",
+  "low_disk_percent": 10,
+  "sendmail_path": "/usr/sbin/sendmail",
+  "client_config": {
+    "max_restore_entries_trivial": 1000,
+    "max_restore_size_trivial": 104857600
+  }
+}

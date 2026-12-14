@@ -3,14 +3,19 @@
 <head>
     <meta charset="utf-8">
     <meta name="viewport" content="width=device-width, initial-scale=1">
-    <meta name="color-scheme" content="light">
-    <title>Borg restore</title>
-    <link rel="icon" type="image/png" sizes="32x32" href="/favicon-32x32.png">
-    <link rel="stylesheet" href="/index.css">
-    <script type="module" src="/index.js"></script>
+    <title>Borg Backup</title>
+    <link rel="icon" type="image/png" sizes="32x32" href="favicon-32x32.png">
+    <link rel="icon" type="image/png" sizes="16x16" href="favicon-16x16.png">
+    <link rel="stylesheet" href="fonts/archivo.css">
+    <link rel="stylesheet" href="fonts/ibm-plex-mono.css">
+    <link rel="stylesheet" href="app/styles.css">
+    <script type="importmap">
+    { "imports": { "preact": "./vendor/preact/preact.mjs", "preact/hooks": "./vendor/preact/hooks.mjs", "preact/jsx-runtime": "./vendor/preact/jsx-runtime.mjs" } }
+    </script>
+    <script type="module" src="app/main.js"></script>
 </head>
 <body>
-    <div id="app"><p class="boot-message">Loading Borg restore…</p></div>
-    <noscript>This application requires JavaScript to browse backups and schedule restores.</noscript>
+    <div id="app"></div>
+    <noscript>This page needs JavaScript.</noscript>
 </body>
 </html>
