@@ -1,0 +1,2 @@
+{"type": "log_message", "time": 1796354474.853678, "message": "Failed to create/acquire the lock /backup/repo/lock.exclusive (timeout).", "levelname": "ERROR", "name": "borg.archiver", "msgid": "LockTimeout"}
+{"type": "log_message", "time": 1796354474.8537972, "message": "terminating with error status, rc 2", "levelname": "ERROR", "name": "borg.output.show-rc"}
