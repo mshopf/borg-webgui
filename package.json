@@ -2,18 +2,39 @@
   "name": "borg-webgui",
   "version": "0.0.1",
   "description": "",
-  "main": "index.js",
+  "main": "dist/server.js",
   "dependencies": {
-    "argon2": "^0.45.1",
-    "express": "^5.3.0",
-    "unbzip2-stream": "^1.4.3"
+    "@fontsource-variable/archivo": "5.3.0",
+    "@fontsource/ibm-plex-mono": "5.3.0",
+    "@js-temporal/polyfill": "0.5.1",
+    "argon2": "0.45.2",
+    "express": "5.3.0",
+    "preact": "11.3.0",
+    "zod": "4.6.7"
   },
   "scripts": {
-    "test": "node --test test/*.test.js"
+    "build": "tsc -p tsconfig.json && tsc -p tsconfig.web.json && node scripts/copy-runtime.cjs",
+    "typecheck": "tsc --noEmit -p tsconfig.json && tsc --noEmit -p tsconfig.web.json",
+    "start": "npm run build && node --enable-source-maps dist/server.js",
+    "test": "npm run build && node --test test/*.test.js",
+    "lint": "eslint .",
+    "check": "npm run typecheck && npm run lint && npm test",
+    "setup": "npm run build && node dist/setup.js"
   },
   "author": "",
   "license": "ISC",
+  "devDependencies": {
+    "@eslint/js": "10.0.1",
+    "@types/express": "5.0.6",
+    "@types/node": "24.19.4",
+    "@typescript/native": "npm:typescript@7.0.2",
+    "eslint": "10.16.0",
+    "globals": "17.15.0",
+    "jsdom": "31.0.1",
+    "typescript": "npm:@typescript/typescript6@6.0.2",
+    "typescript-eslint": "8.74.0"
+  },
   "engines": {
-    "node": "24.x"
+    "node": ">=24"
   }
 }

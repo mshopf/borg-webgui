@@ -1,0 +1,23 @@
+{"original_size": 0, "compressed_size": 0, "deduplicated_size": 0, "nfiles": 0, "path": "src", "time": 1796354465.9273589, "type": "archive_progress", "finished": false}
+{"message": "Initializing cache transaction: Reading config", "operation": 1, "msgid": "cache.begin_transaction", "type": "progress_message", "finished": false, "time": 1796354465.927857}
+{"message": "Initializing cache transaction: Reading chunks", "operation": 1, "msgid": "cache.begin_transaction", "type": "progress_message", "finished": false, "time": 1796354465.9283152}
+{"message": "Initializing cache transaction: Reading files", "operation": 1, "msgid": "cache.begin_transaction", "type": "progress_message", "finished": false, "time": 1796354465.928589}
+{"operation": 1, "msgid": "cache.begin_transaction", "type": "progress_message", "finished": true, "time": 1796354465.928936}
+{"original_size": 4600003, "compressed_size": 4600696, "deduplicated_size": 0, "nfiles": 231, "path": "src/sub/f230", "time": 1796354466.1274655, "type": "archive_progress", "finished": false}
+{"original_size": 14400003, "compressed_size": 14401326, "deduplicated_size": 8400420, "nfiles": 440, "path": "src/sub/g140", "time": 1796354466.3279285, "type": "archive_progress", "finished": false}
+{"original_size": 22200003, "compressed_size": 22201716, "deduplicated_size": 16200810, "nfiles": 570, "path": "src/sub/g270", "time": 1796354466.527959, "type": "archive_progress", "finished": false}
+{"original_size": 29820003, "compressed_size": 29822097, "deduplicated_size": 23821191, "nfiles": 698, "path": "src/sub/g397", "time": 1796354466.7291884, "type": "archive_progress", "finished": false}
+{"original_size": 40740003, "compressed_size": 40742643, "deduplicated_size": 34741737, "nfiles": 880, "path": "src/sub/g579", "time": 1796354466.929287, "type": "archive_progress", "finished": false}
+{"original_size": 50520003, "compressed_size": 50523132, "deduplicated_size": 44522226, "nfiles": 1042, "path": "src/sub/g742", "time": 1796354467.1294506, "type": "archive_progress", "finished": false}
+{"original_size": 60300003, "compressed_size": 60303621, "deduplicated_size": 54302715, "nfiles": 1205, "path": "src/sub/g905", "time": 1796354467.334149, "type": "archive_progress", "finished": false}
+{"original_size": 67920003, "compressed_size": 67924002, "deduplicated_size": 61923096, "nfiles": 1332, "path": "src/sub/g1032", "time": 1796354467.5346777, "type": "archive_progress", "finished": false}
+{"original_size": 76260003, "compressed_size": 76264419, "deduplicated_size": 70263513, "nfiles": 1471, "path": "src/sub/g1171", "time": 1796354467.7348108, "type": "archive_progress", "finished": false}
+{"original_size": 83880003, "compressed_size": 83884800, "deduplicated_size": 77883894, "nfiles": 1598, "path": "src/sub/g1298", "time": 1796354467.9371672, "type": "archive_progress", "finished": false}
+{"original_size": 92880003, "compressed_size": 92885250, "deduplicated_size": 86884344, "nfiles": 1748, "path": "src/sub/g1448", "time": 1796354468.1388817, "type": "archive_progress", "finished": false}
+{"type": "log_message", "time": 1796354468.2153428, "message": "missing-path: [Errno 2] No such file or directory: 'missing-path'", "levelname": "WARNING", "name": "borg.archiver"}
+{"time": 1796354468.2155292, "type": "archive_progress", "finished": true}
+{"message": "Saving files cache", "operation": 2, "msgid": "cache.commit", "type": "progress_message", "finished": false, "time": 1796354468.4383035}
+{"message": "Saving chunks cache", "operation": 2, "msgid": "cache.commit", "type": "progress_message", "finished": false, "time": 1796354468.4598508}
+{"message": "Saving cache config", "operation": 2, "msgid": "cache.commit", "type": "progress_message", "finished": false, "time": 1796354468.4603753}
+{"operation": 2, "msgid": "cache.commit", "type": "progress_message", "finished": true, "time": 1796354468.467253}
+{"type": "log_message", "time": 1796354468.4717934, "message": "terminating with warning status, rc 1", "levelname": "WARNING", "name": "borg.output.show-rc"}
