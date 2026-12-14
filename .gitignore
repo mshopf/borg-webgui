@@ -14,3 +14,6 @@ etc/*.tmp
 etc/secrets/
 etc/management.v1.json
 etc/server.v1.json
+public/app/
+public/vendor/
+public/fonts/
